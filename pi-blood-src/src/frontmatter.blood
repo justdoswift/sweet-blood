@@ -1,0 +1,60 @@
+namespace pi.frontmatter
+
+/// The `---` block at the head of a Markdown file: its top-level scalars, and the text after it.
+pub struct Front { fields: Vec<(str, str)> = [], body: str = "" }
+
+pub fn Front.get(f: Front, key: str) -> Option<str> {
+    for (k, v) in f.fields { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+fn newlines(text: str) -> str {
+    let t = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    std.text.replace(std.text.replace(t, "\r\n", "\n"), "\r", "\n")
+}
+
+/// A second `: ` on a line is reported where the value that holds it starts, as other YAML readers do.
+fn column(block: str, message: str, line: u64, col: u64) -> u64 {
+    if !message.starts_with("mapping values are not allowed") { return col }
+    let lines = block.split("\n")
+    if line == 0 || line > lines.len() { return col }
+    let at = try lines[line - 1].find(": ")
+    match at { .Ok(i) => i + 3, .Err(_) => col }
+}
+
+/// A list reads as its items, separated by commas.
+fn value(doc: yaml.Doc, v: yaml.NodeId) -> str {
+    if doc.kind(v) != yaml.NodeKind.Seq { return std.text.from_utf8_lossy(doc.as_bytes(v)) }
+    let items: Vec<str> = []
+    for i in 0..doc.child_count(v) { if doc.at(v, i) is .Some(x) { items.push(std.text.from_utf8_lossy(doc.as_bytes(x))) } }
+    std.text.join(items, ", ")
+}
+
+/// An error names the line and column inside the block.
+pub fn parse(content: str) -> Result<Front, str> {
+    let text = newlines(content)
+    if !text.starts_with("---") { return .Ok(Front { body: text }) }
+    let end = text.find_from("\n---", 3) ?? return .Ok(Front { body: text.clone() })
+    let out = Front { body: text[end + 4..].trim() }
+    if end <= 4 { return .Ok(out) }
+    // The last line break belongs to a block scalar, but errors are placed in the text without it.
+    let parsed = try yaml.parse(text[4..end + 1])
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(e) => {
+            let block = text[4..end].clone()
+            let again = try yaml.parse(block)
+            let at = match again { .Ok(_) => e, .Err(short) => short }
+            return .Err("${at.msg} at line ${at.line}, column ${column(block, at.msg, at.line, at.col)}")
+        },
+    }
+    let root = doc.root_id() ?? return .Ok(out)
+    let at = doc.first_child(root)
+    loop {
+        let .Some(k) = at else { break }
+        let .Some(v) = doc.next_child(root, k) else { break }
+        out.fields.push((std.text.from_utf8_lossy(doc.as_bytes(k)), value(doc, v)))
+        at = doc.next_child(root, v)
+    }
+    .Ok(out)
+}

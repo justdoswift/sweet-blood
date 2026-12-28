@@ -1,0 +1,382 @@
+/// The supervisor: one task, forked for the life of the program, that owns the child processes. It starts what the
+/// board says is ready, feeds what the children say back into the board, and saves their work when they end.
+namespace pi.subagent
+
+/// How long a child has to leave after its stdin closed, or after SIGTERM, before it is killed.
+const LEAVE_NS: u64 = 5000000000;
+
+linear struct Live {
+    run: str,
+    task: str,
+    pid: u32,
+    /// The child and its guard.
+    kids: Vec<std.sys.IoChild>,
+    inbox: std.bytes.Bytes,
+    errors: std.bytes.Bytes,
+    tree: Option<Worktree>,
+    began: u64,
+    limit_ms: u64,
+    /// When the child was told to leave; 0 while it works.
+    leaving: u64 = 0,
+    answered: bool = false,
+    timed_out: bool = false,
+}
+
+struct Start { run: str, task: Task, message: str, branch: str, base: str, roster: str, env: Env, limit_ms: u64 }
+
+/// The tasks that can start now. A task waits for every task of the waves before its own.
+pub fn Board.next_starts(mut b: Board, now: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..b.runs.len() {
+        if b.runs[i].ended { continue }
+        let busy: u64 = 0
+        for t in b.runs[i].tasks { if t.status != "queued" && !t.done() { busy += 1 } }
+        for j in 0..b.runs[i].tasks.len() {
+            let t = b.runs[i].tasks[j].clone()
+            if t.status == "aborted" && !t.settled && t.started_ms == 0 { b.task_settled(i, j); continue }
+            if t.status != "queued" { continue }
+            if b.runs[i].tasks.any({ o => o.wave < t.wave && !o.settled }) { continue }
+            let broken: Vec<str> = []
+            for need in t.needs { if !b.runs[i].tasks.any({ o => o.id == need && o.status == "completed" }) { broken.push(need.clone()) } }
+            if !broken.is_empty() {
+                b.runs[i].tasks[j].status = "aborted"
+                b.runs[i].tasks[j].error = "Skipped: upstream task(s) did not complete: ${std.text.join(broken, ", ")}"
+                b.runs[i].tasks[j].ended_ms = now
+                b.task_settled(i, j)
+                continue
+            }
+            if busy >= b.runs[i].concurrency { continue }
+            busy += 1
+            b.runs[i].status = "running"
+            b.runs[i].tasks[j].status = "starting"
+            b.runs[i].tasks[j].started_ms = now
+            out.push((b.runs[i].id.clone(), t.id.clone()))
+        }
+    }
+    out
+}
+
+/// Ends the runs whose tasks are all settled.
+pub fn Board.end_runs(mut b: Board, now: u64) {
+    for i in 0..b.runs.len() {
+        if b.runs[i].ended || !b.runs[i].settled() { continue }
+        b.runs[i].ended = true
+        b.run_settled(i, now)
+    }
+}
+
+fn Board.start_of(b: Board, run: str, task: str) -> Option<Start> {
+    let (i, j) = b.find(run, task)?
+    let r = b.runs[i].clone()
+    let t = r.tasks[j].clone()
+    let outputs: Map<str, str> = Map.new<str, str>()
+    let base = ""
+    for need in t.needs {
+        for o in r.tasks {
+            if o.id != need || o.status != "completed" { continue }
+            let _ = outputs.insert(need.clone(), o.final_text.clone())
+            if !o.branch.is_empty() { base = o.branch.clone() }
+        }
+    }
+    let names: Vec<str> = []
+    for o in r.tasks { names.push("${o.id} (${o.agent})") }
+    let message = if t.resume.is_empty() { apply_upstream(t.task, t.needs, outputs) } else { t.resume.clone() }
+    .Some(Start { run: run.clone(), task: t.clone(), message, branch: t.branch.clone(), base, roster: std.text.join(names, ", "), env: b.env.clone(), limit_ms: runtime_limit(t.max_runtime_ms, b.auto_limit) })
+}
+
+pub fn instruction(roster: str, branch: str, stacked_on: str) -> str {
+    let tree = if branch.is_empty() { "" } else {
+        " You work in an isolated git worktree (branch $branch)${if stacked_on.is_empty() { "" } else { ", stacked on $stacked_on (its changes are already in your tree)" }}. Never run git commands that switch branches, create branches, or move the worktree (git switch/checkout/branch/worktree). The extension commits your changes when you finish. git status/diff are fine for inspecting your own changes. node_modules is a SHARED symlink to the main checkout: never install, upgrade, or delete dependencies (no npm/bun/yarn/pnpm install, no `rm -rf node_modules`) — those writes escape your worktree and damage the user's project. If the task truly needs a dependency change, edit the manifest only and say so in your answer."
+    }
+    "You are running as a subagent. Your bash tool already executes in the project working directory — never prefix commands with `cd`. Do not call subagent/delegation tools unless the parent explicitly asks. Return a concise final answer. You MAY use ask_parent only when truly blocked on information only the parent has and your task instructions do not forbid it (set urgent: true only when nothing else can proceed while you wait); notify_parent for one-way updates; send_agent_message/poll_agent_messages to coordinate with siblings. Your mailbox address and siblings: $roster. Use the exact task ids (e.g. task_2) as send_agent_message targets. Siblings run independently and may start late or finish early — never block indefinitely on their replies: poll at most 5 times, then proceed with your best judgment. A gated sibling (marked ↳ waits in the graph) may not be running yet; do not wait for it. An unanswered ask_parent times out after 10 minutes — proceed with your best judgment then. When your work is done, call notify_parent ONCE with final: true and your complete concise result — key findings, verdicts, file:line evidence — as your last tool call. Repeat that exact message as your final answer; changing it or doing more tool work keeps a completion follow-up. Progress updates omit final. Identical updates to the leader are deduplicated.$tree"
+}
+
+/// The command line of a child.
+pub fn child_args(env: Env, t: Task, run: str, system: str) -> Vec<str> {
+    let tools: Vec<str> = []
+    for name in t.tools { tools.push(name.clone()) }
+    for name in TALK.split(",") { tools.push(name.clone()) }
+    let args: Vec<str> = ["--mode", "rpc", "--no-extensions", "--session-dir", "${env.dir}/subagents/$run", "--session-id", "$run-${t.id}", "--tools", std.text.join(tools, ","), "--append-system-prompt", system.clone()]
+    args.push(if env.trusted { "--approve" } else { "--no-approve" })
+    if env.titles { args.push("--codemode-titles") }
+    if !t.model.is_empty() {
+        args.push("--provider")
+        args.push(t.provider.clone())
+        args.push("--model")
+        args.push(t.model.clone())
+    }
+    if !t.thinking.is_empty() {
+        args.push("--thinking")
+        args.push(t.thinking.clone())
+    }
+    args
+}
+
+/// The directory of `cwd` inside the worktree.
+fn within(tree: Worktree, cwd: str) -> str needs { pi.Crew } {
+    let top = real(tree.root)
+    let at = real(cwd)
+    if !at.starts_with("$top/") { return tree.path.clone() }
+    let path = "${tree.path}/${at[top.len() + 1..]}"
+    let _ = try std.sys.Fs.make_dir_all(path)
+    if exists(path) { path } else { tree.path.clone() }
+}
+
+fn edit(board: std.sync.Shared<std.sync.Mutex<Board>>, run: str, task: str, change: |mut Task| -> ()) {
+    std.sync.Shared.with_mutex(board, { mut b =>
+        if b.find(run, task) is .Some((i, j)) { change(mut b.runs[i].tasks[j]) }
+        b.dirty = true
+    })
+}
+
+fn fail_start(board: std.sync.Shared<std.sync.Mutex<Board>>, run: str, task: str, why: str) needs { pi.Crew } {
+    let now = pi.now_ms()
+    std.sync.Shared.with_mutex(board, { mut b =>
+        let .Some((i, j)) = b.find(run, task) else { return }
+        if !b.runs[i].tasks[j].done() {
+            b.runs[i].tasks[j].status = "failed"
+            b.runs[i].tasks[j].error = why.clone()
+            b.runs[i].tasks[j].ended_ms = now
+        }
+        b.task_settled(i, j)
+    })
+}
+
+fn launch_child(board: std.sync.Shared<std.sync.Mutex<Board>>, start: Start, mut live: Vec<Live>) needs { pi.Crew } {
+    let t = start.task.clone()
+    let tree: Option<Worktree> = .None
+    let reason = ""
+    if can_write(t.tools) {
+        let made = if !start.branch.is_empty() { attach_worktree(t.cwd, start.branch) } else { create_worktree(t.cwd, start.run, t.id, start.base) }
+        match made {
+            .Ok(found) => {
+                tree = found.clone()
+                if tree.is_none() { reason = if start.branch.is_empty() { "not a git repository" } else { "branch ${start.branch} no longer exists" } }
+            }
+            .Err(why) => reason = "git worktree add failed: $why",
+        }
+    }
+    let cwd = if tree is .Some(w) { within(w, t.cwd) } else { t.cwd.clone() }
+    let branch: str = if tree is .Some(w) { w.branch.clone() } else { "" }
+    let stacked: str = if tree is .Some(_) && start.branch.is_empty() { start.base.clone() } else { t.stacked_on.clone() }
+    edit(board, start.run, t.id, { mut x =>
+        if can_write(x.tools) {
+            x.isolation = if branch.is_empty() { "in-place" } else { "worktree" }
+            x.isolation_reason = if !branch.is_empty() { "" } else { reason.clone() }
+        }
+        x.stacked_on = stacked.clone()
+    })
+    let system = if t.prompt.trim().is_empty() { instruction(start.roster, branch, stacked) } else { "${t.prompt.trim()}\n\n${instruction(start.roster, branch, stacked)}" }
+    let cmd = std.sys.command(start.env.exe)
+    cmd.args = child_args(start.env, t, start.run, system)
+    cmd.cwd = cwd.clone()
+    let vars = start.env.vars.clone()
+    for pair in key_vars(start.env, t.provider) { vars.push(pair.clone()) }
+    cmd.env = .Some(vars)
+    let o = std.sys.SpawnOptions.piped()
+    o.own_group = true
+    let spawned = try { std.sys.spawn_io(cmd, o)? } catch { e => {
+        if tree is .Some(w) { remove_worktree(w.root, w.path) }
+        fail_start(board, start.run, t.id, "Could not start the subagent: ${pi.tools.why(e)}")
+        return
+    } }
+    let pid = std.sys.IoChild.pid(spawned)
+    let kids = Vec.new_linear<std.sys.IoChild>()
+    kids.push_linear(move spawned)
+    if pi.mcp.guard(pid) is .Some(g) { kids.push_linear(move g) }
+    let child = Live { run: start.run.clone(), task: t.id.clone(), pid, kids, inbox: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), tree, began: std.sys.Clock.now(), limit_ms: start.limit_ms }
+    write(mut child, "{\"type\":\"get_state\",\"id\":\"state\"}")
+    write(mut child, "{\"type\":\"prompt\",\"id\":\"prompt\",\"message\":${pi.tool.quoted(start.message)}}")
+    edit(board, start.run, t.id, { mut x => if x.status == "starting" { x.status = "running" } })
+    live.push_linear(move child)
+}
+
+fn write(mut c: Live, line: str) needs { pi.Crew } {
+    if c.leaving > 0 || c.kids.is_empty_linear() { return }
+    let _ = try c.kids[0].write_all("$line\n")
+}
+
+/// Closes stdin, or with `hard` sends SIGTERM to the child's group.
+fn leave(mut c: Live, hard: bool) needs { pi.Crew } {
+    if !c.kids.is_empty_linear() { c.kids[0].close_stdin() }
+    if hard { let _ = pi.tools.Posix.kill(0 - c.pid.to_i32(), 15) }
+    if c.leaving == 0 { c.leaving = std.sys.Clock.now() }
+}
+
+/// What the child wrote since the last look. True once it has exited and everything is read.
+fn read(board: std.sync.Shared<std.sync.Mutex<Board>>, mut c: Live) -> bool needs { pi.Crew } {
+    let open = true
+    for _ in 0..64 {
+        let got = try { c.kids[0].read_stdout_within(mut c.inbox, 1000000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            _ => 0,
+        }
+        if got == 0 { open = false; break }
+    }
+    for _ in 0..8 {
+        let got = try { c.kids[0].read_stderr_within(mut c.errors, 0)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+    }
+    if c.errors.len() > 4096 {
+        let tail = c.errors.view_of()[c.errors.len() - 4096..].to_vec()
+        c.errors.clear()
+        c.errors.push_bytes(tail)
+    }
+    let at: u64 = 0
+    let now = pi.now_ms()
+    loop {
+        let end = std.bytes.find_byte(c.inbox, at, c.inbox.len(), '\n')
+        if end >= c.inbox.len() { break }
+        let line = std.text.from_utf8_lossy(c.inbox.view_of()[at..end])
+        at = end + 1
+        let run = c.run.clone()
+        let task = c.task.clone()
+        if std.sync.Shared.with_mutex(board, { mut b => b.heard(run, task, line, now) }) { c.answered = true }
+    }
+    if at > 0 {
+        let rest = c.inbox.view_of()[at..].to_vec()
+        c.inbox.clear()
+        c.inbox.push_bytes(rest)
+    }
+    let exited = (c.kids[0].try_wait() ?? .None).is_some()
+    exited && (!open || c.leaving > 0)
+}
+
+/// Settles the status of a child that is gone, and saves what it wrote.
+fn finish(board: std.sync.Shared<std.sync.Mutex<Board>>, move c: Live) needs { pi.Crew } {
+    let Live { run, task, pid, kids, errors, tree, answered, timed_out, limit_ms, .. } = move c
+    // Anything the child left running goes with it.
+    let _ = pi.tools.Posix.kill(0 - pid.to_i32(), 9)
+    kids.drain_with { move k => std.sys.IoChild.abort(move k) }
+    let found: Option<Task> = std.sync.Shared.with_mutex(board, { mut b => if b.find(run, task) is .Some((i, j)) { .Some(b.runs[i].tasks[j].clone()) } else { .None } })
+    let .Some(t) = found else { return }
+    let status = t.status.clone()
+    let error = t.error.clone()
+    if !t.done() {
+        if timed_out { status = "failed"; error = "Subagent timed out after ${limit_ms}ms" }
+        else if !t.failure.is_empty() { status = if t.failure == "Subagent was aborted." { "aborted" } else { "failed" }; error = t.failure.clone() }
+        else if answered { status = "completed" }
+        else {
+            status = "failed"
+            let said = std.text.from_utf8_lossy(errors.view_of()).trim()
+            error = "Subagent process exited before it finished${if said.is_empty() { "." } else { ": $said" }}"
+        }
+    }
+    let branch = t.branch.clone()
+    let changed = t.changed.clone()
+    let stat = t.diff_stat.clone()
+    let wrong = t.worktree_error.clone()
+    if tree is .Some(w) {
+        let message = if status == "completed" { "subagent ${t.agent}: ${cap(t.task, 60)}" } else { "subagent ${t.agent} (partial, $status)" }
+        let keep = false
+        match commit_worktree(w, message) {
+            .Ok(committed) => if committed || t.branch == w.branch { branch = w.branch.clone() },
+            .Err(why) => {
+                keep = true
+                branch = w.branch.clone()
+                wrong = "commit failed (uncommitted changes remain in ${w.path}): $why"
+            }
+        }
+        if !keep && !branch.is_empty() {
+            match branch_diff(w) {
+                .Ok(diff) => { stat = diff.0.clone(); changed = diff.1.clone() }
+                .Err(why) => wrong = "committed, but the diff could not be read: $why",
+            }
+        }
+        if !keep && uncommitted(w.path) {
+            keep = true
+            wrong = "something was written after the commit (uncommitted changes remain in ${w.path})"
+        }
+        if !keep {
+            remove_worktree(w.root, w.path)
+            // A branch with nothing on it, and those the user merged since.
+            let _ = cleanup_merged(w.root, [])
+        }
+    }
+    let now = pi.now_ms()
+    std.sync.Shared.with_mutex(board, { mut b =>
+        let .Some((i, j)) = b.find(run, task) else { return }
+        b.runs[i].tasks[j].status = status.clone()
+        b.runs[i].tasks[j].error = error.clone()
+        b.runs[i].tasks[j].branch = branch.clone()
+        b.runs[i].tasks[j].changed = changed.clone()
+        b.runs[i].tasks[j].diff_stat = stat.clone()
+        b.runs[i].tasks[j].worktree_error = wrong.clone()
+        b.runs[i].tasks[j].resume = ""
+        if b.runs[i].tasks[j].ended_ms == 0 { b.runs[i].tasks[j].ended_ms = now }
+        b.asks.retain({ a => !(a.run == run && a.task == task) })
+        b.task_settled(i, j)
+    })
+}
+
+/// One turn of the supervisor. True while a child is alive.
+fn turn(board: std.sync.Shared<std.sync.Mutex<Board>>, move live: Vec<Live>) -> (Vec<Live>, bool) needs { pi.Crew } {
+    let now = pi.now_ms()
+    let starts: Vec<Start> = std.sync.Shared.with_mutex(board, { mut b =>
+        b.expire_asks(now)
+        let out: Vec<Start> = []
+        for (run, task) in b.next_starts(now) { if b.start_of(run, task) is .Some(s) { out.push(s.clone()) } }
+        out
+    })
+    let started = move live
+    for s in starts { launch_child(board, s, mut started) }
+    let lines: Vec<(str, str)> = std.sync.Shared.with_mutex(board, { mut b => std.mem.replace(mut b.send, []) })
+    let kept = Vec.new_linear<Live>()
+    started.drain_with { move item =>
+        let c = move item
+        let k = key(c.run, c.task)
+        for (to, line) in lines { if to == k { write(mut c, line) } }
+        let exited = read(board, mut c)
+        let run = c.run.clone()
+        let task = c.task.clone()
+        let aborted = std.sync.Shared.with_mutex(board, { mut b => if b.find(run, task) is .Some((i, j)) { b.runs[i].tasks[j].done() } else { true } })
+        let at = std.sys.Clock.now()
+        if c.leaving == 0 {
+            if aborted {
+                write(mut c, "{\"type\":\"abort\"}")
+                leave(mut c, true)
+            }
+            else if c.answered { leave(mut c, false) }
+            else if at - c.began >= c.limit_ms * 1000000 { c.timed_out = true; leave(mut c, true) }
+        }
+        if exited || (c.leaving > 0 && std.sys.Clock.now() - c.leaving >= LEAVE_NS) { finish(board, move c) } else { kept.push_linear(move c) }
+    }
+    let end = pi.now_ms()
+    std.sync.Shared.with_mutex(board, { mut b => b.end_runs(end) })
+    save_dirty(board)
+    let any = !kept.is_empty_linear()
+    (kept, any)
+}
+
+/// Whether nothing is left to do until the leader or the user asks for something.
+pub fn Board.quiet(b: Board) -> bool { !b.dirty && b.asks.is_empty() && !b.runs.any({ r => !r.ended }) }
+
+/// Runs the children of `board` until it closes, then ends them and saves their work. Whoever closes it, or gives
+/// work to a quiet board, rings `bell`, see [[ring]].
+pub fn supervise(move board: std.sync.Shared<std.sync.Mutex<Board>>, bell: std.sync.Channel<u8>) needs { pi.Crew } {
+    let live = Vec.new_linear<Live>()
+    std.sync.Shared.with_mutex(board, { mut b => b.served = true })
+    loop {
+        if std.sync.Shared.with_mutex(board, { mut b => b.closed }) { break }
+        let (next, busy) = turn(board, move live)
+        live = next
+        let quiet = !busy && std.sync.Shared.with_mutex(board, { mut b => b.quiet() })
+        let _ = bell.recv_timeout(if quiet { 1000000000 } else if busy { 10000000 } else { 30000000 })
+    }
+    let now = pi.now_ms()
+    std.sync.Shared.with_mutex(board, { mut b =>
+        let ids: Vec<str> = []
+        for r in b.runs { ids.push(r.id.clone()) }
+        for id in ids { let _ = b.cancel_run(id, now) }
+        for i in 0..b.runs.len() { for j in 0..b.runs[i].tasks.len() { if b.runs[i].tasks[j].error == "Canceled by subagent_cancel" { b.runs[i].tasks[j].error = "Interrupted by session reload" } } }
+    })
+    let until = std.sys.Clock.now() + LEAVE_NS
+    while !live.is_empty_linear() && std.sys.Clock.now() < until {
+        let (next, _) = turn(board, move live)
+        live = next
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    live.drain_with { move c => finish(board, move c) }
+    save_dirty(board)
+    std.sync.Shared.release_mutex(move board)
+}

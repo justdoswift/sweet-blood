@@ -1,0 +1,8 @@
+namespace pi.catalog
+
+/// Generated from the model data of upstream pi-ai 1.12.0 (MIT) by bench/catalog.mjs. Tab-separated: provider, id,
+/// name, api, base url, flags, context, max output, prices (USD per billion tokens: input, output, cache read, cache
+/// write), thinking format, thinking level names that differ from pi's, extra levels, compat and thinking level map (JSON).
+pub const ROWS: str = r#"deepseek	deepseek-flash	DeepSeek V4.1 Flash	openai-completions	https://api.deepseek.com	rimc	1000000	384000	300	1200	6	0	deepseek		max	{"supportsStore":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true,"thinkingFormat":"deepseek","supportsStrictMode":true,"supportsMidConvoSystemMessages":true,"thinkingLevelMap":{"minimal":null,"low":"low","medium":null,"high":"high","max":"max"}}		{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}}
+deepseek	deepseek-v4-pro	DeepSeek V4 Pro	openai-completions	https://api.deepseek.com	rmc	1000000	384000	1320	3960	44	0	deepseek		max	{"supportsStore":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true,"thinkingFormat":"deepseek","supportsStrictMode":true,"thinkingLevelMap":{"minimal":null,"low":null,"medium":null,"high":"high","max":"max"}}		
+"#

@@ -1,0 +1,269 @@
+/// Subagents: what a run and its tasks are, and the graph over them. The supervisor (`subagent_run.blood`) runs
+/// them; scripts reach them as `tools.subagent` and the other tools of the namespace `subagents`.
+namespace pi.subagent
+
+pub const MAX_TASKS: u64 = 16;
+pub const DEFAULT_CONCURRENCY: u64 = 3;
+pub const MAX_CONCURRENCY: u64 = 8;
+pub const DEFAULT_RUNTIME_MS: u64 = 3600000;
+pub const CEILING_MS: u64 = 21600000;
+pub const REPLY_TIMEOUT_MS: u64 = 600000;
+pub const OUTPUT_CAP: u64 = 24576;
+pub const READ_ONLY: str = "read,grep,find,ls,codemode";
+pub const WRITING: str = "read,grep,find,ls,bash,edit,write,codemode";
+pub const TALK: str = "ask_parent,notify_parent,send_agent_message,poll_agent_messages";
+
+/// One task as the call asks for it.
+pub struct Spec {
+    agent: str,
+    task: str,
+    id: str = "",
+    prompt: str = "",
+    write: bool = false,
+    model: str = "",
+    thinking: str = "",
+    cwd: str = "",
+    tools: Vec<str> = [],
+    max_runtime_ms: u64 = 0,
+    needs: Vec<str> = [],
+}
+
+/// `status` is queued, starting, running, awaiting_parent, completed, failed or aborted.
+pub struct Task {
+    id: str,
+    agent: str,
+    task: str,
+    cwd: str,
+    status: str = "queued",
+    needs: Vec<str> = [],
+    wave: u64 = 0,
+    /// The system prompt the task brings, and the tools its child gets besides the talk tools.
+    prompt: str = "",
+    tools: Vec<str> = [],
+    agent_file: str = "",
+    model: str = "",
+    provider: str = "",
+    thinking: str = "",
+    model_note: str = "",
+    tools_note: str = "",
+    max_runtime_ms: u64 = 0,
+    started_ms: u64 = 0,
+    ended_ms: u64 = 0,
+    tool_calls: u64 = 0,
+    activity: str = "",
+    final_text: str = "",
+    error: str = "",
+    usage: pi.message.Usage = pi.message.Usage {},
+    turns: u64 = 0,
+    session_file: str = "",
+    branch: str = "",
+    stacked_on: str = "",
+    changed: Vec<str> = [],
+    diff_stat: str = "",
+    worktree_error: str = "",
+    /// "worktree", "in-place" or "" for a task that cannot write.
+    isolation: str = "",
+    isolation_reason: str = "",
+    /// Why the last answer of the child failed.
+    failure: str = "",
+    /// Set while a resumed session is asked to go on.
+    resume: str = "",
+    /// The child is gone and its work is saved.
+    settled: bool = false,
+    /// The calls of the answer the child is streaming: content index, tool, arguments so far.
+    coming: Vec<(u64, str, str)> = [],
+    /// The last `notify_parent` with `final`, the tool calls made by then, and what was changed by then.
+    report: str = "",
+    report_calls: u64 = 0,
+    report_artifacts: str = "",
+}
+
+pub struct Run {
+    id: str,
+    mode: str,
+    status: str = "queued",
+    notify_per_task: bool = true,
+    concurrency: u64 = 3,
+    created_ms: u64 = 0,
+    tasks: Vec<Task> = [],
+    /// The end of the run was reported.
+    ended: bool = false,
+}
+
+pub fn over(status: str) -> bool { status == "completed" || status == "failed" || status == "aborted" }
+
+pub fn Task.done(t: Task) -> bool { over(t.status) }
+
+pub fn Run.done(r: Run) -> bool { over(r.status) }
+
+/// Every task is over and its child is gone.
+pub fn Run.settled(r: Run) -> bool { !r.tasks.any({ t => !t.done() || !t.settled }) }
+
+pub fn id_of(spec: Spec, index: u64) -> str { if spec.id.is_empty() { "task_${index + 1}" } else { spec.id.clone() } }
+
+/// What each task waits for, or why the graph cannot run.
+pub fn resolve_needs(specs: Vec<Spec>, mode: str) -> Result<Vec<Vec<str>>, str> {
+    let ids: Vec<str> = []
+    for i in 0..specs.len() { ids.push(id_of(specs[i], i)) }
+    let edges: Vec<Vec<str>> = []
+    for i in 0..specs.len() {
+        let own: Vec<str> = []
+        if mode == "chain" {
+            if i > 0 { own.push(ids[i - 1].clone()) }
+        } else {
+            for need in specs[i].needs {
+                if !ids.contains(need) { return .Err("Task ${ids[i]} needs unknown task id: $need") }
+                if need == ids[i] { return .Err("Task ${ids[i]} cannot need itself.") }
+                if !own.contains(need) { own.push(need.clone()) }
+            }
+        }
+        edges.push(own)
+    }
+    let levels = waves(ids, edges)
+    let stuck: Vec<str> = []
+    for i in 0..ids.len() { if levels[i] == 0 { stuck.push(ids[i].clone()) } }
+    if stuck.len() > 0 { return .Err("Cycle in subagent needs: ${std.text.join(stuck, ", ")}") }
+    .Ok(edges)
+}
+
+/// The wave of each task, counted from 1; 0 for a task that a cycle keeps from ever running.
+pub fn waves(ids: Vec<str>, edges: Vec<Vec<str>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in ids { out.push(0u64) }
+    let settled: Vec<str> = []
+    let wave: u64 = 1
+    loop {
+        let ready: Vec<u64> = []
+        for i in 0..ids.len() {
+            if out[i] != 0 || edges[i].any({ n => !settled.contains(n) }) { continue }
+            ready.push(i)
+        }
+        if ready.is_empty() { return out }
+        for i in ready { out[i] = wave; settled.push(ids[i].clone()) }
+        wave += 1
+    }
+}
+
+/// The prompt of a task with the outputs of what it needs in front, in the order of `needs`.
+pub fn apply_upstream(task: str, needs: Vec<str>, outputs: Map<str, str>) -> str {
+    if needs.is_empty() {
+        if !task.contains("{previous}") { return task.clone() }
+        return "${std.text.replace(task, "{previous}", "")}\n\n(Note: {previous} was empty — no prior step output existed yet.)"
+    }
+    let first: str = outputs.get(needs[0]) ?? ""
+    let body = std.text.replace(task, "{previous}", first)
+    let blocks: Vec<str> = []
+    for need in needs {
+        let text: str = outputs.get(need) ?? "(no output)"
+        blocks.push("## Output of $need\n$text")
+    }
+    "${std.text.join(blocks, "\n\n")}\n\n---\n\n$body"
+}
+
+fn safe_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for c in id.chars() { if !(std.text.is_alphanumeric(c) || c == '_' || c == '-') { return false } }
+    true
+}
+
+fn spec_of(v: std.json.Value) -> Spec {
+    Spec {
+        agent: pi.tool.text_at(v, "agent"), task: pi.tool.text_at(v, "task"), id: pi.tool.text_at(v, "id"),
+        prompt: pi.tool.text_at(v, "prompt"), write: pi.tool.flag_at(v, "write", false), model: pi.tool.text_at(v, "model"),
+        thinking: pi.tool.text_at(v, "thinking"), cwd: pi.tool.text_at(v, "cwd"), tools: pi.tool.strings_at(v, "tools"),
+        max_runtime_ms: pi.tool.count_at(v, "maxRuntimeMs", 0), needs: pi.tool.strings_at(v, "needs"),
+    }
+}
+
+/// A call of the `subagent` tool.
+pub struct Call { mode: str, specs: Vec<Spec>, concurrency: u64, notify_per_task: bool, auto_await: bool }
+
+fn items(v: std.json.Value, key: str) -> Vec<Spec> {
+    let out: Vec<Spec> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(spec_of(x.to_owned())) } }
+    }
+    out
+}
+
+/// Reads the arguments, or says why no run can be made of them.
+pub fn read_call(v: std.json.Value) -> Result<Call, str> {
+    let chain = items(v, "chain")
+    let tasks = items(v, "tasks")
+    let has_chain = !chain.is_empty()
+    let has_tasks = !tasks.is_empty()
+    let single = !has_chain && !has_tasks && !pi.tool.text_at(v, "agent").is_empty() && !pi.tool.text_at(v, "task").is_empty()
+    if has_chain && has_tasks { return .Err("Provide either tasks (parallel) or chain (sequential), not both.") }
+    if !has_chain && !has_tasks && !single { return .Err("Provide one subagent mode: agent+task (single), tasks: [...] (parallel), or chain: [...] (sequential).") }
+    if has_chain || has_tasks {
+        let stray: Vec<str> = []
+        for k in ["write", "prompt", "tools", "model", "thinking"] { if v.get_view(k) is .Some(_) { stray.push(k.clone()) } }
+        if !stray.is_empty() {
+            let many = stray.len() > 1
+            return .Err("${std.text.join(stray, ", ")} ${if many { "describe" } else { "describes" }} a single agent. Set ${if many { "them" } else { "it" }} on each item of ${if has_chain { "chain" } else { "tasks" }} instead.")
+        }
+    }
+    let mode: str = if has_chain { "chain" } else if has_tasks { "parallel" } else { "single" }
+    let specs: Vec<Spec> = []
+    if single {
+        let one = spec_of(v)
+        one.id = ""
+        one.needs = []
+        specs.push(one)
+    } else {
+        let cwd = pi.tool.text_at(v, "cwd")
+        let limit = pi.tool.count_at(v, "maxRuntimeMs", 0)
+        for item in if has_tasks { tasks.clone() } else { chain.clone() } {
+            let s = item.clone()
+            if s.cwd.is_empty() { s.cwd = cwd.clone() }
+            if s.max_runtime_ms == 0 { s.max_runtime_ms = limit }
+            specs.push(s)
+        }
+    }
+    if specs.len() > MAX_TASKS { return .Err("Too many subagent tasks (${specs.len()}). Max is $MAX_TASKS.") }
+    let ids: Vec<str> = []
+    for s in specs {
+        if s.agent.is_empty() || s.task.is_empty() { return .Err("Every task needs `agent` and `task`.") }
+        if s.id.is_empty() { continue }
+        if !safe_id(s.id) { return .Err("Unsafe task id: \"${s.id}\" (allowed: letters, digits, _ and - only).") }
+        if ids.contains(s.id) { return .Err("Duplicate task id: ${s.id}") }
+        ids.push(s.id.clone())
+    }
+    for i in 0..specs.len() {
+        let generated = "task_${i + 1}"
+        if specs[i].id.is_empty() && ids.contains(generated) { return .Err("Generated task id $generated collides with an explicit id — rename the explicit id.") }
+    }
+    let wanted = pi.tool.limit_at(v, "concurrency", DEFAULT_CONCURRENCY)
+    .Ok(Call {
+        mode, specs, concurrency: std.num.max<u64>(1, std.num.min<u64>(wanted, MAX_CONCURRENCY)),
+        notify_per_task: pi.tool.flag_at(v, "notifyPerTask", true), auto_await: pi.tool.flag_at(v, "autoAwait", false),
+    })
+}
+
+/// The longest a child may run: its own limit, else the ceiling.
+pub fn runtime_limit(own: u64, auto_limit: bool) -> u64 {
+    if own > 0 { own } else if auto_limit { DEFAULT_RUNTIME_MS } else { CEILING_MS }
+}
+
+/// The tools a child gets besides the talk tools, and a note when the call overrode an agent file.
+pub fn toolset(spec: Spec, file_tools: Vec<str>) -> (Vec<str>, str) {
+    let allowed = (if spec.write { WRITING } else { READ_ONLY }).split(",")
+    let narrowed: Vec<str> = []
+    for t in file_tools { if allowed.contains(t) { narrowed.push(t.clone()) } }
+    if !spec.tools.is_empty() || spec.write {
+        let explicit = if spec.tools.is_empty() { allowed.clone() } else { spec.tools.clone() }
+        let note: str = if narrowed.is_empty() { "" } else { "explicit tools overrode agent-file tools (${std.text.join(narrowed, ", ")})" }
+        return (explicit, note)
+    }
+    (if narrowed.is_empty() { allowed } else { narrowed }, "")
+}
+
+pub fn can_write(tools: Vec<str>) -> bool { tools.any({ t => t == "bash" || t == "edit" || t == "write" }) }
+
+/// Cuts `text` to `max` bytes on a character boundary and says so.
+pub fn cap(text: str, max: u64 = OUTPUT_CAP) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = max
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    "${text[..end]}\n\n[Output truncated. Full child session is available in the session file.]"
+}

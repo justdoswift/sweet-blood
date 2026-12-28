@@ -1,0 +1,731 @@
+namespace pi.agent
+
+// What the agent does for extensions: keeping `ctx` current, telling them what happens and doing what they ask.
+fn flag(b: bool) -> str { if b { "true" } else { "false" } }
+
+fn model_fields(m: pi.model.Model) -> str {
+    "{\"provider\":${pi.tool.quoted(m.provider)},\"id\":${pi.tool.quoted(m.id)},\"name\":${pi.tool.quoted(m.name)},\"api\":${pi.tool.quoted(m.api)},\"reasoning\":${flag(m.has("r"))},\"contextWindow\":${m.context},\"maxTokens\":${m.max_output}}"
+}
+
+fn live(a: Agent) -> bool { a.host.ext.vm is .Some(_) }
+
+/// Rebuilds what `ctx` shows.
+pub fn Agent.sync(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    if !live(a) { return }
+    let have: Map<str, bool> = Map.new<str, bool>()
+    let models: Vec<str> = []
+    let unready: Vec<str> = []
+    for m in a.models.all() {
+        // One lookup per provider: a key can be a command to run.
+        let known = if (try have.get(m.provider)) is .Ok(k) { k } else {
+            let k = !a.models.key(m, false).is_empty() || m.base.starts_with("http://")
+            let _ = have.insert(m.provider.clone(), k)
+            k
+        }
+        if known || m.api == pi.virtual_models.API { models.push(model_fields(m)) } else if a.host.ext.reads_models { unready.push(model_fields(m)) }
+    }
+    let scoped: Vec<str> = []
+    if a.scope.len() > 0 {
+        for s in pi.resolve.scope(a.scope.clone(), a.models.available()).models {
+            scoped.push("{\"model\":${model_fields(s.model)}${if s.level.is_empty() { "" } else { ",\"thinkingLevel\":\"${s.level}\"" }}}")
+        }
+    }
+    let entries: Vec<str> = []
+    if a.host.ext.reads_session { for e in a.session.entries { entries.push(e.raw.clone()) } }
+    let used = pi.compact.size(a.messages)
+    let window = a.limits_model().context
+    let percent = if window > 0 { "${used * 100 / window}" } else { "null" }
+    let file = if a.session.path.is_empty() { "null" } else { pi.tool.quoted(a.session.path) }
+    let name = if a.name.is_empty() { "null" } else { pi.tool.quoted(a.name) }
+    a.host.ext.state = "{\"model\":${model_fields(a.model)},\"models\":[${std.text.join(models, ",")}],${if unready.len() > 0 { "\"unready\":[${std.text.join(unready, ",")}]," } else { "" }}\"scopedModels\":[${std.text.join(scoped, ",")}],\"thinking\":\"${a.thinking}\",\"sessionId\":\"${a.session.id}\",\"sessionFile\":$file,\"sessionName\":$name,\"mode\":\"${a.ui_mode}\",\"idle\":${flag(!a.running)},\"systemPrompt\":${pi.tool.quoted(a.system)},\"contextUsage\":{\"tokens\":$used,\"contextWindow\":$window,\"percent\":$percent},\"entries\":[${std.text.join(entries, ",")}],\"leaf\":${pi.tool.quoted(a.session.leaf)}}"
+    if a.host.ext.reads_media { a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"media\":${media_fields(a.models)}}" }
+    if a.host.ext.reads_themes {
+        let names: Vec<str> = []
+        for name in pi.theme.available_from(a.themes) { names.push(pi.tool.quoted(name)) }
+        a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"themes\":[${std.text.join(names, ",")}],\"themeInfo\":${a.theme_info()}}"
+    }
+    if a.host.ext.reads_colors && !a.host.theme.is_empty() {
+        if pi.theme.load_from(a.themes, a.host.theme, pi.theme.Terminal {}, "") is .Ok(t) { a.add_state("\"colors\":{${token_codes(t)}}") }
+    }
+    if a.host.ext.reads_footer {
+        let branch = pi.footer.branch(a.host.cwd)
+        a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"gitBranch\":${if branch.is_empty() { "null" } else { pi.tool.quoted(branch) }}}"
+    }
+    if a.host.ext.reads_prompt { a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"promptOptions\":${prompt_options(a)}}" }
+    if a.host.ext.reads_session { a.add_state("\"header\":${if a.session.header.is_empty() { "null" } else { a.session.header.clone() }},\"sessionDir\":${pi.tool.quoted(std.path.parent(a.session.path) ?? "")}") }
+    if a.host.ext.reads_context {
+        let ids: Vec<str> = []
+        for i in a.session.context_entries(a.session.leaf) { ids.push(pi.tool.quoted(a.session.entries[i].id)) }
+        let c = a.session.context()
+        let model = if c.model.is_empty() { "null" } else { "{\"provider\":${pi.tool.quoted(c.provider)},\"modelId\":${pi.tool.quoted(c.model)}}" }
+        a.add_state("\"contextIds\":[${std.text.join(ids, ",")}],\"contextSettings\":{\"thinkingLevel\":${pi.tool.quoted(c.thinking)},\"model\":$model}")
+    }
+    if a.host.ext.reads_settings { a.add_state("\"settings\":${pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted).all}") }
+    if a.host.ext.reads_commands {
+        let infos: Vec<str> = []
+        for f in a.host.ext.files { infos.push("${pi.tool.quoted(f)}:${a.res.source_info(f)}") }
+        a.add_state("\"resourceCommands\":[${std.text.join(pi.rpc.resource_commands(a), ",")}],\"sourceInfos\":{${std.text.join(infos, ",")}}")
+    }
+    a.host.ext.stale = true
+    a.host.ext.api_key = (a.models.override_key.clone(), a.models.override_provider.clone())
+}
+
+/// What `ctx.ui.getTheme` needs of every theme: its file and the escape of each token.
+fn Agent.theme_info(a: Agent) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for name in pi.theme.available_from(a.themes) {
+        let .Ok(t) = pi.theme.load_from(a.themes, name, pi.theme.Terminal {}, "") else { continue }
+        out.push("{\"name\":${pi.tool.quoted(name)},\"path\":${pi.tool.quoted(t.path)},${token_codes(t)}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The `fg` and `bg` members of a theme: the escape of each token.
+fn token_codes(t: pi.theme.Theme) -> str {
+    let fg: Vec<str> = []
+    let bg: Vec<str> = []
+    for token in pi.theme.TOKENS.split(" ") {
+        if token.ends_with("Bg") { bg.push("\"$token\":${pi.tool.quoted(t.bg_code(token))}") } else { fg.push("\"$token\":${pi.tool.quoted(t.fg_code(token))}") }
+    }
+    "\"fg\":{${std.text.join(fg, ",")}},\"bg\":{${std.text.join(bg, ",")}}"
+}
+
+fn Agent.add_state(mut a: Agent, members: str) {
+    a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},$members}"
+}
+
+pub fn Agent.ask_extensions(mut a: Agent, name: str, event: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears(name) { return std.json.Value.Null }
+    a.sync()
+    a.host.emit(name, event)
+}
+
+/// Sends an event to whoever reads the output and to the extensions that listen for it.
+fn Agent.tell(mut a: Agent, io: Io, line: str) needs { pi.World, std.tasks.Tasks } {
+    io.emit(line)
+    if !live(a) { return }
+    let v = std.json.Value.parse(line) ?? return
+    let _ = a.ask_extensions(pi.tool.text_at(v, "type"), line)
+}
+
+/// `thinking_level_changed`, when the level is no longer `previous`.
+pub fn Agent.announce_thinking(mut a: Agent, io: Io, previous: str) needs { pi.World, std.tasks.Tasks } {
+    if a.thinking != previous { a.tell(io, "{\"type\":\"thinking_level_changed\",\"level\":\"${a.thinking}\"}") }
+}
+
+fn Agent.message_event(mut a: Agent, io: Io, kind: str, m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
+    a.shown_markdown(kind, m)
+    if a.host.ext.hears(kind) { let _ = a.ask_extensions(kind, event_of(kind, m)) }
+    io.message(kind, m)
+}
+
+fn Agent.tell_shown(mut a: Agent, kind: str, text: str) needs { pi.World, std.tasks.Tasks } {
+    if a.host.columns == 0 || a.host.ext.markdown == 0 || a.host.screen.len() == 0 { return }
+    let width = a.host.columns - 2 * pi.settings.Settings.load(a.host.dir).output_pad()
+    let shown = a.host.markdown(kind, text, width)
+    a.host.screen[0].emit("{\"type\":\"markdown_shown\",\"texts\":[[${pi.tool.quoted(kind)},${pi.tool.quoted(text)},${pi.tool.quoted(shown)}]]}")
+}
+
+/// Tells the terminal screen what the extensions show in place of a message's text.
+fn Agent.shown_markdown(mut a: Agent, kind: str, m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
+    if a.host.columns == 0 || a.host.ext.markdown == 0 || a.host.screen.len() == 0 { return }
+    let width = a.host.columns - 2 * pi.settings.Settings.load(a.host.dir).output_pad()
+    let texts: Vec<(str, str)> = []
+    match m {
+        .User { text, .. } => if kind == "message_start" { texts.push(("user", text.clone())) },
+        .Assistant { reply } => if kind == "message_end" {
+            for b in reply.blocks {
+                match b {
+                    .Text { text } => texts.push(("assistant", text.clone())),
+                    .Thinking { text, .. } => texts.push(("assistant-thinking", text.clone())),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    if texts.len() == 0 { return }
+    let quoted: Vec<str> = []
+    for (of, text) in texts { quoted.push("[${pi.tool.quoted(of)},${pi.tool.quoted(text)},${pi.tool.quoted(a.host.markdown(of, text, width))}]") }
+    a.host.screen[0].emit("{\"type\":\"markdown_shown\",\"texts\":[${std.text.join(quoted, ",")}]}")
+}
+
+fn event_of(kind: str, m: pi.message.Message) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"$kind\",\"message\":")
+    m.put(mut out)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// A `message_end` handler may replace the finished message.
+fn Agent.message_end(mut a: Agent, io: Io, move m: pi.message.Message) -> pi.message.Message needs { pi.World, std.tasks.Tasks } {
+    let out = move m
+    if a.host.ext.hears("message_end") {
+        let v = a.ask_extensions("message_end", event_of("message_end", out))
+        if v.get_view("message") is .Some(raw) { if pi.message.Message.read(raw) is .Some(changed) { out = changed.clone() } }
+    }
+    a.shown_markdown("message_end", out)
+    io.message("message_end", out)
+    out
+}
+
+/// Offers the prompt to `input` handlers. False when one of them took it.
+pub fn Agent.input(mut a: Agent, mut text: str, mut images: Vec<pi.tool.Image>, behavior: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let sent = text.starts_with(pi.ext.SAID)
+    if sent {
+        text = text[1..].clone()
+        if a.host.ext.pictures.find_index({ p => p.0 == text }) is .Some(k) {
+            let (_, raw) = a.host.ext.pictures.remove(k) ?? ("", "")
+            let list = std.json.Value.parse(raw) ?? std.json.Value.Null
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { images.push(pi.tool.Image { mime: pi.tool.text_at(x.clone(), "mimeType"), data: pi.tool.text_at(x.clone(), "data") }) } }
+        }
+    }
+    if !a.host.ext.hears("input") { return true }
+    let shown: Vec<str> = []
+    for i in images { shown.push("{\"type\":\"image\",\"data\":\"${i.data}\",\"mimeType\":\"${i.mime}\"}") }
+    let source = if sent { "extension" } else if a.ui_mode == "rpc" { "rpc" } else { "interactive" }
+    let how = if behavior.is_empty() { "" } else { ",\"streamingBehavior\":\"$behavior\"" }
+    let v = a.ask_extensions("input", "{\"type\":\"input\",\"text\":${pi.tool.quoted(text)},\"images\":[${std.text.join(shown, ",")}],\"source\":\"$source\"$how}")
+    let what = pi.tool.text_at(v, "action")
+    if what == "handled" { return false }
+    if what != "transform" { return true }
+    text = pi.tool.text_at(v, "text")
+    if v.get_view("images") is .Some(list) {
+        images.clear()
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { images.push(pi.tool.Image { mime: pi.tool.text_at(x.clone(), "mimeType"), data: pi.tool.text_at(x.clone(), "data") }) } }
+    }
+    true
+}
+
+/// Lets handlers change the system prompt of this run, and returns the messages they add to it.
+pub fn Agent.before_start(mut a: Agent, prompt: str, images: Vec<pi.tool.Image>, mut system: str, custom: str = "") -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let added: Vec<str> = []
+    if !a.host.ext.hears("before_agent_start") { return added }
+    let shown: Vec<str> = []
+    for i in images { shown.push("{\"type\":\"image\",\"data\":\"${i.data}\",\"mimeType\":\"${i.mime}\"}") }
+    let said = if !custom.is_empty() { "\"messageType\":\"custom\",\"message\":$custom" }
+        else { "\"messageType\":\"user\",\"prompt\":${pi.tool.quoted(prompt)}${if shown.is_empty() { "" } else { ",\"images\":[${std.text.join(shown, ",")}]" }}" }
+    let v = a.ask_extensions("before_agent_start", "{\"type\":\"before_agent_start\",$said,\"systemPrompt\":${pi.tool.quoted(system)}}")
+    if v.get_view("systemPrompt") is .Some(_) { system = pi.tool.text_at(v, "systemPrompt") }
+    if v.get_view("messages") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { added.push(x.encode()) } } }
+    a.sections.clear()
+    if v.get_view("sections") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if !pi.context.named_section(keys[i]) {
+                a.host.ext.errors.push("{\"type\":\"extension_error\",\"event\":\"before_agent_start\",\"error\":${pi.tool.quoted("Invalid system prompt section name: ${keys[i]}")}}")
+                continue
+            }
+            if values[i].as_str() is .Some(text) && !text.is_empty() { a.sections.push((keys[i].clone(), text.clone())) }
+        }
+    }
+    added
+}
+
+/// What the handlers of `name` make of `messages`; `.None` when they leave them as they are.
+fn Agent.rewritten(mut a: Agent, name: str, messages: Vec<pi.message.Message>) -> Option<Vec<pi.message.Message>> needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears(name) { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"$name\",\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { out.push_byte(',') }
+        messages[i].put(mut out)
+    }
+    out.push_str("]}")
+    let v = a.ask_extensions(name, out.to_str() ?? "{}")
+    let list = v.get_view("messages") ?? return .None
+    let kept: Vec<pi.message.Message> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { if pi.message.Message.read(x) is .Some(m) { kept.push(m.clone()) } } }
+    .Some(move kept)
+}
+
+/// The conversation as this request sends it: handlers may change it without changing the session. `context`
+/// handlers do not see the system messages, and the replayed prompt and tools lead what they return.
+/// `context_with_system` handlers see and decide everything.
+fn Agent.context_messages(mut a: Agent) -> Vec<pi.message.Message> needs { pi.World, std.tasks.Tasks } {
+    let sent = a.messages.clone()
+    a.goal_context(mut sent)
+    if a.rewritten("context", pi.transcript.without_system(sent)) is .Some(changed) {
+        let list: Vec<pi.message.Message> = []
+        if pi.transcript.current(sent) is .Some(head) { list.push(pi.message.Message.System { change: head, at_ms: 0 }) }
+        for m in changed { list.push(m.clone()) }
+        sent = list
+    }
+    let led = pi.transcript.head(sent).is_some()
+    if a.rewritten("context_with_system", sent) is .Some(changed) {
+        if led && pi.transcript.head(changed).is_none() {
+            a.host.ext.errors.push("{\"type\":\"extension_error\",\"event\":\"context_with_system\",\"error\":\"Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with the replayed system message.\"}")
+        }
+        return changed.clone()
+    }
+    sent
+}
+
+/// Adds a message of `pi.sendMessage` or `before_agent_start` to the conversation.
+pub fn Agent.custom_message(mut a: Agent, raw: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(raw) ?? return
+    let content = custom_text(raw)
+    let images: Vec<pi.tool.Image> = []
+    let _ = pi.message.read_content(v, mut images)
+    // Upstream keeps a message without content as an empty list, and one with images as its blocks.
+    let saved = if v.get_view("content") is .Some(.Null) { "[]" } else if images.len() > 0 { pi.tool.raw_at(v, "content") } else { pi.tool.quoted(content) }
+    let display = pi.tool.flag_at(v, "display", false)
+    let details = pi.tool.raw_at(v, "details")
+    let id = a.session.add("custom_message", "\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"content\":$saved,\"display\":${flag(display)}${if details.is_empty() { "" } else { ",\"details\":$details" }}")
+    if pi.tool.text_at(v, "customType") == pi.goal.CONTINUATION {
+        if v.get_view("details") is .Some(d) { a.host.goal.delivered(pi.tool.text_at(d.to_owned(), "continuationId")) }
+    }
+    a.ids.push(id)
+    let m = pi.message.Message.User { text: content.clone(), images, at_ms: pi.now_ms() }
+    a.ran.push(m.clone())
+    a.messages.push(move m)
+    // Clients see the extension's message as its own role.
+    let message = "\"message\":{\"role\":\"custom\",\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"content\":$saved,\"display\":${flag(display)}${if details.is_empty() { "" } else { ",\"details\":$details" }},\"timestamp\":${pi.now_ms()}}"
+    for kind in ["message_start", "message_end"] { a.tell(io, "{\"type\":\"$kind\",$message}") }
+    if display {
+        let shown = pi.tool.text_at(v, "shown")
+        // The screen draws the message itself, under its type; a renderer's lines stand as they are.
+        if a.ui_mode != "tui" { notice(io, if shown.is_empty() { content } else { shown }) }
+        else {
+            if shown.is_empty() { a.tell_shown("custom", content) }
+            io.emit("{\"type\":\"custom_shown\",\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"content\":${pi.tool.quoted(content)},\"drawn\":${pi.tool.quoted(shown)}${if details.is_empty() { "" } else { ",\"details\":$details" }}}")
+        }
+    }
+}
+
+/// Adds what `pi.sendMessage` sent during a turn without asking for one.
+pub fn Agent.release(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let held = std.mem.replace(mut a.held, [])
+    for raw in held { a.custom_message(raw, io) }
+}
+
+/// The text of a `pi.sendMessage` message.
+pub fn custom_text(raw: str) -> str {
+    let v = std.json.Value.parse(raw) ?? return ""
+    let .Some(c) = v.get_view("content") else { return "" }
+    if c.as_str() is .Some(s) { s.clone() } else { block_text(c) }
+}
+
+fn block_text(list: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { if pi.tool.text_at(x.clone(), "type") == "text" { out.push(pi.tool.text_at(x.clone(), "text")) } } }
+    std.text.join(out, "\n")
+}
+
+fn notice(io: Io, text: str) needs { pi.World, std.tasks.Tasks } {
+    io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(text)}}")
+}
+
+fn prompt_options(a: pi.agent.Agent) -> str needs { pi.World, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    for (path, content) in a.res.files { files.push("{\"path\":${pi.tool.quoted(path)},\"content\":${pi.tool.quoted(content)}}") }
+    let skills: Vec<str> = []
+    for s in a.res.skills { skills.push("{\"name\":${pi.tool.quoted(s.name)},\"description\":${pi.tool.quoted(s.about)},\"filePath\":${pi.tool.quoted(s.path)}}") }
+    "{\"contextFiles\":[${std.text.join(files, ",")}],\"skills\":[${std.text.join(skills, ",")}],\"appendSystemPrompt\":${pi.tool.quoted(a.res.append)}}"
+}
+
+fn media_fields(r: pi.model.Registry) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    // One key lookup per provider, as for the chat models.
+    let have: Map<str, bool> = Map.new<str, bool>()
+    for kind in ["classifier", "image"] {
+        for m in pi.classify.listed(r, kind, "") {
+            let known = if (try have.get(m.provider)) is .Ok(k) { k } else {
+                let k = !r.key(m).is_empty()
+                let _ = have.insert(m.provider.clone(), k)
+                k
+            }
+            out.push("{\"type\":\"$kind\",\"available\":$known,\"provider\":${pi.tool.quoted(m.provider)},\"id\":${pi.tool.quoted(m.id)},\"name\":${pi.tool.quoted(m.name)},\"api\":${pi.tool.quoted(m.api)},\"baseUrl\":${pi.tool.quoted(m.base)}}")
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Runs the extension timers that are due between runs, does what they asked for, and brings the speed status up to date.
+pub fn pi.agent.Agent.tick(mut a: pi.agent.Agent, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    if a.host.tick() { a.flush(io) }
+    a.tps_show(io)
+    pi.subagent.idle(mut a)
+}
+
+/// Does what handlers asked for, in the order they asked.
+fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    while a.host.ext.actions.len() > 0 {
+        let (op, raw) = a.host.ext.actions.remove(0) ?? break
+        let v = std.json.Value.parse(raw) ?? continue
+        if op == "entry" {
+            let id = a.session.add("custom", "\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"data\":${pi.tool.raw_at(v, "data")}")
+            if a.session.at(id) is .Some(i) { let line = "{\"type\":\"entry_appended\",\"entry\":${a.session.entries[i].raw}}"; a.tell(io, line) }
+            let shown = pi.tool.text_at(v, "shown")
+            if !shown.is_empty() { notice(io, shown) }
+        } else if op == "usage" {
+            let usage = pi.message.Usage.read(std.json.Value.parse(pi.tool.raw_at(v, "usage")) ?? std.json.Value.Null)
+            let raw = std.bytes.Bytes.new()
+            usage.put(mut raw)
+            let _ = a.session.add_usage(pi.tool.text_at(v, "kind"), pi.tool.text_at(v, "provider"), pi.tool.text_at(v, "model"), raw.to_str() ?? "{}", pi.tool.text_at(v, "note"))
+            a.usage.add(usage)
+        } else if op == "say" {
+            let text = pi.tool.text_at(v, "text")
+            let how = pi.tool.text_at(v, "deliverAs")
+            if a.running && (how == "steer" || how == "followUp") {
+                let said = "${pi.ext.SAID}$text"
+                let images: Vec<pi.tool.Image> = []
+                if a.input(mut said, mut images, how) {
+                    a.enqueue(how == "followUp", pi.agent.Queued { text: said, images })
+                    io.emit(a.queue_event())
+                }
+            } else { a.host.ext.say.push("${pi.ext.SAID}$text") }
+        } else if op == "message" {
+            let how = pi.tool.text_at(v, "deliverAs")
+            if how == "nextTurn" { a.next_turn.push(raw.clone()) }
+            // While a run is under way or starting, the message joins it.
+            else if a.running && (how == "followUp" || how == "steer" || how.is_empty() && pi.tool.flag_at(v, "triggerTurn", false)) {
+                a.enqueue(how == "followUp", pi.agent.Queued { text: custom_text(raw), custom: raw.clone() })
+                io.emit(a.queue_event())
+            } else if pi.tool.flag_at(v, "triggerTurn", false) { a.host.ext.say.push("\x00$raw") }
+            // Now it could come between a tool call and its result.
+            else if a.running { a.held.push(raw.clone()) }
+            else { a.custom_message(raw, io) }
+        } else if op == "name" {
+            a.rename(pi.tool.text_at(v, "name"), io)
+        } else if op == "label" {
+            let label = pi.tool.text_at(v, "label")
+            let _ = a.session.add("label", "\"targetId\":${pi.tool.quoted(pi.tool.text_at(v, "entryId"))}${if label.is_empty() { "" } else { ",\"label\":${pi.tool.quoted(label)}" }}")
+        } else if op == "thinking" {
+            let level = pi.tool.text_at(v, "level")
+            let was = a.thinking.clone()
+            if pi.model.known_level(level) { a.set_thinking(level) }
+            a.announce_thinking(io, was)
+        } else if op == "model" {
+            let id = pi.tool.text_at(v, "id")
+            let provider = pi.tool.text_at(v, "provider")
+            if a.models.all().find_index({ m => m.id == id && m.provider == provider }) is .Some(i) {
+                a.switch_model(a.models.all()[i].clone())
+            }
+        } else if op == "provider" { a.provider_change(v) }
+        else if op == "virtual" { a.virtual_change(v) }
+        else if op == "mcp" {
+            let name = pi.tool.text_at(v, "name")
+            let config = pi.tool.raw_at(v, "config")
+            if a.mcp || config.is_empty() { a.host.adopt(name, config) }
+            else { a.host.ext.notices.push("MCP server \"$name\" is registered, but no loaded extension connects it: MCP is off") }
+        }
+        else if op == "theme" {
+            let name = pi.tool.text_at(v, "name")
+            let wrong = pi.settings.put("${a.host.dir}/settings.json", ["theme"], pi.tool.quoted(name))
+            if !wrong.is_empty() { notice(io, wrong) }
+            else if a.ui_mode == "tui" { io.emit("{\"type\":\"theme_changed\",\"name\":${pi.tool.quoted(name)}}") }
+        }
+        else if op == "abort" { io.stop.cancel() }
+        else if op == "shutdown" { a.host.ext.quit = true }
+        else if op == "compact" {
+            let why = pi.compact.run(mut a, "manual", pi.tool.text_at(v, "customInstructions"), io)
+            let last = ""
+            if why.is_empty() { for e in a.session.entries { if e.kind == "compaction" { last = e.raw.clone() } } }
+            a.host.callback(pi.tool.text_at(v, "callback"), why, last)
+        }
+        else if op == "reload" { a.reload() }
+        else if op == "new" || op == "tree" || op == "switch" || op == "fork" {
+            let (ok, text) = a.session_request(raw, io)
+            if !ok { notice(io, text) }
+        }
+    }
+}
+
+/// Does what `ctx.newSession`, `fork`, `switchSession` or `navigateTree` asked for: `{ cancelled }`, or why it cannot.
+pub fn Agent.session_request(mut a: Agent, raw: str, io: Io) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    // What the handler asked for before comes first.
+    a.apply(io)
+    let v = std.json.Value.parse(raw) ?? return (false, "malformed request")
+    let op = pi.tool.text_at(v, "op")
+    let editor = ""
+    if op == "new" {
+        if !a.new_session(pi.tool.text_at(v, "parentSession")) { return replied(true) }
+        if pi.tool.flag_at(v, "setup", false) {
+            for (kind, members, id) in a.host.setup(pi.tool.text_at(v, "callback")) { let _ = a.session.add(kind, members, id) }
+            a.replay()
+        }
+    } else if op == "switch" {
+        let before = a.session.id.clone()
+        let got = pi.commands.scripted(mut a, "/resume ${pi.tool.text_at(v, "path")}", io)
+        if got is .Some(o) { if o.failed { return (false, o.text.clone()) } }
+        if a.session.id == before { return replied(true) }
+    } else if op == "fork" {
+        match a.fork_session(pi.tool.text_at(v, "entryId"), pi.tool.text_at(v, "position") == "at") {
+            .Done { text } => { a.replay(); editor = text.clone() }
+            .Cancelled => return replied(true),
+            .Refused { why } => return (false, why.clone()),
+        }
+    } else {
+        let moved = pi.branch.navigate(mut a, pi.tool.text_at(v, "targetId"), pi.tool.flag_at(v, "summarize", false), pi.tool.text_at(v, "customInstructions"), pi.tool.flag_at(v, "replaceInstructions", false), pi.tool.text_at(v, "label"), io)
+        if !moved.error.is_empty() { return (false, moved.error.clone()) }
+        if a.ui_mode == "tui" && !moved.editor.is_empty() { a.host.show("{\"method\":\"set_editor_text\",\"text\":${pi.tool.quoted(moved.editor)}}") }
+        return replied(moved.cancelled || moved.aborted)
+    }
+    a.sync()
+    let follows = pi.tool.text_at(v, "callback")
+    if !follows.is_empty() {
+        let d = a.converse("callback", follows, "{\"replaced\":true}", io)
+        if !d.ok { return (false, "withSession: ${d.text}") }
+    }
+    if a.ui_mode == "tui" && !editor.is_empty() { a.host.show("{\"method\":\"set_editor_text\",\"text\":${pi.tool.quoted(editor)}}") }
+    replied(false)
+}
+
+fn replied(cancelled: bool) -> (bool, str) { (true, "{\"cancelled\":$cancelled}") }
+
+fn Agent.provider_change(mut a: Agent, v: std.json.Value) needs { pi.World, std.tasks.Tasks } {
+    let name = pi.tool.text_at(v, "name")
+    let .Some(config) = v.get_view("config") else {
+        a.models.registered.retain({ p => p.0 != name })
+        // What the provider replaced comes back from disk.
+        a.models = a.models.reloaded()
+        a.host.ext.provided = a.models.registered.clone()
+        a.refresh_model()
+        return
+    }
+    let before = a.models.problems.len()
+    let listed = a.extension_models(name, config.clone())
+    pi.model.add_provider(mut a.models, name, listed)
+    a.host.ext.provided = a.models.registered.clone()
+    for i in before..a.models.problems.len() { a.host.notes.push(a.models.problems[i].clone()) }
+    a.refresh_model()
+}
+
+/// The model in use takes what the registry now says about it, such as a provider's new base URL.
+fn Agent.refresh_model(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    if a.models.find(a.model.id, a.model.provider) is .Some(m) { if m.id == a.model.id && m.provider == a.model.provider { a.model = m.clone() } }
+}
+
+/// Runs the extension shortcut on `key`, if there is one.
+pub fn Agent.shortcut(mut a: Agent, key: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.sync()
+    if a.host.shortcut(key) { a.flush(io) }
+}
+
+/// Runs an extension's `/command` and what it asked for.
+pub fn Agent.extension_command(mut a: Agent, name: str, args: str, io: Io) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    a.sync()
+    let got = a.command(name, args, io)
+    if got.is_some() { a.flush(io) }
+    got
+}
+
+/// `!command`: what an extension answers instead of running it here, if one does. A handler that failed gives a
+/// failed outcome without `structured`, and the command must not run.
+pub fn Agent.user_bash(mut a: Agent, command: str, excluded: bool, each: |str| -> ()) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("user_bash") { return .None }
+    let v = a.ask_extensions("user_bash", "{\"type\":\"user_bash\",\"command\":${pi.tool.quoted(command)},\"excludeFromContext\":${flag(excluded)},\"cwd\":${pi.tool.quoted(a.host.cwd)}}")
+    // A handler that fails must not let the command run here instead.
+    if v.get_view("error") is .Some(_) { return .Some(pi.tool.bad(pi.tool.text_at(v, "error"))) }
+    let .Some(r) = v.get_view("result") else { return .None }
+    let code = pi.tool.count_at(r, "exitCode", 0)
+    let text = pi.tool.text_at(r, "output")
+    // What `operations` printed is cleaned and cut as the local shell's output is.
+    if v.get_view("chunks") is .Some(list) {
+        let pieces: Vec<str> = []
+        let data: Vec<u8> = []
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { break }
+            let bytes = pi.ext.bytes_of(c.to_owned())
+            pieces.push(std.text.from_utf8_lossy(bytes))
+            for b in bytes { data.push(b) }
+        }
+        for d in pi.tools.cleaned(pieces) { each(d.clone()) }
+        return .Some(pi.tools.reported(data, a.host.command_shell().env, .Some(code), "", 0, true))
+    }
+    let full = pi.tool.text_at(r, "fullOutputPath")
+    let details = if !pi.tool.flag_at(r, "truncated", false) { "" } else { "{\"truncation\":{\"content\":${pi.tool.quoted(text)}}${if full.is_empty() { "" } else { ",\"fullOutputPath\":${pi.tool.quoted(full)}" }}}" }
+    let cancelled = pi.tool.flag_at(r, "cancelled", false)
+    .Some(pi.tool.Outcome { text: if cancelled { "$text\n\nCommand aborted" } else { text }, failed: cancelled || code != 0, structured: if cancelled { "" } else { "{\"exit_code\":$code}" }, details })
+}
+
+/// Asks the user's extensions whether to trust a project that brings resources of its own.
+fn Agent.trust(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    if a.host.trusted || !a.host.ext.hears("project_trust") || !pi.trust.required(a.host.cwd, a.host.home) { return }
+    // A handler may ask the user, so the terminal asks once its screen is up.
+    if a.ui_mode == "tui" && a.host.screen.len() == 0 { return }
+    let v = a.ask_extensions("project_trust", "{\"type\":\"project_trust\",\"cwd\":${pi.tool.quoted(a.host.cwd)}}")
+    let said = pi.tool.text_at(v, "trusted")
+    if said != "yes" && said != "no" { return }
+    a.host.ask_trust = false
+    if pi.tool.flag_at(v, "remember", false) { let _ = pi.trust.set(a.host.dir, a.host.cwd, .Some(said == "yes")) }
+    if said == "no" { return }
+    a.host.trusted = true
+    a.host.keep_extensions = true
+    a.load_resources()
+}
+
+/// What `project_trust` handlers say to a start of the terminal.
+pub fn Agent.trust_on_screen(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    a.trust()
+    if a.host.trusted { a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.composed) }
+}
+
+/// Tells extensions that a session is in front of them, and takes the resource paths they add.
+pub fn Agent.started(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    // A front end that listens already hears what the handlers add.
+    let quiet = if a.host.screen.len() > 0 { a.host.screen[0].share() } else { Io.new(Out.None, a.host.stop) }
+    a.started_to(quiet)
+    quiet.close()
+}
+
+/// As `started`, and streams what the handlers appended to `io`.
+pub fn Agent.started_to(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.goal_restore()
+    a.goal_flush(io)
+    a.mode_widget(io)
+    a.tps_show(io)
+    if !live(a) { return }
+    a.apply(io)
+    let reason = a.host.ext.reason.clone()
+    a.host.ext.reason = "reload"
+    if !a.pinned { a.restore_virtual() }
+    let _ = a.ask_extensions("session_start", "{\"type\":\"session_start\",\"reason\":\"$reason\",\"sessionId\":\"${a.session.id}\"}")
+    let found = a.ask_extensions("resources_discover", "{\"type\":\"resources_discover\",\"cwd\":${pi.tool.quoted(a.host.cwd)},\"reason\":\"${if reason == "reload" { "reload" } else { "startup" }}\"}")
+    let want = a.composed.clone()
+    let more = false
+    for p in pi.tool.strings_at(found, "skillPaths") { want.extra_skills.push(p.clone()); more = true }
+    for p in pi.tool.strings_at(found, "promptPaths") { want.extra_templates.push(p.clone()); more = true }
+    if found.get_view("origins") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i).map({ move v => v.to_owned() }) ?? break
+            let file = pi.tool.text_at(x, "file")
+            let name = pi.context.leaf(file)
+            if name.ends_with(".js") { name = name[0..name.len() - 3].clone() }
+            want.origins.push(pi.context.Origin { root: pi.tools.resolve(pi.tool.text_at(x, "path"), a.host.cwd, a.host.home), source: "extension:$name", scope: "temporary", origin: "top-level", base: std.path.parent(file) ?? "" })
+        }
+    }
+    if more { a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, want) }
+    else { a.res.origins = want.origins.clone() }
+    a.apply(io)
+}
+
+fn cut_off(over: std.sync.Atomic<bool>, stop: std.tasks.CancelSource) needs { pi.Crew } {
+    let until = std.sys.Clock.now() + 5000000000
+    while !over.load(std.sync.Ordering.Acquire) {
+        if std.sys.Clock.now() >= until { stop.cancel(); return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// The exit status a signal asked for, 0 while none arrived.
+pub fn Agent.signalled(a: Agent) -> u64 { pi.shutdown.signalled(a.ending) }
+
+/// The last word extensions get before the session goes away. A quit says it once, and its handlers run to the end
+/// also when the run before them was stopped.
+pub fn Agent.shutdown_event(mut a: Agent, reason: str) needs { pi.World, std.tasks.Tasks } {
+    if reason == "quit" { std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, std.tasks.CancelSource.new())) }
+    if a.signalled() != 0 { a.host.ext.closed = true }
+    let over = std.sync.Atomic.new(false)
+    let stop = a.host.stop.share()
+    // With nobody left to wait for it, cleanup that hangs is cut off.
+    let bounded = a.host.ext.closed
+    scope {
+        let timer = fork { if bounded { cut_off(over, stop) } }
+        let _ = a.ask_extensions("session_shutdown", "{\"type\":\"session_shutdown\",\"reason\":\"$reason\"}")
+        over.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move timer)
+    }
+    std.tasks.CancelSource.close(move stop)
+    if reason == "quit" { a.host.ext.hears.retain({ e => e != "session_shutdown" }) }
+}
+
+/// False when a `session_before_*` handler cancels.
+pub fn Agent.allowed(mut a: Agent, name: str, fields: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let v = a.ask_extensions(name, "{\"type\":\"$name\"$fields}")
+    !pi.tool.flag_at(v, "cancel", false)
+}
+
+/// What a `session_before_compact` handler decided: to cancel, or what to store instead of the model's summary.
+pub struct Proposal { cancel: bool = false, summary: Option<str> = .None, raw: std.json.Value = std.json.Value.Null }
+
+/// Summary, first kept entry, tokens before, details and usage: what the handler left out comes from `p`.
+pub fn Proposal.given(x: Proposal, p: pi.compact.Prep) -> (str, str, u64, str, str) {
+    let kept = pi.tool.text_at(x.raw, "firstKeptEntryId")
+    ((x.summary ?? "").clone(), if kept.is_empty() { p.first_kept.clone() } else { kept }, pi.tool.count_at(x.raw, "tokensBefore", p.tokens_before), pi.tool.raw_at(x.raw, "details"), pi.tool.raw_at(x.raw, "usage"))
+}
+
+pub fn Agent.before_compact(mut a: Agent, reason: str, focus: str, again: bool, preparation: str) -> Proposal needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("session_before_compact") { return Proposal {} }
+    let branch: Vec<str> = []
+    for i in a.session.path_to(a.session.leaf) { branch.push(a.session.entries[i].raw.clone()) }
+    let v = a.ask_extensions("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"$reason\",\"willRetry\":$again,\"customInstructions\":${pi.tool.quoted(focus)},\"preparation\":$preparation,\"branchEntries\":[${std.text.join(branch, ",")}]}")
+    if pi.tool.flag_at(v, "cancel", false) { return Proposal { cancel: true } }
+    let .Some(c) = v.get_view("compaction") else { return Proposal {} }
+    Proposal { summary: .Some(pi.tool.text_at(c, "summary")), raw: c.to_owned() }
+}
+
+pub fn Agent.compacted(mut a: Agent, reason: str, id: str, again: bool, from_extension: bool) needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("session_compact") { return }
+    let i = a.session.at(id) ?? return
+    let _ = a.ask_extensions("session_compact", "{\"type\":\"session_compact\",\"reason\":\"$reason\",\"willRetry\":$again,\"fromExtension\":${flag(from_extension)},\"compactionEntry\":${a.session.entries[i].raw}}")
+}
+
+fn Agent.model_selected(mut a: Agent, previous: pi.model.Model, source: str) needs { pi.World, std.tasks.Tasks } {
+    if previous.id == a.model.id && previous.provider == a.model.provider { return }
+    a.tps_reset()
+    let _ = a.ask_extensions("model_select", "{\"type\":\"model_select\",\"model\":${model_fields(a.model)},\"previousModel\":${model_fields(previous)},\"source\":\"$source\"}")
+}
+
+fn Agent.thinking_selected(mut a: Agent, previous: str) needs { pi.World, std.tasks.Tasks } {
+    if previous == a.thinking { return }
+    a.tps_reset()
+    let _ = a.ask_extensions("thinking_level_select", "{\"type\":\"thinking_level_select\",\"level\":\"${a.thinking}\",\"previousLevel\":\"$previous\"}")
+}
+
+/// Tells handlers the `name` lines that were set aside while they could not run.
+fn Agent.updates_heard(mut a: Agent, tap: std.sync.Channel<str>, name: str) needs { pi.World, std.tasks.Tasks } {
+    while tap.try_recv() is .Ok(line) {
+        if line.starts_with("{\"type\":\"$name\"") { let _ = a.ask_extensions(name, line) }
+    }
+}
+
+/// Warns once when a Radius model goes from membership credits to pay-as-you-go.
+fn Agent.billed(mut a: Agent, r: pi.message.Reply) {
+    for (status, headers) in r.responses {
+        if status < 200 || status >= 300 { continue }
+        let pool = ""
+        if r.api == "pi-messages" { for (name, value) in headers { if std.text.lower(name) == "x-radius-credit-pool" { pool = value.clone() } } }
+        // Other providers and routes with the user's own key report none.
+        if pool != "plan" && pool != "payg" { a.credit_pool = ""; continue }
+        let own = "${r.provider}/${r.model} "
+        if pool == "payg" && a.credit_pool == "${own}plan" { a.host.notes.push("Your Radius membership credits have been used up. This model is now using pay-as-you-go credits.") }
+        a.credit_pool = "$own$pool"
+    }
+}
+
+/// "(sub)" or "(payg)" for the selected model's credit pool, "" when its last response named none.
+pub fn Agent.credit_label(a: Agent) -> str {
+    let own = "${a.model.provider}/${a.model.id} "
+    if a.credit_pool == "${own}plan" { "(sub)" } else if a.credit_pool == "${own}payg" { "(payg)" } else { "" }
+}
+
+/// Shows handlers the request about to be sent: its headers, then its body.
+fn Agent.provider_hooks(mut a: Agent, mut q: pi.provider.Ask) needs { pi.World, std.tasks.Tasks } {
+    let headers = a.host.ext.hears("before_provider_headers")
+    let body = a.host.ext.hears("before_provider_request")
+    if !headers && !body { return }
+    let key = a.models.key(a.model)
+    if headers {
+        let own: Vec<(str, str)> = []
+        for (name, raw) in a.model.headers { own.push((name.clone(), pi.resolve_value(raw))) }
+        let before = pi.provider.headers(a.model, q, key, own)
+        let shown: Vec<str> = []
+        for (name, value) in before { shown.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+        let v = a.ask_extensions("before_provider_headers", "{\"type\":\"before_provider_headers\",\"headers\":{${std.text.join(shown, ",")}}}")
+        if v.get_view("headers") is .Some(.Object { keys, values }) {
+            let sent: Vec<(str, str)> = []
+            for i in 0..values.len() { sent.push((keys[i].clone(), values[i].as_str() ?? "")) }
+            // A header the handler removed is blanked, which drops it from the request.
+            for (name, _) in before { if !sent.any({ h => h.0 == name }) { sent.push((name.clone(), "")) } }
+            q.headers = move sent
+        }
+    }
+    if body {
+        let (_, raw) = pi.provider.payload(a.model, q, key)
+        let v = a.ask_extensions("before_provider_request", "{\"type\":\"before_provider_request\",\"payload\":$raw}")
+        let changed = pi.tool.raw_at(v, "payload")
+        if !changed.is_empty() { q.payload = changed }
+    }
+}

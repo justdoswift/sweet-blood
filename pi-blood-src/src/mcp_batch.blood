@@ -1,0 +1,185 @@
+namespace pi.mcp
+
+// Calls run at once: each HTTP request in a fork, which only reads and writes its own stream, and each stdio request
+// in its server. What needs a server's state (session, sign-in, resuming) is done on the main task, one reply at a time.
+
+/// One `tools/call`: its params and how long it may wait for a sign-in to recover.
+pub struct Outgoing { params: str, limit_ms: u64 }
+
+/// What a fork read.
+pub struct Reply {
+    status: u64 = 0,
+    session: str = "",
+    challenge: str = "",
+    error: str = "",
+    messages: Vec<str>,
+    last_id: str = "",
+    retry_ms: u64 = 0,
+}
+
+pub struct Request { url: str, body: str, headers: Vec<(str, str)>, cwd: str, id: u64, timeout_ms: u64, max: u64 }
+
+/// A request whose reply is waited for in turns, see [[Server.look]].
+pub struct Wait { id: u64, method: str, params: str, round: u64, relisted: bool, deadline: u64, window: u64 }
+
+/// The server's own name of the tool that `call_params` calls.
+pub fn tool_of(params: str) -> str { pi.tool.text_at(std.json.Value.parse(params) ?? std.json.Value.Null, "name") }
+
+/// The request [[exchange]] sends for a `tools/call`.
+pub fn Server.prepare(mut s: Server, c: Outgoing) -> (u64, Request) needs { pi.World, std.tasks.Tasks } {
+    s.renew()
+    let id = s.next_id
+    s.next_id += 1
+    let body = s.body(id, "tools/call", c.params, "")
+    s.asked.insert(id, Sent { method: "tools/call", params: c.params.clone() })
+    let headers: Vec<(str, str)> = []
+    for (name, value) in s.sent { headers.push((name.clone(), value.clone())) }
+    if !s.bearer.is_empty() { headers.push(("authorization", "Bearer ${s.bearer}")) }
+    headers.push(("accept", "application/json, text/event-stream"))
+    if !s.version.is_empty() { headers.push(("mcp-protocol-version", s.version.clone())) }
+    if !s.session.is_empty() { headers.push(("mcp-session-id", s.session.clone())) }
+    for (name, value) in s.mirrored("tools/call", c.params) { headers.push((name.clone(), value.clone())) }
+    (id, Request { url: s.config.url.clone(), body, headers, cwd: s.cwd.clone(), id, timeout_ms: s.config.timeout_ms, max: s.max_message })
+}
+
+pub fn Server.waiting(mut s: Server, id: u64, limit_ms: u64) -> Wait needs { pi.World, std.tasks.Tasks } {
+    let sent = s.asked.remove(id) ?? Sent { method: "", params: "" }
+    let window = limit_ms * 1000000
+    Wait { id, method: sent.method.clone(), params: sent.params.clone(), round: sent.round, relisted: sent.relisted, deadline: std.sys.Clock.now() + window, window }
+}
+
+/// Reads for up to `slice_ns` and gives the result of `w` once it is there. Answers what a stateless server asks for
+/// along the way and sends the request again until it completes. `told` gets the progress the server reports.
+pub fn Server.look(mut s: Server, mut w: Wait, stop: std.tasks.CancelSource, told: |str| -> (), slice_ns: u64) -> Option<std.json.Value> needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if !s.replies.contains(w.id) {
+        if s.kids.is_empty_linear() { fail Failure { text: "the server did not answer" } }
+        let open = s.pump(std.num.min<u64>(w.window, slice_ns))
+        // Progress on this request renews its time.
+        if s.progressed == w.id { s.progressed = 0; w.deadline = std.sys.Clock.now() + w.window; told(s.progress) }
+        if !s.replies.contains(w.id) {
+            if !open {
+                s.drain_errors()
+                s.ended()
+                fail s.closed()
+            }
+            let aborted = stop.is_cancelled()
+            if !aborted && std.sys.Clock.now() < w.deadline { return .None }
+            let why = if aborted { "Aborted" } else { "Request timed out" }
+            // The protocol forbids cancelling `initialize`.
+            if w.method != "initialize" { let _ = try s.tell("notifications/cancelled", "{\"requestId\":${w.id},\"reason\":\"$why\"}") }
+            if aborted { fail Failure { text: "MCP request aborted" } }
+            fail Failure { text: "MCP request timed out after ${w.window / 1000000}ms", timeout: true }
+        }
+    }
+    let raw = s.replies.remove(w.id) ?? ""
+    let v = std.json.Value.parse(raw) ?? fail Failure { text: "the server sent malformed JSON" }
+    if v.get_view("error") is .Some(e) {
+        let code: i64 = 0
+        if e.get_view("code") is .Some(n) { code = n.as_i64() ?? 0 }
+        if code == -32020 && w.method == "tools/call" && s.version == STATELESS && !w.relisted {
+            let _ = s.tools([])?
+            let id = s.submit(Sent { method: w.method.clone(), params: w.params.clone(), relisted: true }, "", .None)?
+            w = s.waiting(id, w.window / 1000000)
+            return .None
+        }
+        fail Failure { text: pi.tool.text_at(e, "message"), code }
+    }
+    let result = v.get("result") ?? fail Failure { text: "the reply has no result" }
+    if s.version != STATELESS || w.method == "server/discover" || w.method == "subscriptions/listen" { return .Some(result) }
+    let more = s.follow_up(w.method, result, w.round)?
+    let .Some(extra) = more else { return .Some(result) }
+    let id = s.submit(Sent { method: w.method.clone(), params: w.params.clone(), round: w.round + 1 }, extra, .None)?
+    w = s.waiting(id, w.window / 1000000)
+    .None
+}
+
+/// Takes in one reply, or sends the request again when it was refused without being run.
+pub fn Server.settle(mut s: Server, move reply: Reply, id: u64, call: Outgoing, stop: std.tasks.CancelToken, until: u64) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if stop.is_cancelled() { fail Failure { text: "MCP request aborted" } }
+    if !reply.error.is_empty() { fail Failure { text: reply.error.clone(), network: true } }
+    if !reply.challenge.is_empty() { s.challenge = reply.challenge.clone() }
+    let status = reply.status
+    if status == 401 || status == 403 || (status == 404 && !s.session.is_empty()) {
+        let body = s.body(id, "tools/call", call.params, "")
+        if std.sys.Clock.now() >= until { fail Failure { text: "MCP request timed out after ${call.limit_ms}ms", timeout: true } }
+        s.post_until(body, id, s.mirrored("tools/call", call.params), .Some(stop), until)?
+        return
+    }
+    if s.version != STATELESS && !reply.session.is_empty() { s.session = reply.session.clone() }
+    for m in reply.messages { let _ = s.take(m) }
+    if s.replies.contains(id) { return }
+    if status >= 300 {
+        let text = std.text.join(reply.messages, "")
+        fail Failure { text: if text.is_empty() { "MCP HTTP request failed with status $status" } else { "MCP HTTP request failed with status $status: $text" }, status: status.to_u16() }
+    }
+    let events = Events { last_id: reply.last_id.clone(), retry_ms: reply.retry_ms }
+    s.resume(id, mut events, .Some(stop))?
+    if !s.replies.contains(id) { fail Failure { text: "MCP response stream failed: stream ended without a response" } }
+}
+
+fn post_request(url: str, body: str, headers: Vec<(str, str)>, timeout_ms: u64) -> Option<http.ClientRequest> {
+    let r = http.ClientRequest.post(url).with_json_body(body)
+    try {
+        for (name, value) in headers { r = r.with_header(name, value)? }
+        .Some(r.with_timeout(http.ClientTimeout { headers_ms: timeout_ms, total_ms: 0, idle_ms: timeout_ms }))
+    } catch { _ => Option.None }
+}
+
+pub fn exchange(q: Request, stop: std.tasks.CancelToken) -> Reply needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out = Reply { messages: [] }
+    provide { http.tls.Live, pi.user_agent.Tls } {
+        let .Some(req) = post_request(q.url, q.body, q.headers, q.timeout_ms) else {
+            out.error = "a configured header is not valid"
+            return out
+        }
+        let opened = try http.HttpStream.open_with_cancel(req, chosen_policy(q.url), stop)
+        match move opened {
+            .Ok(response) => {
+                let r = response
+                defer http.HttpStream.close(move r)
+                out.status = r.status().to_u64()
+                out.session = (r.header("mcp-session-id") ?? "").clone()
+                out.challenge = (r.header("www-authenticate") ?? "").clone()
+                let kind = std.text.lower(r.header("content-type") ?? "")
+                let stream = r.is_ok() && kind.starts_with("text/event-stream")
+                let parsed = Events { max: q.max }
+                let whole = std.bytes.Bytes.new()
+                let answered = false
+                while !answered {
+                    let next = try r.next_chunk_with_cancel(stop)
+                    let found = match next { .Ok(c) => c, .Err(e) => { out.error = e.describe(); break } }
+                    let .Some(chunk) = found else { break }
+                    if stream {
+                        let fed = try parsed.feed(chunk)
+                        let events = match fed { .Ok(list) => list, .Err(e) => { out.error = e.text.clone(); break } }
+                        for ev in events {
+                            if ev.data.is_empty() { continue }
+                            let v = std.json.Value.parse(ev.data) ?? { out.messages.push(ev.data.clone()); continue }
+                            let asked = pi.tool.text_at(v, "method")
+                            let from = pi.tool.raw_at(v, "id")
+                            if !asked.is_empty() && !from.is_empty() {
+                                if post_request(q.url, response_to(q.cwd, asked, from), q.headers, q.timeout_ms) is .Some(back) {
+                                    if (try http.HttpStream.open_with_cancel(back, chosen_policy(q.url), stop)) is .Ok(sent) { http.HttpStream.close(move sent) }
+                                }
+                                continue
+                            }
+                            if asked.is_empty() && (from == "${q.id}" || from == "\"${q.id}\"") { answered = true }
+                            out.messages.push(ev.data.clone())
+                        }
+                    } else {
+                        whole.push_bytes(chunk)
+                        if whole.len() > q.max { out.error = "MCP JSON response exceeds ${q.max} bytes"; break }
+                    }
+                }
+                out.last_id = parsed.last_id.clone()
+                out.retry_ms = parsed.retry_ms
+                if !stream && whole.len() > 0 {
+                    let text = std.text.from_utf8_lossy(whole)
+                    out.messages.push(if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text })
+                }
+            }
+            .Err(e) => out.error = e.describe(),
+        }
+    }
+    out
+}

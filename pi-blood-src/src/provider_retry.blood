@@ -1,0 +1,93 @@
+namespace pi.provider_retry
+
+// Retries of one provider request, after upstream's `utils/provider-retry.ts`. Off unless a request asks
+// for them; the agent's own retries are `pi.retry`.
+
+/// A request that did not succeed. `status` is 0 when no response arrived.
+pub struct Failure {
+    status: u16,
+    message: str,
+    headers: Vec<(str, str)> = [],
+}
+
+pub struct Policy {
+    max_retries: u64 = 0,
+    /// The longest wait a provider may ask for; 0 takes any.
+    max_delay_ms: u64 = 60000,
+    no_retry: Vec<u16> = [],
+    /// The first backoff without a header.
+    base_ms: u64 = 500,
+}
+
+/// The headers that steer a retry, out of a response.
+pub fn failure(status: u16, message: str, s: http.HttpStream) -> Failure needs { std.sys.Clock } {
+    let headers: Vec<(str, str)> = []
+    for name in ["retry-after-ms", "retry-after", "x-should-retry"] {
+        if s.header(name) is .Some(v) { headers.push((name.clone(), if name == "retry-after" { seconds(v, std.sys.Clock.wall()) } else { v.clone() })) }
+    }
+    Failure { status, message: message.clone(), headers }
+}
+
+/// `retry-after` in seconds, also when the provider names a date.
+pub fn seconds(value: str, now: std.time.Timestamp) -> str {
+    if millis(value, 1) is .Some(_) { return value.clone() }
+    let .Some(at) = http.parse_date_at(value.trim(), now) else { return value.clone() }
+    "${std.num.max<i64>(0, at.ns - now.ns + 999999999) / 1000000000}"
+}
+
+pub enum Next { Again, TooLong(str), Stop }
+
+/// Waits before the next attempt, when there may be one.
+pub fn next(p: Policy, f: Failure, used: u64, stop: std.tasks.CancelToken) -> Next needs { std.sys.Clock, std.tasks.Tasks } {
+    if used >= p.max_retries || !retryable(f) { return Next.Stop }
+    match delay(p, f, used) {
+        .Err(why) => Next.TooLong(why.clone())
+        .Ok(ms) => {
+            let _ = stop.wait_timeout(ms * 1000000)
+            if stop.is_cancelled() { Next.Stop } else { Next.Again }
+        }
+    }
+}
+
+pub fn header(f: Failure, name: str) -> str {
+    for (k, v) in f.headers { if std.text.lower(k) == name { return v.clone() } }
+    ""
+}
+
+pub fn retryable(f: Failure) -> bool {
+    let said = header(f, "x-should-retry")
+    if said == "true" { return true }
+    if said == "false" { return false }
+    f.status == 0 || f.status == 408 || f.status == 409 || f.status == 429 || f.status >= 500
+}
+
+/// A decimal count of `unit` milliseconds, rounded up; .None when `text` is not a number.
+fn millis(text: str, unit: u64) -> Option<u64> {
+    let x = std.num.parse_f64(text.trim()) ?? return .None
+    if !(x >= 0.0) { return .None }
+    .Some((x * unit.to_f64() + 0.999).to_u64())
+}
+
+/// How long to wait before retry number `index`, or why not to wait at all.
+pub fn delay(p: Policy, f: Failure, index: u64) -> Result<u64, str> {
+    let asked = millis(header(f, "retry-after-ms"), 1)
+    if asked.is_none() { asked = millis(header(f, "retry-after"), 1000) }
+    let .Some(ms) = asked else { return .Ok(std.num.min<u64>(p.base_ms << std.num.min<u64>(index, 4), std.num.max<u64>(p.base_ms, 8000))) }
+    if p.max_delay_ms > 0 && ms > p.max_delay_ms {
+        return .Err("Server requested ${(ms + 999) / 1000}s retry delay (max: ${(p.max_delay_ms + 999) / 1000}s)")
+    }
+    .Ok(ms)
+}
+
+/// Calls `attempt` with its number until it succeeds (.None) or may not be retried. `sleep` waits and says
+/// whether to go on. Returns "" or the error.
+pub fn run(p: Policy, attempt: u64 -> Option<Failure>, sleep: u64 -> bool) -> str {
+    let n: u64 = 0
+    loop {
+        let .Some(f) = attempt(n) else { break "" }
+        if n >= p.max_retries || !retryable(f) || p.no_retry.contains(f.status) { break f.message.clone() }
+        let ms = match delay(p, f, n) { .Ok(x) => x, .Err(why) => break "$why. ${f.message}" }
+        if !sleep(ms) { break "Request was aborted" }
+        n += 1
+    }
+}

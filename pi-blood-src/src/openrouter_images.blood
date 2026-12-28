@@ -1,0 +1,134 @@
+/// OpenRouter's two image endpoints, upstream's `openrouter-chat-images` and `openrouter-images`.
+namespace pi.openrouter
+
+fn q(s: str) -> str { pi.tool.quoted(s) }
+
+fn data_url(x: std.json.Value) -> str { "data:${pi.tool.text_at(x, "mimeType")};base64,${pi.tool.text_at(x, "data")}" }
+
+fn image_url(x: std.json.Value) -> str { "{\"type\":\"image_url\",\"image_url\":{\"url\":${q(data_url(x))}}}" }
+
+fn parsed(url: str) -> Option<pi.classify.Output> {
+    if !url.starts_with("data:") { return .None }
+    let at = url.find(";base64,") ?? return .None
+    let mime = url[5..at].clone()
+    let data = url[at + 8..].clone()
+    if mime.is_empty() || mime.contains(";") || data.is_empty() { .None } else { .Some(pi.classify.Output.Image { data, mime }) }
+}
+
+/// Why an `error` member says the request failed, "" when it says nothing.
+fn said(e: std.json.Value) -> str {
+    let message = pi.tool.text_at(e, "message").trim().clone()
+    if !message.is_empty() { return message }
+    let code = pi.classify.field(e, "code")
+    let text = (code.as_str() ?? if code.as_f64().is_some() { code.encode() } else { "" }).trim().clone()
+    if text.is_empty() { "" } else { "Provider error ($text)" }
+}
+
+fn usage(body: std.json.Value, m: pi.model.Model, direct: bool, mut image_output: Option<u64>) -> Option<pi.message.Usage> {
+    let v = pi.classify.field(body, "usage")
+    if !pi.classify.is_object(v) { return .None }
+    let prompt = pi.classify.count(v, "prompt_tokens")
+    let details = pi.classify.field(v, "prompt_tokens_details")
+    let cached = pi.classify.count(details, "cached_tokens")
+    let write = pi.classify.count(details, "cache_write_tokens")
+    let read = if write == 0 { cached } else if cached > write { cached - write } else { 0 }
+    let split = pi.classify.field(v, "completion_tokens_details")
+    let u = pi.message.Usage {
+        input: if prompt > read + write { prompt - read - write } else { 0 }, output: pi.classify.count(v, "completion_tokens"),
+        cache_read: read, cache_write: write, reasoning: pi.classify.count(split, "reasoning_tokens"),
+    }
+    if pi.classify.field(split, "image_tokens").as_f64().is_some() {
+        let images = std.num.min<u64>(pi.classify.count(split, "image_tokens"), u.output)
+        image_output = .Some(images)
+    }
+    u.image_output = image_output
+    m.price_images(mut u, image_output)
+    if pi.classify.field(v, "is_byok").as_bool().is_some() { pi.classify.openrouter_cost(v, mut u) }
+    else if direct && pi.classify.field(v, "cost").as_f64().is_some() { u.billed = .Some(pi.classify.nano(v, "cost")) }
+    .Some(u)
+}
+
+fn chat_reply(v: std.json.Value) -> Result<Vec<pi.classify.Output>, str> {
+    let choices = pi.classify.items(pi.classify.field(v, "choices"))
+    let failed = said(pi.classify.field(v, "error"))
+    if choices.len() == 0 || !pi.classify.is_object(choices[0]) { return .Err(if failed.is_empty() { "Provider returned no choices" } else { failed }) }
+    let choice = choices[0].clone()
+    let own = said(pi.classify.field(choice, "error"))
+    if !own.is_empty() { return .Err(own) }
+    if !failed.is_empty() { return .Err(failed) }
+    let finish = pi.tool.text_at(choice, "finish_reason")
+    if !finish.is_empty() && finish != "stop" && finish != "end" {
+        let native = pi.tool.text_at(choice, "native_finish_reason")
+        return .Err(if native.is_empty() || native == finish { "Provider finish_reason: $finish" } else { "Provider finish_reason: $finish (native_finish_reason: $native)" })
+    }
+    let message = pi.classify.field(choice, "message")
+    let made: Vec<pi.classify.Output> = []
+    let text = pi.tool.text_at(message, "content")
+    if !text.is_empty() { made.push(pi.classify.Output.Text { text }) }
+    for image in pi.classify.items(pi.classify.field(message, "images")) {
+        let at = pi.classify.field(image, "image_url")
+        if parsed(at.as_str() ?? pi.tool.text_at(at, "url")) is .Some(x) { made.push(x.clone()) }
+    }
+    .Ok(made)
+}
+
+fn images_reply(v: std.json.Value) -> Result<Vec<pi.classify.Output>, str> {
+    let failed = said(pi.classify.field(v, "error"))
+    if !failed.is_empty() { return .Err(failed) }
+    let data = pi.classify.items(pi.classify.field(v, "data"))
+    if data.len() == 0 { return .Err("Provider returned no images") }
+    let made: Vec<pi.classify.Output> = []
+    for item in data {
+        let b64 = pi.tool.text_at(item, "b64_json")
+        if b64.is_empty() { continue }
+        if parsed(b64) is .Some(x) { made.push(x.clone()); continue }
+        // Guessing a type that OpenRouter left out would mislabel the image.
+        let mime = pi.tool.text_at(item, "media_type").trim().clone()
+        if mime.is_empty() { return .Err("Provider returned an image without a media type") }
+        made.push(pi.classify.Output.Image { data: b64, mime })
+    }
+    if made.len() == 0 { .Err("Provider returned no inline image data") } else { .Ok(made) }
+}
+
+pub fn draw(m: pi.model.Model, context: std.json.Value, o: pi.classify.Options, io: pi.agent.Io, mut out: pi.classify.Outcome) -> Result<Vec<pi.classify.Output>, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
+    let chat = m.api == "openrouter-chat-images"
+    let parts: Vec<str> = []
+    let prompt: Vec<str> = []
+    let references: Vec<str> = []
+    for x in pi.classify.items(pi.classify.field(context, "input")) {
+        if pi.tool.text_at(x, "type") == "text" {
+            prompt.push(pi.tool.text_at(x, "text"))
+            parts.push("{\"type\":\"text\",\"text\":${q(pi.tool.text_at(x, "text"))}}")
+        } else {
+            parts.push(image_url(x))
+            references.push(image_url(x))
+        }
+    }
+    let body: Vec<str> = ["\"model\":${q(m.id)}"]
+    let config: Vec<str> = []
+    if !o.aspect_ratio.is_empty() { config.push("\"aspect_ratio\":${q(o.aspect_ratio)}") }
+    if chat {
+        body.push("\"messages\":[{\"role\":\"user\",\"content\":[${std.text.join(parts, ",")}]}]")
+        body.push("\"stream\":false")
+        let compat = std.json.Value.parse(m.compat) ?? std.json.Value.Null
+        body.push("\"modalities\":${if pi.tool.flag_at(compat, "textOutput", false) { "[\"image\",\"text\"]" } else { "[\"image\"]" }}")
+        if !o.size.is_empty() { config.push("\"image_size\":${q(o.size)}") }
+        if config.len() > 0 { body.push("\"image_config\":{${std.text.join(config, ",")}}") }
+    } else {
+        let text = std.text.join(prompt, "\n\n").trim().clone()
+        if text.is_empty() { return .Err("Image generation request requires a text prompt") }
+        body.push("\"prompt\":${q(text)}")
+        body.push("\"response_format\":\"b64_json\"")
+        for x in config { body.push(x.clone()) }
+        if !o.size.is_empty() { body.push("\"resolution\":${q(o.size)}") }
+        if references.len() > 0 { body.push("\"input_references\":[${std.text.join(references, ",")}]") }
+    }
+    // Each image is billed, so a failed request is not sent again.
+    let once = o.clone()
+    once.max_retries = 0
+    let v = pi.classify.post("OpenRouter Images", pi.classify.url(m, if chat { "chat/completions" } else { "images" }), m, "{${std.text.join(body, ",")}}", once, io, 0, mut out)?
+    if !pi.classify.is_object(v) { return .Err("Provider returned an unexpected response") }
+    out.response_id = pi.tool.text_at(v, "id")
+    out.usage = usage(v, m, !chat, mut out.image_output)
+    if chat { chat_reply(v) } else { images_reply(v) }
+}

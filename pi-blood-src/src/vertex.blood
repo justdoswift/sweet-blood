@@ -1,0 +1,123 @@
+namespace pi.vertex
+
+/// Stands for "sign in with Application Default Credentials" where a key would be.
+pub const ADC: str = "gcp-vertex-credentials";
+
+pub struct Setup { project: str = "", location: str = "" }
+
+pub fn env_setup() -> Setup needs { std.sys.Env } { setup([]) }
+
+/// [[env_setup]] with the variables stored with the credential winning.
+pub fn setup(scoped: Vec<(str, str)>) -> Setup needs { std.sys.Env } {
+    let project = pi.aws.env(scoped, "GOOGLE_CLOUD_PROJECT")
+    Setup {
+        project: if project.is_empty() { pi.aws.env(scoped, "GCLOUD_PROJECT") } else { project },
+        location: pi.aws.env(scoped, "GOOGLE_CLOUD_LOCATION"),
+    }
+}
+
+/// The API key to send, or "" to use Application Default Credentials; placeholders are not keys.
+pub fn api_key(key: str) -> str {
+    let k = key.trim()
+    if k == ADC || (k.starts_with("<") && k.ends_with(">")) { "" } else { k }
+}
+
+fn versioned(base: str) -> bool {
+    for part in base.split("/") {
+        if !part.starts_with("v") || part.len() < 2 { continue }
+        let i: u64 = 1
+        while i < part.len() && part.byte(i) >= '0' && part.byte(i) <= '9' { i += 1 }
+        if i == 1 { continue }
+        let rest = part[i..].clone()
+        if rest.is_empty() || rest.starts_with("beta") { return true }
+    }
+    false
+}
+
+/// The URL of the request, or what is missing to build it.
+pub fn url(m: pi.model.Model, key: str, setup: Setup) -> Result<str, str> {
+    let with_key = !api_key(key).is_empty()
+    if !with_key && setup.project.is_empty() { return .Err("Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or pass project in options.") }
+    if !with_key && setup.location.is_empty() { return .Err("Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options.") }
+    let tail = "publishers/google/models/${m.id}:streamGenerateContent?alt=sse"
+    let base = m.base.trim()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    // A custom address stands for the whole resource collection.
+    if !base.is_empty() && !base.contains("{location}") { return .Ok(if versioned(base) { "$base/$tail" } else { "$base/v1/$tail" }) }
+    if with_key { return .Ok("https://aiplatform.googleapis.com/v1/$tail") }
+    let host = if setup.location == "global" { "aiplatform.googleapis.com" } else { "${setup.location}-aiplatform.googleapis.com" }
+    .Ok("https://$host/v1/projects/${setup.project}/locations/${setup.location}/$tail")
+}
+
+pub fn adc_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("GOOGLE_APPLICATION_CREDENTIALS") ?? "${std.sys.Env.var("HOME") ?? ""}/.config/gcloud/application_default_credentials.json"
+}
+
+/// [[ADC]] when a credentials file, a project and a location are all there, else "".
+pub fn ambient() -> str needs { pi.World, std.tasks.Tasks } { ambient_with([]) }
+
+pub fn ambient_with(scoped: Vec<(str, str)>) -> str needs { pi.World, std.tasks.Tasks } {
+    let found = setup(scoped)
+    if found.project.is_empty() || found.location.is_empty() || !(std.sys.Fs.exists(adc_path()) ?? false) { return "" }
+    ADC
+}
+
+fn form_value(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out
+}
+
+fn url_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad) }
+
+/// The signed claim of a service account, which the token endpoint exchanges for an access token.
+pub fn assertion(account: std.json.Value, audience: str, now_s: u64) -> Result<str, str> {
+    let header = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":${pi.tool.quoted(pi.tool.text_at(account, "private_key_id"))}}"
+    let claims = "{\"iss\":${pi.tool.quoted(pi.tool.text_at(account, "client_email"))},\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"aud\":${pi.tool.quoted(audience)},\"exp\":${now_s + 3600},\"iat\":$now_s}"
+    let unsigned = "${url_base64(header)}.${url_base64(claims)}"
+    let signature = pi.rs256.sign(pi.tool.text_at(account, "private_key"), unsigned) ?? return .Err("The service account's private key cannot be read")
+    .Ok("$unsigned.${url_base64(signature)}")
+}
+
+/// The token request of the credentials file: the address and the form.
+fn grant(path: str, v: std.json.Value) -> Result<(str, str), str> needs { pi.World, std.tasks.Tasks } {
+    let kind = pi.tool.text_at(v, "type")
+    let endpoint = std.sys.Env.var("GOOGLE_TOKEN_URL") ?? "https://oauth2.googleapis.com/token"
+    if kind == "authorized_user" {
+        let form = "grant_type=refresh_token"
+        for key in ["client_id", "client_secret", "refresh_token"] { form.push("&$key=${form_value(pi.tool.text_at(v, key))}") }
+        return .Ok((endpoint, form))
+    }
+    if kind != "service_account" { return .Err("$path holds a \"$kind\" credential, which pi-blood cannot use; run `gcloud auth application-default login`") }
+    let own = pi.tool.text_at(v, "token_uri")
+    if !own.is_empty() { endpoint = own }
+    match assertion(v, endpoint, pi.now_ms() / 1000) {
+        .Ok(jwt) => .Ok((endpoint, "grant_type=${form_value("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=$jwt"))
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+/// An access token for the Application Default Credentials, or why there is none.
+pub fn access_token() -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let path = adc_path()
+    let text = std.sys.Fs.read_text(path) ?? return .Err("Cannot read the Google credentials file $path")
+    let v = std.json.Value.parse(text) ?? return .Err("$path is not valid JSON")
+    let (endpoint, form) = match grant(path, v) { .Ok(g) => (g.0.clone(), g.1.clone()), .Err(why) => return .Err(why.clone()) }
+    let sent: Option<str> = try {
+        let req = http.ClientRequest.post(endpoint).with_text_body(form).with_header("content-type", "application/x-www-form-urlencoded")?
+        let plain = req.url.starts_with("http://127.0.0.1")
+        let s = http.HttpStream.open(req, http.StreamConfig { allow_http: plain, allow_private_ips: plain })?
+        defer http.HttpStream.close(move s)
+        s.read_all_text()?
+    }
+    let .Some(body) = sent else { return .Err("Google did not answer the token request") }
+    let answer = std.json.Value.parse(body) ?? std.json.Value.Null
+    let token = pi.tool.text_at(answer, "access_token")
+    if token.is_empty() { .Err("Google refused the credentials: ${pi.tool.text_at(answer, "error_description")}") } else { .Ok(token) }
+}
+
+/// The project Google bills a user's requests to, when the credentials file names one.
+pub fn quota_project() -> str needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(adc_path()) ?? return ""
+    pi.tool.text_at(std.json.Value.parse(text) ?? std.json.Value.Null, "quota_project_id")
+}

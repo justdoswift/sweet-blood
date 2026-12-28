@@ -1,0 +1,35 @@
+namespace pi.ext
+
+// `pi.exec` runs in a fork of the loop that pumps the VM, so that extension calls and the calls beside them go on
+// while its program does.
+
+/// What one `pi.exec` asks for: a command line for bash, or a program and its arguments.
+pub struct Program { shell: bool, command: str, args: Vec<str>, cwd: str, timeout: u64, room: u64, untied: bool }
+
+pub fn program(h: pi.host.Host, op: str, raw: str) -> Program {
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let dir = pi.tool.text_at(v, "cwd")
+    Program {
+        shell: op == "exec", command: pi.tool.text_at(v, "command"), args: pi.tool.strings_at(v, "args"),
+        cwd: if dir.is_empty() { h.cwd.clone() } else { dir }, timeout: pi.tool.count_at(v, "timeout", 0),
+        room: pi.tool.count_at(v, "maxBuffer", pi.tools.MAX_BUFFER), untied: pi.tool.flag_at(v, "untied", false),
+    }
+}
+
+fn aborted(ended: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, n: u64) -> bool { std.sync.Shared.with_mutex(ended, { mut l => l.contains(n) }) }
+
+/// Runs it and sends what the extension gets, under the number of its promise, which `ended` has once its own signal aborts. One that is `untied` runs on after the
+/// user stopped the run.
+pub fn Program.run(p: Program, n: u64, stop: std.tasks.CancelSource, ended: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, done: std.sync.Sink<(u64, str)>) needs { pi.Crew, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let said = if p.shell {
+        let o = pi.tools.bash(p.command, p.cwd, p.timeout, 0, stop)
+        "{\"ok\":${if o.failed { "false" } else { "true" }},\"output\":${pi.tool.quoted(o.text)}}"
+    } else {
+        let got = if p.untied { pi.tools.exec_until(p.command, p.args, p.cwd, never, p.timeout, p.room, { => aborted(ended, n) }) }
+            else { pi.tools.exec_until(p.command, p.args, p.cwd, stop, p.timeout, p.room, { => aborted(ended, n) }) }
+        "{\"stdout\":${pi.tool.quoted(got.stdout)},\"stderr\":${pi.tool.quoted(got.stderr)},\"code\":${got.code},\"killed\":${got.killed},\"truncated\":${got.truncated}}"
+    }
+    let _ = done.try_send((n, said))
+}

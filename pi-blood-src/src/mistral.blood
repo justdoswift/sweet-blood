@@ -1,0 +1,231 @@
+/// Mistral's native Chat Completions API, upstream's `mistral-conversations`.
+namespace pi.mistral
+
+const ID_LENGTH: u64 = 9;
+
+fn q(s: str) -> str { pi.tool.quoted(s) }
+
+fn array(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+fn text_part(s: str) -> str { "{\"type\":\"text\",\"text\":${q(s)}}" }
+
+fn image_part(x: pi.tool.Image) -> str { "{\"type\":\"image_url\",\"image_url\":${q("data:${x.mime};base64,${x.data}")}}" }
+
+fn alphanumeric(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The nine letters and digits Mistral takes as a tool call id.
+pub fn call_id(id: str, attempt: u64) -> str {
+    let plain = alphanumeric(id)
+    if attempt == 0 && plain.len() == ID_LENGTH { return plain }
+    let seed = if plain.is_empty() { id.clone() } else { plain }
+    let hash = alphanumeric(pi.openai.short_hash(if attempt == 0 { seed } else { "$seed:$attempt" }))
+    hash[0..std.num.min<u64>(ID_LENGTH, hash.len())].clone()
+}
+
+/// [[call_id]] of another model's `id`, one that no other id of `renamed` already has.
+fn fresh(renamed: Vec<(str, str)>, id: str) -> str {
+    for (from, to) in renamed { if from == id { return to.clone() } }
+    let attempt: u64 = 0
+    loop {
+        let made = call_id(id, attempt)
+        if !renamed.any({ p => p.1 == made }) { return made }
+        attempt += 1
+    }
+}
+
+fn result_text(text: str, images: u64, sees: bool, failed: bool) -> str {
+    let said = text.trim().clone()
+    let prefix = if failed { "[tool error] " } else { "" }
+    if !said.is_empty() {
+        return "$prefix$said${if images > 0 && !sees { "\n[tool image omitted: model does not support images]" } else { "" }}"
+    }
+    if images > 0 { return "$prefix${if sees { "(see attached image)" } else { "(image omitted: model does not support images)" }}" }
+    "$prefix(no tool output)"
+}
+
+fn assistant(m: pi.model.Model, reply: pi.message.Reply, mut renamed: Vec<(str, str)>) -> Option<str> {
+    let same = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
+    let parts: Vec<str> = []
+    let calls: Vec<str> = []
+    for b in reply.blocks {
+        match b {
+            .Text { text } => if !text.trim().is_empty() { parts.push(text_part(text)) }
+            .Thinking { text, .. } => if !text.trim().is_empty() {
+                parts.push(if same { "{\"type\":\"thinking\",\"thinking\":[${text_part(text)}]}" } else { text_part(text) })
+            }
+            .Call { id, name, args } => {
+                let sent = id.clone()
+                if !same {
+                    sent = fresh(renamed, id)
+                    renamed.push((id.clone(), sent.clone()))
+                }
+                calls.push("{\"id\":${q(sent)},\"type\":\"function\",\"function\":{\"name\":${q(name)},\"arguments\":${q(if args.is_empty() { "{}" } else { args })}},\"index\":0}")
+            }
+        }
+    }
+    if parts.len() == 0 && calls.len() == 0 { return .None }
+    let out: Vec<str> = ["\"role\":\"assistant\"", "\"prefix\":false"]
+    if parts.len() > 0 { out.push("\"content\":${array(parts)}") }
+    if calls.len() > 0 { out.push("\"tool_calls\":${array(calls)}") }
+    .Some("{${std.text.join(out, ",")}}")
+}
+
+fn system_message(text: str) -> str { "{\"role\":\"system\",\"content\":${q(text)}}" }
+
+fn messages(m: pi.model.Model, q_: pi.provider.Ask) -> Vec<str> {
+    let out: Vec<str> = []
+    if !q_.system.is_empty() { out.push(system_message(q_.system)) }
+    let sees = m.has("i")
+    let renamed: Vec<(str, str)> = []
+    for x in pi.provider.repair(q_.messages) {
+        match x {
+            .User { text, images, .. } => {
+                if images.len() == 0 { out.push("{\"role\":\"user\",\"content\":${q(text)}}"); continue }
+                let parts: Vec<str> = []
+                if !text.is_empty() { parts.push(text_part(text)) }
+                if sees { for i in images { parts.push(image_part(i)) } }
+                else { parts.push(text_part("(image omitted: model does not support images)")) }
+                out.push("{\"role\":\"user\",\"content\":${array(parts)}}")
+            }
+            .Assistant { reply } => if assistant(m, reply, mut renamed) is .Some(sent) { out.push(sent.clone()) }
+            .Result { call, tool, text, images, failed, .. } => {
+                let id = call.clone()
+                for (from, to) in renamed { if from == call { id = to.clone() } }
+                let parts: Vec<str> = [text_part(result_text(text, images.len(), sees, failed))]
+                if sees { for i in images { parts.push(image_part(i)) } }
+                out.push("{\"role\":\"tool\",\"tool_call_id\":${q(id)},\"name\":${q(tool)},\"content\":${array(parts)}}")
+            }
+            .System { change, .. } => {
+                let text = change.update()
+                if !text.is_empty() { out.push(system_message(text)) }
+            }
+        }
+    }
+    out
+}
+
+fn tool_json(d: pi.tool.Def, strict_ok: bool) -> str {
+    let strict: Option<str> = match pi.grammar.strict(d, strict_ok) { .Ok(s) => s.clone(), .Err(_) => .None }
+    "{\"type\":\"function\",\"function\":{\"name\":${q(d.name)},\"description\":${q(d.about)},\"parameters\":${strict ?? d.schema},\"strict\":${strict.is_some()}}}"
+}
+
+/// `reasoning_effort` for models with a `thinkingLevelMap`, `prompt_mode` for the other reasoning models.
+fn thinking(m: pi.model.Model, level: str) -> str {
+    if !m.has("r") { return "" }
+    let wanted = if level == "off" { "off" } else { m.clamp(level) }
+    let mapped = (std.json.Value.parse(m.compat) ?? std.json.Value.Null).get_view("thinkingLevelMap").is_some()
+    if !mapped { return if wanted == "off" { "" } else { ",\"prompt_mode\":\"reasoning\"" } }
+    let named = m.mapped(wanted) ?? ""
+    let effort = if !named.is_empty() { named } else if wanted == "off" { "" } else { "high" }
+    if effort.is_empty() { "" } else { ",\"reasoning_effort\":${q(effort)}" }
+}
+
+pub fn body(m: pi.model.Model, asked: pi.provider.Ask) -> str {
+    let c = pi.compat.of(m)
+    let laid = pi.provider.lay(asked, c.flag("supportsMidConvoSystemMessages"), pi.transcript.Support.None)
+    let ask = laid.q.clone()
+    let out: Vec<str> = ["\"model\":${q(m.id)}", "\"stream\":true", "\"messages\":${array(messages(m, ask))}"]
+    let strict = pi.tool.flag_at(std.json.Value.parse(m.compat) ?? std.json.Value.Null, "supportsStrictMode", false)
+    let tools: Vec<str> = []
+    for d in ask.tools { if d.reach == pi.tool.Reach.Direct { tools.push(tool_json(d, strict)) } }
+    if tools.len() > 0 { out.push("\"tools\":${array(tools)}") }
+    if !ask.temperature.is_empty() { out.push("\"temperature\":${ask.temperature}") }
+    out.push("\"max_tokens\":${pi.openai.fit_tokens(m, ask)}")
+    if !ask.tool_choice.is_empty() { out.push("\"tool_choice\":${ask.tool_choice}") }
+    if ask.cache != "none" && !ask.session.is_empty() { out.push("\"prompt_cache_key\":${q(ask.session)}") }
+    "{${std.text.join(out, ",")}${thinking(m, ask.thinking)}}"
+}
+
+// ---- the stream ----
+
+fn append(mut f: pi.stream.Fold, thought: bool, delta: str) {
+    // Some models send empty deltas around thinking and tool calls; a block opened for one would split the thinking.
+    if delta.is_empty() { return }
+    let have = if thought { f.chat.think_at } else { f.chat.text_at }
+    let at: u64 = 0
+    if have is .Some(i) { at = i } else {
+        at = if thought { f.add_thinking("") } else { f.add_text() }
+        f.chat.think_at = if thought { .Some(at) } else { .None }
+        f.chat.text_at = if thought { .None } else { .Some(at) }
+    }
+    f.extend(at, delta)
+}
+
+fn content(mut f: pi.stream.Fold, c: std.json.Value) {
+    if c.as_str() is .Some(s) { append(mut f, false, s); return }
+    for item in pi.classify.items(c) {
+        if pi.tool.text_at(item, "type") == "thinking" {
+            let out = std.bytes.Bytes.new()
+            for part in pi.classify.items(pi.classify.field(item, "thinking")) { out.push_str(pi.tool.text_at(part, "text")) }
+            append(mut f, true, out.to_str() ?? "")
+        } else if pi.tool.text_at(item, "type") == "text" { append(mut f, false, pi.tool.text_at(item, "text")) }
+    }
+}
+
+fn call(mut f: pi.stream.Fold, t: std.json.Value) {
+    f.chat.text_at = .None
+    f.chat.think_at = .None
+    let index = pi.tool.count_at(t, "index", 0)
+    let given = pi.tool.text_at(t, "id")
+    let id = if !given.is_empty() && given != "null" { given } else { call_id("toolcall:$index", 0) }
+    let fun = pi.classify.field(t, "function")
+    let found: Option<u64> = .None
+    if t.get_view("index").is_some() { for (i, at) in f.chat.by_index { if i == index { found = .Some(at) } } }
+    else { for (name, at) in f.chat.by_id { if name == id { found = .Some(at) } } }
+    let at: u64 = 0
+    if found is .Some(have) { at = have } else {
+        at = f.add_call(id, pi.tool.text_at(fun, "name"))
+        if t.get_view("index").is_some() { f.chat.by_index.push((index, at)) } else { f.chat.by_id.push((id.clone(), at)) }
+    }
+    let args = pi.classify.field(fun, "arguments")
+    f.extend_call(at, "", "", if args.as_str() is .Some(s) { s } else if pi.classify.is_object(args) { args.encode() } else { "" })
+}
+
+fn take_usage(mut f: pi.stream.Fold, v: std.json.Value) {
+    let prompt = pi.tool.count_at(v, "prompt_tokens", 0)
+    let cached: u64 = 0
+    let found = false
+    for key in ["prompt_tokens_details", "prompt_token_details"] {
+        if !found { if v.get_view(key) is .Some(d) { if d.get_view("cached_tokens").is_some() { cached = pi.tool.count_at(d, "cached_tokens", 0); found = true } } }
+    }
+    if !found { cached = pi.tool.count_at(v, "num_cached_tokens", 0) }
+    cached = std.num.min<u64>(cached, prompt)
+    f.r.usage = pi.message.Usage { input: prompt - cached, output: pi.tool.count_at(v, "completion_tokens", 0), cache_read: cached }
+}
+
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    if data.trim().is_empty() || data == "[DONE]" { return }
+    let v = std.json.Value.parse(data)?
+    let choices = pi.classify.field(v, "choices")
+    if !pi.classify.is_list(choices) { f.refuse("Invalid Mistral streaming event"); return }
+    f.chat.on = true
+    if f.r.response_id.is_empty() { f.r.response_id = pi.tool.text_at(v, "id") }
+    let usage = pi.classify.field(v, "usage")
+    if pi.classify.is_object(usage) { take_usage(mut f, usage) }
+    let list = pi.classify.items(choices)
+    if list.len() == 0 { return }
+    let choice = list[0].clone()
+    let why = pi.tool.text_at(choice, "finish_reason")
+    if !why.is_empty() {
+        f.r.raw_stop = why.clone()
+        if why == "stop" { f.r.stop = pi.message.Stop.Stop }
+        else if why == "length" || why == "model_length" { f.r.stop = pi.message.Stop.Length }
+        else if why == "tool_calls" { f.r.stop = pi.message.Stop.ToolUse }
+        else { f.refuse("Provider stopped with: $why") }
+    }
+    let delta = pi.classify.field(choice, "delta")
+    content(mut f, pi.classify.field(delta, "content"))
+    for t in pi.classify.items(pi.classify.field(delta, "tool_calls")) { call(mut f, t) }
+}
+
+pub fn finish(mut f: pi.stream.Fold) {
+    f.settle()
+    if f.r.stop == pi.message.Stop.Pending { f.refuse("Mistral stream ended without a finish reason") }
+}

@@ -1,0 +1,114 @@
+/// AWS Signature Version 4, as the Bedrock runtime takes it.
+namespace pi.sigv4
+
+pub struct Credentials { access_key: str, secret_key: str, session_token: str = "" }
+
+pub struct Request {
+    method: str = "POST",
+    host: str,
+    /// Already percent-encoded once, as it is sent.
+    path: str = "/",
+    /// Already encoded, `a=1&b=2`.
+    query: str = "",
+    headers: Vec<(str, str)> = [],
+    body: str = "",
+}
+
+const UNSIGNED: str = "authorization cache-control connection expect from keep-alive max-forwards pragma referer te trailer transfer-encoding upgrade user-agent x-amzn-trace-id";
+
+/// Percent-encodes everything but `A-Za-z0-9-_.~`, keeping `/` when `path`.
+pub fn encode(s: str, path: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || (path && c == '/') {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_hash(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+
+/// Header values are trimmed, and runs of spaces become one.
+fn squeeze(value: str) -> str {
+    let parts: Vec<str> = []
+    for p in value.trim().split(" ") { if !p.is_empty() { parts.push(p.clone()) } }
+    std.text.join(parts, " ")
+}
+
+fn canonical_query(query: str) -> str {
+    let pairs: Vec<str> = []
+    for p in query.split("&") {
+        if p.is_empty() { continue }
+        pairs.push(if p.contains("=") { p.clone() } else { "$p=" })
+    }
+    // By name, then value: '=' sorts after every byte a name may hold but the digits and letters, so compare the halves.
+    pairs.sort_by({ (a: str, b: str) -> std.Ordering =>
+        let x = a.find("=") ?? a.len()
+        let y = b.find("=") ?? b.len()
+        match a[0..x].clone().cmp(b[0..y].clone()) {
+            .Equal => a.cmp(b),
+            other => other,
+        }
+    })
+    std.text.join(pairs, "&")
+}
+
+/// Headers to sign, lower-cased and sorted by name, values of one name joined.
+fn canonical_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in headers {
+        let n = std.text.lower(name)
+        if UNSIGNED.split(" ").contains(n) { continue }
+        match out.find_index({ h => h.0 == n }) {
+            .Some(at) => out[at] = (n.clone(), "${out[at].1},${squeeze(value)}")
+            .None => out.push((n.clone(), squeeze(value)))
+        }
+    }
+    out.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) })
+    out
+}
+
+/// The headers that sign `r` at `date` (`20150830T123600Z`): `x-amz-date`, the session token and `authorization`.
+pub fn sign(c: Credentials, area: str, service: str, date: str, r: Request) -> Vec<(str, str)> {
+    let added: Vec<(str, str)> = [("x-amz-date", date.clone())]
+    if !c.session_token.is_empty() { added.push(("x-amz-security-token", c.session_token.clone())) }
+    let all = r.headers.clone()
+    all.push(("host", r.host.clone()))
+    for h in added { all.push(h.clone()) }
+    let signed = canonical_headers(all)
+    let lines = ""
+    let names: Vec<str> = []
+    for (name, value) in signed {
+        lines.push("$name:$value\n")
+        names.push(name.clone())
+    }
+    let list = std.text.join(names, ";")
+    // Every service but S3 encodes the path as sent once more.
+    let canonical = "${r.method}\n${encode(r.path, true)}\n${canonical_query(r.query)}\n$lines\n$list\n${hex_hash(r.body)}"
+    let day = date[0..8].clone()
+    let scope = "$day/$area/$service/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$date\n$scope\n${hex_hash(canonical)}"
+    let signature = std.enc.hex_32(std.crypto.hmac_sha256(key(c.secret_key, day, area, service), to_sign))
+    added.push(("authorization", "AWS4-HMAC-SHA256 Credential=${c.access_key}/$scope, SignedHeaders=$list, Signature=$signature"))
+    added
+}
+
+/// The signing key of one day, region and service.
+pub fn key(secret: str, day: str, area: str, service: str) -> [u8; 32] {
+    let k = std.crypto.hmac_sha256("AWS4$secret", day)
+    let k2 = std.crypto.hmac_sha256(k, area)
+    let k3 = std.crypto.hmac_sha256(k2, service)
+    std.crypto.hmac_sha256(k3, "aws4_request")
+}
+
+/// `ms` since 1970 as `YYYYMMDDTHHMMSSZ`.
+pub fn date(ms: u64) -> str {
+    let base = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000 * 1000000000).to_i64() })
+    "${base[0..4]}${base[5..7]}${base[8..10]}T${base[11..13]}${base[14..16]}${base[17..19]}Z"
+}

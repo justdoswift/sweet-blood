@@ -1,0 +1,27 @@
+namespace pi.identity
+
+// Upstream's attribution headers, `utils/identity.ts`.
+
+/// What a gateway is told about the app that calls it; `categories` is comma separated.
+pub struct App { name: str = "pi-blood", url: str = "https://github.com/arhen/pi-blood", categories: str = "cli-agent" }
+
+fn host_is(base: str, host: str) -> bool {
+    let at = base.find("://") ?? return false
+    let rest = base[at + 3..].clone()
+    let end = rest.find("/") ?? rest.len()
+    rest[0..end].clone() == host
+}
+
+pub fn headers(provider: str, base: str, app: App) -> Vec<(str, str)> {
+    if provider == "openrouter" || base.contains("openrouter.ai") {
+        let out: Vec<(str, str)> = [("HTTP-Referer", app.url.clone()), ("X-OpenRouter-Title", app.name.clone())]
+        if !app.categories.is_empty() { out.push(("X-OpenRouter-Categories", app.categories.clone())) }
+        return out
+    }
+    // NVIDIA expects a capitalized origin.
+    if provider == "nvidia" || host_is(base, "integrate.api.nvidia.com") {
+        return [("X-BILLING-INVOKE-ORIGIN", "${std.text.upper(app.name[0..std.num.min<u64>(1, app.name.len())])}${app.name[std.num.min<u64>(1, app.name.len())..]}")]
+    }
+    if provider == "opencode" || provider == "opencode-go" || host_is(base, "opencode.ai") { return [("x-opencode-client", app.name.clone())] }
+    []
+}

@@ -1,0 +1,116 @@
+/// The programs `pi.spawn` runs: they live beside each other while their extension call waits for them.
+namespace pi.ext
+
+const KILL_AFTER_NS: u64 = 5000000000;
+/// A process that exited may have left a child holding its pipes open.
+const DRAIN_NS: u64 = 500000000;
+
+pub linear struct Proc {
+    id: u64,
+    child: std.sys.IoChild,
+    pid: i32,
+    out: std.bytes.Bytes,
+    err: std.bytes.Bytes,
+    out_done: bool = false,
+    err_done: bool = false,
+    exit: Option<std.sys.Exit> = .None,
+    heard: u64 = 0,
+    stopped_at: u64 = 0,
+    forced: bool = false,
+}
+
+/// The error text when the program cannot start.
+pub fn Proc.start(id: u64, program: str, args: Vec<str>, cwd: str) -> Result<Proc, str> needs { pi.Crew } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return .Err("spawn $program ${pi.tools.node_error(e, "spawn", cwd)}") }
+    let pid = std.sys.IoChild.pid(child).to_i32()
+    .Ok(Proc { id, child, pid, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), heard: std.sys.Clock.now() })
+}
+
+/// Asks the program to end; it gets five seconds before it is forced to.
+pub fn Proc.stop(mut p: Proc) needs { pi.Crew } {
+    if p.stopped_at > 0 || p.exit.is_some() { return }
+    p.stopped_at = std.sys.Clock.now()
+    let _ = pi.tools.Posix.kill(p.pid, 15)
+}
+
+/// How many bytes of `s` to hand over: whole lines, or everything that is valid text once the stream ended.
+fn ready(d: [u8], lines: bool, done: bool) -> u64 {
+    if done { return d.len() }
+    if lines {
+        let at = d.len()
+        while at > 0 && d[at - 1] != '\n' { at -= 1 }
+        return at
+    }
+    pi.tools.complete(d)
+}
+
+fn take(mut b: std.bytes.Bytes, lines: bool, done: bool) -> str {
+    let d: [u8] = b.view_of()
+    let n = ready(d, lines, done)
+    if n == 0 { return "" }
+    let text = std.text.from_utf8_lossy(d[..n])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(d[n..])
+    b = rest
+    text
+}
+
+/// Reads what arrived, as `("out", whole lines)` and `("err", text)`.
+pub fn Proc.read(mut p: Proc) -> Vec<(str, str)> needs { pi.Crew } {
+    let now = std.sys.Clock.now()
+    if p.stopped_at > 0 && !p.forced && p.exit.is_none() && now - p.stopped_at >= KILL_AFTER_NS { p.forced = true; let _ = pi.tools.Posix.kill(p.pid, 9) }
+    for errors in [false, true] {
+        if if errors { p.err_done } else { p.out_done } { continue }
+        let got = try { if errors { p.child.read_stderr_within(mut p.err, 10000000)? } else { p.child.read_stdout_within(mut p.out, 10000000)? } }
+        match got {
+            .Ok(0) => if errors { p.err_done = true } else { p.out_done = true },
+            .Ok(_) => p.heard = std.sys.Clock.now(),
+            .Err(e) => match e.kind { .TimedOut => {}, _ => if errors { p.err_done = true } else { p.out_done = true } },
+        }
+    }
+    if p.exit.is_none() {
+        p.exit = if p.out_done && p.err_done { pi.tools.ended_soon(mut p.child) } else { p.child.try_wait() ?? .None }
+        if p.exit.is_some() { p.heard = std.sys.Clock.now() }
+    }
+    let over = p.ended()
+    let out: Vec<(str, str)> = []
+    let text = take(mut p.out, true, over || p.out_done)
+    if !text.is_empty() { out.push(("out", text)) }
+    let said = take(mut p.err, false, over || p.err_done)
+    if !said.is_empty() { out.push(("err", said)) }
+    out
+}
+
+pub fn Proc.ended(p: Proc) -> bool needs { pi.Crew } {
+    p.exit.is_some() && ((p.out_done && p.err_done) || std.sys.Clock.now() - p.heard >= DRAIN_NS)
+}
+
+/// `{ code, signal, aborted }` of an ended program.
+pub fn Proc.result(p: Proc, aborted: bool) -> str {
+    let code = "null"
+    let signal = "null"
+    if p.exit is .Some(e) {
+        match e {
+            .Code { code: c } => code = "$c",
+            .Signal { number } => signal = "\"${signal_name(number.to_u64())}\"",
+            .Unknown => {}
+        }
+    }
+    "{\"code\":$code,\"signal\":$signal,\"aborted\":$aborted}"
+}
+
+fn signal_name(n: u64) -> str {
+    if n == 1 { "SIGHUP" } else if n == 2 { "SIGINT" } else if n == 6 { "SIGABRT" } else if n == 9 { "SIGKILL" } else if n == 11 { "SIGSEGV" } else if n == 13 { "SIGPIPE" } else if n == 15 { "SIGTERM" } else { "signal $n" }
+}
+
+/// Lets go of the pipes. A program still running is killed.
+pub fn Proc.close(move p: Proc) needs { pi.Crew } {
+    let Proc { child, pid, exit, .. } = move p
+    if exit.is_none() { let _ = pi.tools.Posix.kill(pid, 9) }
+    pi.tools.release(move child)
+}

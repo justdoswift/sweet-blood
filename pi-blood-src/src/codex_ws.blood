@@ -1,0 +1,299 @@
+namespace pi.codex_ws
+
+// The WebSocket transport of `openai-codex-responses`, after upstream's `openai-codex-responses.ts`:
+// one kept connection per session and account, and only the new input once the server holds the rest.
+// Server-sent events (`pi.provider.stream`) remain the fallback.
+
+const BETA: str = "responses_websockets=2026-02-06";
+const KEEP_IDLE_MS: u64 = 300000;
+/// The server cuts a connection after 60 minutes, even in the middle of a reply.
+const KEEP_AGE_MS: u64 = 2700000;
+
+pub linear struct Socket {
+    conn: http.WsConn,
+    session: str,
+    account: str,
+    born_ms: u64,
+    used_ms: u64,
+    /// What the server holds after the last reply: the request without input, the input with that reply, its id.
+    key: str = "",
+    held: Vec<str>,
+    reply_id: str = "",
+}
+
+pub struct Stats {
+    requests: u64 = 0,
+    created: u64 = 0,
+    reused: u64 = 0,
+    cached: u64 = 0,
+    full: u64 = 0,
+    delta: u64 = 0,
+    failures: u64 = 0,
+    fallbacks: u64 = 0,
+    last_delta: u64 = 0,
+    last_previous: str = "",
+    last_error: str = "",
+}
+
+pub linear struct Pool {
+    sockets: Vec<Socket>,
+    /// Sessions whose WebSocket failed; they stay on server-sent events.
+    failed: Vec<str> = [],
+    stats: Stats = Stats {},
+    /// The `claude` child that waits for tool results, see [[pi.claude_cli]].
+    claude: Vec<pi.claude_cli.Live>,
+}
+
+pub fn Pool.new() -> Pool { Pool { sockets: Vec.new_linear<Socket>(), claude: pi.claude_cli.none() } }
+
+pub fn Socket.close(move s: Socket) needs { pi.World, std.tasks.Tasks } {
+    let Socket { conn, .. } = move s
+    conn.close(http.WsClose.normal(), 1000)
+}
+
+pub fn Pool.close(move p: Pool) needs { pi.World, std.tasks.Tasks } {
+    let Pool { sockets, claude, .. } = move p
+    sockets.drain_with { move s => s.close() }
+    pi.claude_cli.close(move claude)
+}
+
+/// The kept connection of this session and account, when it is still young enough to use.
+fn Pool.take(mut p: Pool, session: str, account: str) -> Option<Socket> needs { pi.World, std.tasks.Tasks } {
+    let now = pi.now_ms()
+    let i: u64 = 0
+    while i < p.sockets.len_linear() {
+        let s = p.sockets.view_linear()[i]
+        let old = now - s.born_ms >= KEEP_AGE_MS || now - s.used_ms >= KEEP_IDLE_MS
+        let mine = s.session == session && s.account == account
+        if old {
+            match p.sockets.try_remove(i) {
+                .Some(gone) => gone.close()
+                .None => {}
+            }
+            continue
+        }
+        if mine { return p.sockets.try_remove(i) }
+        i += 1
+    }
+    Option<Socket>.None
+}
+
+pub fn url(base: str) -> str {
+    let u = pi.codex.url(base)
+    if u.starts_with("https://") { "wss://${u[8..]}" } else if u.starts_with("http://") { "ws://${u[7..]}" } else { u }
+}
+
+fn headers(m: pi.model.Model, q: pi.provider.Ask, key: str, request: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let own: Vec<(str, str)> = []
+    for (name, value) in m.headers { own.push((name.clone(), pi.resolve_value(value))) }
+    let out: Vec<(str, str)> = []
+    for (name, value) in pi.codex.headers(m, q, key, own) {
+        let n = std.text.lower(name)
+        if n != "accept" && n != "content-type" && n != "openai-beta" && n != "session-id" && n != "x-client-request-id" { out.push((name.clone(), value.clone())) }
+    }
+    out.push(("openai-beta", BETA))
+    out.push(("x-client-request-id", request.clone()))
+    out.push(("session-id", request.clone()))
+    out
+}
+
+enum Problem {
+    None,
+    Aborted,
+    /// The service answered with an error of this code.
+    Refused(str),
+    /// The connection, not the request, failed.
+    Broken(str),
+}
+
+fn connect(m: pi.model.Model, q: pi.provider.Ask, key: str, session: str, account: str) -> Result<Socket, str> needs { pi.World, std.tasks.Tasks } {
+    let request = if session.is_empty() { (std.Uuid.v7() ?? std.Uuid.nil()).text() } else { pi.openai.clamp_cache_key(session) }
+    let to = url(m.base)
+    // Only the user can configure a cleartext provider, so it is one they run themselves.
+    let plain = to.starts_with("ws://")
+    let config = http.WsDialConfig {
+        allow_insecure: plain, allow_private_ips: true, connect_timeout_ms: q.connect_ms,
+        client: http.WsClientConfig { max_frame_bytes: 67108864, max_message_bytes: 67108864 },
+    }
+    let opened = try http.WsConn.connect(to, headers(m, q, key, request), Option.None, config)
+    match move opened {
+        .Ok(conn) => {
+            let now = pi.now_ms()
+            .Ok(Socket { conn: move conn, session: session.clone(), account: account.clone(), born_ms: now, used_ms: now, held: [] })
+        }
+        .Err(e) => {
+            let said = "$e"
+            .Err(if said.contains("timeout") || said.contains("timed out") { "WebSocket connect timeout after ${q.connect_ms}ms" } else { "WebSocket error: $said" })
+        }
+    }
+}
+
+/// The next text message, waiting at most `q.idle_ms` and watching for an abort.
+fn receive(mut s: Socket, q: pi.provider.Ask, io: pi.agent.Io) -> Result<str, Problem> needs { pi.World, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    loop {
+        if io.stop.is_cancelled() { return .Err(Problem.Aborted) }
+        let got = try s.conn.next_event(std.sys.Clock.now() + 100000000)
+        match move got {
+            .Ok(.Some(http.WsEvent.Message(http.WsMessage.Text(text)))) => return .Ok(text.clone())
+            .Ok(.Some(http.WsEvent.Message(http.WsMessage.Binary(data)))) => return .Ok(std.text.from_utf8_lossy(data))
+            .Ok(.Some(http.WsEvent.Closed(how))) => {
+                let said = match how {
+                    .Clean(http.WsClose.Status { code, reason }) => "WebSocket closed $code ${if reason.is_empty() && code == 1009 { "message too big" } else { reason.clone() }}".trim()
+                    _ => "WebSocket closed"
+                }
+                return .Err(Problem.Broken(said))
+            }
+            .Ok(.Some(_)) => {}
+            .Ok(.None) => return .Err(Problem.Broken("WebSocket stream closed before response.completed"))
+            .Err(e) => {
+                let why = "$e"
+                if !why.contains("timeout") && !why.contains("timed out") { return .Err(Problem.Broken("WebSocket error: $why")) }
+            }
+        }
+        if q.idle_ms > 0 && std.sys.Clock.now() - began >= q.idle_ms * 1000000 { return .Err(Problem.Broken("WebSocket idle timeout after ${q.idle_ms}ms")) }
+    }
+}
+
+/// The code of an `error` or `response.failed` event, "" for any other event.
+fn error_code(v: std.json.Value) -> Option<str> {
+    let kind = pi.tool.text_at(v, "type")
+    if kind != "error" && kind != "response.failed" { return .None }
+    let code = pi.tool.text_at(v, "code")
+    if v.get_view("error") is .Some(e) { if code.is_empty() { code = pi.tool.text_at(e, "code") } }
+    if v.get_view("response") is .Some(r) { if r.get_view("error") is .Some(e) { if code.is_empty() { code = pi.tool.text_at(e, "code") } } }
+    .Some(code)
+}
+
+/// One request over one connection. Keeps the connection in `p` when the reply ended well.
+fn attempt(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, mut f: pi.stream.Fold, mut started: bool, tap: |mut pi.message.Reply| -> ()) -> Problem needs { pi.World, std.tasks.Tasks } {
+    let account = pi.codex.account_id(key)
+    let session = if q.cache == "none" { "" } else { q.session.clone() }
+    let kept = if session.is_empty() { Option<Socket>.None } else { p.take(session, account) }
+    let reused = kept is .Some(_)
+    let s = match move kept {
+        .Some(s) => s,
+        .None => match connect(m, q, key, session, account) {
+            .Ok(s) => s,
+            .Err(why) => return Problem.Broken(why.clone()),
+        },
+    }
+    let a = pi.provider.prepare(q)
+    let (input, baseline) = pi.codex.input(m, a)
+    let shape = pi.codex.write(m, a, [], baseline, "", false)
+    let held = s.held.len()
+    let cached = q.transport != "websocket" && q.payload.is_empty()
+    let continues = cached && !s.reply_id.is_empty() && s.key == shape && input.len() >= held && input[0..held].to_vec() == s.held
+    let previous = if continues { s.reply_id.clone() } else { "" }
+    let sent: Vec<str> = if continues { input[held..input.len()].to_vec() } else { input.clone() }
+    if !session.is_empty() {
+        p.stats.requests += 1
+        if cached { p.stats.cached += 1 }
+        if reused { p.stats.reused += 1 } else { p.stats.created += 1 }
+        if previous.is_empty() { p.stats.full += 1; p.stats.last_delta = 0 } else { p.stats.delta += 1; p.stats.last_delta = sent.len() }
+        p.stats.last_previous = previous.clone()
+    }
+    let body = if q.payload.is_empty() { pi.codex.write(m, a, sent, baseline, previous, true) } else { q.payload.clone() }
+    let payload = "{\"type\":\"response.create\",${body[1..]}"
+    let problem = Problem.None
+    let wrote = try s.conn.send_text(payload, std.sys.Clock.now() + 30000000000)
+    if wrote is .Err(e) { problem = Problem.Broken("WebSocket error: $e") }
+    while problem is .None && !f.terminal {
+        let data = match receive(mut s, q, io) {
+            .Ok(text) => text,
+            .Err(why) => { problem = why.clone(); break },
+        }
+        let parsed = try std.json.Value.parse(data)
+        let v = match parsed {
+            .Ok(v) => v.clone(),
+            .Err(_) => { problem = Problem.Refused(""); f.refuse("Invalid Codex WebSocket JSON"); break },
+        }
+        let code = error_code(v)
+        if code.is_none() { started = true }
+        if q.observe { f.r.raw.push(data.clone()) }
+        if (try pi.codex.fold(mut f, data)) is .Err(_) { f.refuse("The provider sent malformed JSON.") }
+        for e in f.events { io.update(f.r.usage, e) }
+        f.events.clear()
+        tap(mut f.r)
+        if code is .Some(c) { problem = Problem.Refused(c.clone()) }
+    }
+    if problem is .None && !session.is_empty() && f.r.stop != pi.message.Stop.Error && !f.r.response_id.is_empty() {
+        let next = a.clone()
+        let said = f.r.clone()
+        pi.codex.finish(mut f, q.service_tier)
+        said = f.r.clone()
+        next.messages.push(pi.message.Message.Assistant { reply: said })
+        let (with_reply, _) = pi.codex.input(m, next)
+        // Calls without a result get a made-up one, which the server does not hold.
+        while with_reply.len() > input.len() && with_reply[with_reply.len() - 1].contains("_call_output\"") { let _ = try with_reply.pop() }
+        s.key = shape.clone()
+        s.held = move with_reply
+        s.reply_id = f.r.response_id.clone()
+        s.used_ms = pi.now_ms()
+        p.sockets.push_linear(move s)
+    } else { s.close() }
+    problem
+}
+
+/// `pi.provider.stream` for a Codex model: over a WebSocket unless `q.transport` is "sse".
+pub fn stream(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    stream_live(mut p, m, q, key, io, { _ => () })
+}
+
+/// [[stream]], with `tap` called for each piece of the response.
+pub fn stream_live(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let session = if q.cache == "none" { "" } else { q.session.clone() }
+    if m.api != "openai-codex-responses" || q.transport == "sse" || pi.codex.account_id(key).is_empty() { return pi.provider.stream_live(m, q, key, io, { mut r => tap(mut r) }) }
+    if !session.is_empty() && p.failed.contains(session) {
+        p.stats.fallbacks += 1
+        return pi.provider.stream_live(m, q, key, io, { mut r => tap(mut r) })
+    }
+    let started = false
+    let lost = false
+    let limited = false
+    loop {
+        let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms(), level: pi.codex.recorded_effort(m, q) } }
+        f.tier = q.service_tier.clone()
+        f.inputs = pi.grammar.properties(m, q.tools)
+        let unfit = pi.grammar.problem(m, q.tools, q.messages)
+        if !unfit.is_empty() { f.refuse(unfit); return (f.r.clone(), false) }
+        let began = false
+        let problem = attempt(mut p, m, q, key, io, mut f, mut began, { mut r => tap(mut r) })
+        started = started || began
+        match problem {
+            .Refused(code) => {
+                if code == "previous_response_not_found" && !lost { lost = true; continue }
+                if code == "websocket_connection_limit_reached" && !began && !limited { limited = true; continue }
+                // Only a connection that is too old is worth another transport.
+                if code == "websocket_connection_limit_reached" && !began { return give_up(mut p, m, q, key, io, session, f.r.error, { mut r => tap(mut r) }) }
+            }
+            .Broken(why) => {
+                if !began { return give_up(mut p, m, q, key, io, session, why, { mut r => tap(mut r) }) }
+                note(mut p, session, why)
+                f.settle()
+                f.refuse(why)
+            }
+            .Aborted => { f.settle(); f.r.stop = pi.message.Stop.Aborted; f.r.error = "Request was aborted" }
+            .None => {}
+        }
+        if f.r.stop == pi.message.Stop.Pending { pi.codex.finish(mut f, q.service_tier) }
+        for e in f.events { io.update(f.r.usage, e) }
+        m.price(mut f.r.usage)
+        pi.responses.tiered(m, mut f.r.usage, f.tier)
+        f.r.duration_ms = .Some(pi.now_ms() - f.r.at_ms)
+        return (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
+    }
+}
+
+fn note(mut p: Pool, session: str, why: str) {
+    if session.is_empty() { return }
+    if !p.failed.contains(session) { p.failed.push(session.clone()) }
+    p.stats.failures += 1
+    p.stats.last_error = why.clone()
+}
+
+fn give_up(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, session: str, why: str, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    note(mut p, session, why)
+    if !session.is_empty() { p.stats.fallbacks += 1 }
+    pi.provider.stream_live(m, q, key, io, { mut r => tap(mut r) })
+}

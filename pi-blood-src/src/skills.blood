@@ -1,0 +1,115 @@
+namespace pi.skills
+
+pub struct Skill {
+    name: str,
+    about: str,
+    path: str,
+    /// Only `/skill:name` reaches it.
+    hidden: bool,
+    /// `user`, `project` or `path`.
+    source: str,
+}
+
+/// `kind` is `warning`, or `collision` with the file that kept the name in `winner`.
+pub struct Diagnostic { kind: str, message: str, path: str, winner: str = "" }
+
+pub struct Loaded { skills: Vec<Skill> = [], diagnostics: Vec<Diagnostic> = [] }
+
+fn warn(mut out: Loaded, message: str, path: str) { out.diagnostics.push(Diagnostic { kind: "warning", message: message.clone(), path: path.clone() }) }
+
+fn real(path: str) -> str needs { pi.World } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// Adds one skill unless the file or its name is there already.
+fn Loaded.take(mut out: Loaded, move s: Skill) needs { pi.World } {
+    let file = real(s.path)
+    for had in out.skills {
+        if real(had.path) == file { return }
+        if had.name == s.name {
+            out.diagnostics.push(Diagnostic { kind: "collision", message: "name \"${s.name}\" collision", path: s.path.clone(), winner: had.path.clone() })
+            return
+        }
+    }
+    out.skills.push(move s)
+}
+
+fn check_name(mut out: Loaded, name: str, path: str) {
+    let n: u64 = 0
+    let bad = false
+    for c in name.chars() {
+        n += 1
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { bad = true }
+    }
+    if n > 64 { warn(mut out, "name exceeds 64 characters ($n)", path) }
+    if bad || n == 0 { warn(mut out, "name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)", path) }
+    if name.starts_with("-") || name.ends_with("-") { warn(mut out, "name must not start or end with a hyphen", path) }
+    if name.contains("--") { warn(mut out, "name must not contain consecutive hyphens", path) }
+}
+
+fn file(path: str, source: str, mut out: Loaded) needs { pi.World, std.tasks.Tasks } {
+    let declared = pi.context.leaf(path) == "SKILL.md"
+    let text = std.sys.Fs.read_text(path) ?? { warn(mut out, "failed to read skill file", path); return }
+    let parsed = pi.frontmatter.parse(text)
+    let front = match parsed {
+        .Ok(f) => f,
+        .Err(e) => { if declared { warn(mut out, e, path) }; return },
+    }
+    let about = front.get("description") ?? ""
+    let has = !about.trim().is_empty()
+    if !declared && !has { return }
+    let chars: u64 = 0
+    for _ in about.chars() { chars += 1 }
+    if !has { warn(mut out, "description is required", path) }
+    else if chars > 1024 { warn(mut out, "description exceeds 1024 characters ($chars)", path) }
+    let name = front.get("name") ?? ""
+    if name.is_empty() { name = pi.context.leaf(std.path.parent(path) ?? "/") }
+    check_name(mut out, name, path)
+    if !has { return }
+    let hidden = (front.get("disable-model-invocation") ?? "") == "true"
+    out.take(Skill { name, about, path: path.clone(), hidden, source: source.clone() })
+}
+
+/// A directory with `SKILL.md` is one skill. Otherwise its `.md` files (at the top only) and subdirectories.
+fn walk(dir: str, source: str, top: bool, depth: u64, mut out: Loaded) needs { pi.World, std.tasks.Tasks } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    if names.contains("SKILL.md") { file("$dir/SKILL.md", source, mut out); return }
+    names.sort()
+    for n in names {
+        if n.starts_with(".") || n == "node_modules" { continue }
+        let at = "$dir/$n"
+        let st = std.sys.Fs.stat(at) ?? continue
+        if st.kind is .Dir { if depth > 0 { walk(at, source, false, depth - 1, mut out) } }
+        else if top && n.ends_with(".md") { file(at, source, mut out) }
+    }
+}
+
+/// Adds the skills of a directory.
+pub fn add_dir(dir: str, source: str, mut out: Loaded) needs { pi.World, std.tasks.Tasks } { walk(dir, source, true, 8, mut out) }
+
+/// Adds a skill file or a directory the user named.
+pub fn add_path(path: str, source: str, mut out: Loaded) needs { pi.World, std.tasks.Tasks } {
+    let st = std.sys.Fs.stat(path) ?? { warn(mut out, "skill path does not exist", path); return }
+    if st.kind is .Dir { add_dir(path, source, mut out) }
+    else if path.ends_with(".md") { file(path, source, mut out) }
+    else { warn(mut out, "skill path is not a markdown file", path) }
+}
+
+fn xml(s: str) -> str {
+    let out = std.text.replace(std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    std.text.replace(std.text.replace(out, "\"", "&quot;"), "'", "&apos;")
+}
+
+/// The system prompt's list. `reader` is the tool that loads a skill file, "" when only another tool reaches one.
+pub fn format(skills: Vec<Skill>, reader: str) -> str {
+    let list = ""
+    for s in skills {
+        if s.hidden { continue }
+        list.push("  <skill>\n    <name>${xml(s.name)}</name>\n    <description>${xml(s.about)}</description>\n    <location>${xml(s.path)}</location>\n  </skill>\n")
+    }
+    if list.is_empty() { return "" }
+    let how = if reader == "read" { "Use the read tool to load a skill's file when the task matches its description." }
+        else if reader == "bash" { "Use bash to load a skill's file when the task matches its description." }
+        else { "Load a skill's file when the task matches its description." }
+    "\n\nThe following skills provide specialized instructions for specific tasks.\n$how\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n$list</available_skills>"
+}

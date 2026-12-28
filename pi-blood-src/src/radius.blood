@@ -1,0 +1,187 @@
+namespace pi.radius
+
+// The account's model list of the Radius gateway, upstream's `providers/radius.ts` and `radius-config.ts`.
+
+/// The other Radius gateways of `models.json` (`"oauth": "radius"`), as (provider id, name, address).
+pub fn custom(dir: str) -> Vec<(str, str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(str, str, str)> = []
+    for (id, config) in pi.models_config.load(dir).providers {
+        if id == "radius" || pi.tool.text_at(config, "oauth") != "radius" { continue }
+        let url = pi.tool.text_at(config, "baseUrl")
+        while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        let name = pi.tool.text_at(config, "name")
+        if !url.is_empty() { out.push((id.clone(), if name.is_empty() { id.clone() } else { pi.ansi.clean(name) }, url)) }
+    }
+    out
+}
+
+/// The address of the Radius gateway `id`, "" when `id` is none.
+pub fn gateway_of(dir: str, id: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if id == "radius" { return pi.login.radius_gateway() }
+    for (name, _, url) in custom(dir) { if name == id { return url.clone() } }
+    ""
+}
+
+/// Upstream's chat model list is cached here, with the gateway that served it.
+pub fn cache_of(dir: str, id: str) -> str {
+    if id == "radius" { "$dir/radius-models.json" } else { "$dir/radius-models-${std.text.replace(id, "/", "_")}.json" }
+}
+
+const FRESH_MS: u64 = 14400000;
+
+/// The cached list, when this gateway served it: another gateway's addresses must not get this one's token.
+fn cached(dir: str, id: str) -> Option<std.json.Value> needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(cache_of(dir, id)) ?? return .None
+    let v = std.json.Value.parse(text) ?? return .None
+    if pi.tool.text_at(v, "source") != gateway_of(dir, id) { return .None }
+    .Some(v)
+}
+
+fn price(c: std.json.Value, key: str) -> u64 {
+    let .Some(x) = c.get_view(key) else { return 0 }
+    ((x.as_f64() ?? 0.0) * 1000.0 + 0.5).to_u64()
+}
+
+/// An entry of `/v1/config` as a model; `.None` for one that lacks what a chat model needs.
+fn model(x: std.json.Value, base: str, provider: str) -> Option<pi.model.Model> {
+    let id = pi.tool.text_at(x, "id")
+    let name = pi.tool.text_at(x, "name")
+    let cost = x.get_view("cost") ?? return .None
+    if id.is_empty() || name.is_empty() || x.get_view("input").is_none() || x.get_view("reasoning").is_none() { return .None }
+    let context = pi.tool.count_at(x, "contextWindow", 0)
+    let most = pi.tool.count_at(x, "maxTokens", 0)
+    if context == 0 || most == 0 { return .None }
+    let flags = if pi.tool.flag_at(x, "reasoning", false) { "r" } else { "" }
+    if pi.tool.strings_at(x, "input").contains("image") { flags.push("i") }
+    let compat = ""
+    let extra: Vec<str> = []
+    if x.get_view("thinkingLevelMap") is .Some(map) {
+        compat = "{\"thinkingLevelMap\":${map.encode()}}"
+        if map.get_view("off") is .Some(off) { if off.is_null() { flags.push("t") } }
+        let levels = map.to_owned()
+        for level in ["xhigh", "max"] { if !pi.tool.text_at(levels.clone(), level).is_empty() { extra.push(level.clone()) } }
+    }
+    .Some(pi.model.Model {
+        provider: provider.clone(), id, name: pi.ansi.clean(name), api: "pi-messages", base: base.clone(), flags, context, max_output: most,
+        input: price(cost.to_owned(), "input"), output: price(cost.to_owned(), "output"), cache_read: price(cost.to_owned(), "cacheRead"), cache_write: price(cost.to_owned(), "cacheWrite"),
+        compat, extra: std.text.join(extra, ","), prompt_cache: pi.tool.raw_at(x, "promptCache"), limits: pi.tool.raw_at(x, "inputLimits"),
+    })
+}
+
+fn read(v: std.json.Value, provider: str) -> Vec<pi.model.Model> {
+    let out: Vec<pi.model.Model> = []
+    let base = pi.tool.text_at(v, "baseUrl")
+    let .Some(list) = v.get_view("models") else { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) { if model(x.to_owned(), base, provider) is .Some(m) { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// An entry of `decision` or `images` of `/v1/config`; `.None` for one that lacks what its kind needs.
+fn medium(x: std.json.Value, base: str, kind: str) -> Option<pi.model.Model> {
+    let id = pi.tool.text_at(x, "id")
+    let name = pi.tool.text_at(x, "name")
+    let cost = x.get_view("cost") ?? return .None
+    if id.is_empty() || name.is_empty() || x.get_view("input").is_none() { return .None }
+    let context = pi.tool.count_at(x, "contextWindow", 0)
+    if kind == "classifier" && context == 0 { return .None }
+    if kind == "image" && !pi.tool.strings_at(x, "output").contains("image") { return .None }
+    let flags = if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" }
+    let made: Vec<str> = []
+    for kind in pi.tool.strings_at(x, "output") { if kind == "image" || kind == "text" { made.push(pi.tool.quoted(kind)) } }
+    let compat = if made.len() > 0 { "{\"output\":[${std.text.join(made, ",")}]}" } else { "" }
+    .Some(pi.model.Model {
+        compat,
+        provider: "radius", id, name: pi.ansi.clean(name), api: if kind == "image" { "pi-image" } else { "pi-decision" }, base: base.clone(), flags, context, max_output: 0,
+        input: price(cost.to_owned(), "input"), output: price(cost.to_owned(), "output"), cache_read: price(cost.to_owned(), "cacheRead"), cache_write: price(cost.to_owned(), "cacheWrite"),
+    })
+}
+
+/// The account's "classifier" or "image" models; none when the gateway lists none. Only meaningful once `listed`.
+pub fn media(dir: str, kind: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<pi.model.Model> = []
+    let .Some(v) = cached(dir, "radius") else { return out }
+    let base = pi.tool.text_at(v, "baseUrl")
+    let .Some(list) = v.get_view(if kind == "image" { "images" } else { "decision" }) else { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) { if medium(x.to_owned(), base, kind) is .Some(m) { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// What replaces the built-in Radius models: the account's list once it is known, nothing at a gateway of
+/// your own before that, and `.None` to keep the built-in ones.
+pub fn listed(dir: str, id: str = "radius") -> Option<Vec<pi.model.Model>> needs { pi.World, std.tasks.Tasks } {
+    if cached(dir, id) is .Some(v) { return .Some(read(v, id)) }
+    if id != "radius" { return .Some([]) }
+    if pi.login.radius_gateway() != pi.login.RADIUS { return .Some([]) }
+    .None
+}
+
+/// Whether there is no list of this gateway yet.
+pub fn missing(dir: str, id: str = "radius") -> bool needs { pi.World, std.tasks.Tasks } { cached(dir, id).is_none() }
+
+/// Renews a list older than four hours.
+pub fn keep_fresh(dir: str) needs { pi.World, std.tasks.Tasks } {
+    let ids: Vec<str> = ["radius"]
+    for (id, _, _) in custom(dir) { ids.push(id.clone()) }
+    for id in ids {
+        let .Some(v) = cached(dir, id) else { continue }
+        if std.sys.Env.var("PI_OFFLINE").is_some() || pi.now_ms() < pi.tool.count_at(v, "checkedAt", 0) + FRESH_MS { continue }
+        let _ = refresh(dir, id)
+    }
+}
+
+/// The key that signs requests to the gateway: a stored sign-in or key, else `RADIUS_API_KEY`.
+fn key(dir: str, id: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let token = match pi.login.token(dir, id, "") { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    if !token.is_empty() { return .Ok(token) }
+    if pi.login.stored(dir, id) is .Some(c) {
+        let k = pi.tool.text_at(c, "key")
+        if !k.is_empty() { return .Ok(pi.resolve_value(k)) }
+    }
+    .Ok(if id == "radius" { std.sys.Env.var("RADIUS_API_KEY") ?? "" } else { "" })
+}
+
+/// Asks the gateway for the account's models and keeps them. Returns "" or what went wrong; without a
+/// credential there is nothing to do.
+pub fn refresh(dir: str, id: str = "radius", stop: Option<std.tasks.CancelToken> = .None, limit_ms: u64 = 20000) -> str needs { pi.World, std.tasks.Tasks } {
+    let token = match key(dir, id) { .Ok(t) => t.clone(), .Err(why) => return why.clone() }
+    if token.is_empty() { return "" }
+    let gateway = gateway_of(dir, id)
+    let url = "$gateway/v1/config"
+    let got: Option<(u16, str)> = try {
+        let req = http.ClientRequest.get(url).with_header("accept", "application/json")?.with_bearer(token)?
+        pi.proxy.secure(url)
+        let timed = req.with_timeout(http.ClientTimeout { headers_ms: std.num.min<u64>(limit_ms, 10000), total_ms: limit_ms, idle_ms: std.num.min<u64>(limit_ms, 10000) })
+        let s = if stop is .Some(t) { http.HttpStream.open_with_cancel(timed, pi.mcp.policy(url), t)? } else { http.HttpStream.open(timed, pi.mcp.policy(url))? }
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    }
+    let .Some((status, text)) = got else { return "Could not load Radius config from $gateway" }
+    if status >= 300 { return "Could not load Radius config from $gateway: $status" }
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let base = pi.tool.text_at(v, "baseUrl")
+    let list = v.get_view("models")
+    // The token goes to this address, so it may not be a cleartext one somewhere else.
+    if (!base.starts_with("https://") && !(base.starts_with("http://") && pi.mcp.policy(base).allow_http)) || list.is_none() { return "Invalid Radius config from $gateway" }
+    let models = if list is .Some(x) { x.encode() } else { "[]" }
+    let preferred = pi.tool.text_at(v, "defaultModel")
+    let rest = std.bytes.Bytes.new()
+    for key in ["decision", "images"] { if v.get_view(key) is .Some(x) { rest.push_str(",\"$key\":${x.encode()}") } }
+    pi.settings.put(cache_of(dir, id), [], "{\"source\":${pi.tool.quoted(gateway)},\"checkedAt\":${pi.now_ms()},\"baseUrl\":${pi.tool.quoted(base)},\"defaultModel\":${pi.tool.quoted(preferred)},\"models\":$models${std.text.from_utf8_lossy(rest)}}")
+}
+
+/// The model the gateway recommends for this account, "" without a successful refresh now: a stored
+/// recommendation can be another account's.
+pub fn recommended(dir: str, id: str = "radius") -> str needs { pi.World, std.tasks.Tasks } { asked(dir, id, 20000).0 }
+
+/// [[recommended]], with whether the refresh failed.
+pub fn asked(dir: str, id: str, limit_ms: u64) -> (str, bool) needs { pi.World, std.tasks.Tasks } {
+    let token = match key(dir, id) { .Ok(t) => t.clone(), .Err(_) => "" }
+    if std.sys.Env.var("PI_OFFLINE").is_some() || token.is_empty() { return ("", false) }
+    if !refresh(dir, id, .None, limit_ms).is_empty() { return ("", true) }
+    let .Some(v) = cached(dir, id) else { return ("", false) }
+    (pi.tool.text_at(v, "defaultModel"), false)
+}

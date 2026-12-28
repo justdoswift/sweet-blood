@@ -1,0 +1,467 @@
+namespace pi.message
+
+/// Marks a thinking signature that holds reasoning the provider redacted.
+pub const REDACTED: str = "\u{1}";
+
+/// `args` and `signature` stay as the provider sent them; `args` is JSON text.
+pub enum Block {
+    Text { text: str },
+    Thinking { text: str, signature: str },
+    Call { id: str, name: str, args: str },
+}
+
+@derive(Copy, Eq)
+pub enum Stop { Pending, Stop, Length, ToolUse, Error, Aborted }
+
+@derive(Copy)
+pub struct Usage {
+    input: u64 = 0,
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    /// The part of `output` spent on reasoning.
+    reasoning: u64 = 0,
+    /// Costs in billionths of a dollar.
+    cost_input: u64 = 0,
+    cost_output: u64 = 0,
+    cost_read: u64 = 0,
+    cost_write: u64 = 0,
+    /// The part of `cache_write` kept for one hour.
+    cache_write_1h: u64 = 0,
+    /// A total that is not the sum of the parts.
+    billed: Option<u64> = .None,
+    /// `billed` is not the provider's own number: somebody set it, or a sum has a part the provider did not bill.
+    unreported: bool = false,
+    /// The part of `output` that made images.
+    image_output: Option<u64> = .None,
+}
+
+pub fn Usage.reported(u: Usage) -> bool { u.billed.is_some() && !u.unreported }
+
+pub struct Reply {
+    api: str,
+    provider: str,
+    model: str,
+    blocks: Vec<Block> = [],
+    usage: Usage = Usage {},
+    stop: Stop = Stop.Pending,
+    error: str = "",
+    at_ms: u64 = 0,
+    /// How long the response took, from the request to its end.
+    duration_ms: Option<u64> = .None,
+    /// The provider's id for this response, the model that really answered and its own stop reason.
+    response_id: str = "",
+    response_model: str = "",
+    raw_stop: str = "",
+    /// Codex: whether the model says its turn is over.
+    end_turn: Option<bool> = Option.None,
+    /// The provider's own name for the effort this reply was made with.
+    level: str = "",
+    /// The thinking level a virtual model's router chose for this reply.
+    thinking: str = "",
+    /// The request was refused for its strict tools, and the handlers that replaced it must see the loose one.
+    loosen: bool = false,
+    /// Likewise for a refused message thread: how to ask again.
+    rethread: str = "",
+    /// Gemini's thought signatures of text and call blocks, by block index.
+    signatures: Vec<(u64, str)> = [],
+    /// The Responses namespace of call blocks, by block index.
+    namespaces: Vec<(u64, str)> = [],
+    /// Anthropic message threads: where the next request may continue, "" for nowhere.
+    thread: str = "",
+    /// JSON objects.
+    diagnostics: Vec<str> = [],
+    /// Status and headers of each HTTP response of this call, and the raw events when asked for; extensions hear
+    /// them. Not saved.
+    responses: Vec<(u16, Vec<(str, str)>)> = [],
+    raw: Vec<str> = [],
+}
+
+pub enum Message {
+    /// `size` is what compaction counts where `text` wraps it, as it does a command the user ran.
+    User { text: str, images: Vec<pi.tool.Image>, at_ms: u64, size: Option<u64> = .None },
+    Assistant { reply: Reply },
+    Result { call: str, tool: str, text: str, images: Vec<pi.tool.Image>, failed: bool, at_ms: u64, details: str = "", calls: str = "", usage: str = "", ms: Option<u64> = .None },
+    /// The system prompt and tool declarations, or a change to them.
+    System { change: pi.transcript.Change, at_ms: u64 },
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+/// Writes `,"key":"value"`.
+pub fn put_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_byte(',')
+    put_str(mut out, key)
+    out.push_byte(':')
+    put_str(mut out, value)
+}
+
+fn put_count(mut out: std.bytes.Bytes, key: str, n: u64) {
+    out.push_byte(',')
+    put_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(n)
+}
+
+pub fn Stop.name(s: Stop) -> str {
+    match s {
+        .Pending => "pending",
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "toolUse",
+        .Error => "error",
+        .Aborted => "aborted",
+    }
+}
+
+pub fn Usage.total(u: Usage) -> u64 { u.input + u.output + u.cache_read + u.cache_write }
+
+pub fn Usage.cost(u: Usage) -> u64 { u.billed ?? u.cost_input + u.cost_output + u.cost_read + u.cost_write }
+
+pub fn Usage.add(mut u: Usage, more: Usage) {
+    if u.billed.is_some() || more.billed.is_some() {
+        // A total that nothing was added to yet is no part of the sum.
+        u.unreported = !(more.reported() && (u.reported() || u.total() == 0 && u.cost() == 0))
+        u.billed = .Some(u.cost() + more.cost())
+    }
+    if u.image_output.is_some() || more.image_output.is_some() { u.image_output = .Some((u.image_output ?? 0) + (more.image_output ?? 0)) }
+    u.input += more.input
+    u.output += more.output
+    u.cache_read += more.cache_read
+    u.cache_write += more.cache_write
+    u.reasoning += more.reasoning
+    u.cost_input += more.cost_input
+    u.cost_output += more.cost_output
+    u.cost_read += more.cost_read
+    u.cost_write += more.cost_write
+    u.cache_write_1h += more.cache_write_1h
+}
+
+/// Billionths of a dollar as a decimal number of dollars.
+pub fn dollars(nano: u64) -> str {
+    let part = "${1000000000 + nano % 1000000000}"
+    let end = part.len()
+    while end > 1 && part.byte(end - 1) == '0' { end -= 1 }
+    if end == 1 { return "${nano / 1000000000}" }
+    "${nano / 1000000000}.${part[1..end]}"
+}
+
+fn put_cost(mut out: std.bytes.Bytes, key: str, nano: u64) {
+    out.push_str(key)
+    out.push_str(dollars(nano))
+}
+
+pub fn Usage.put(u: Usage, mut out: std.bytes.Bytes) {
+    out.push_str("{\"input\":")
+    out.push_u64(u.input)
+    put_count(mut out, "output", u.output)
+    put_count(mut out, "cacheRead", u.cache_read)
+    put_count(mut out, "cacheWrite", u.cache_write)
+    if u.reasoning > 0 { put_count(mut out, "reasoning", u.reasoning) }
+    put_count(mut out, "totalTokens", u.total())
+    if u.cache_write_1h > 0 { put_count(mut out, "cacheWrite1h", u.cache_write_1h) }
+    if u.image_output is .Some(n) { put_count(mut out, "imageOutput", n) }
+    put_cost(mut out, ",\"cost\":{\"input\":", u.cost_input)
+    put_cost(mut out, ",\"output\":", u.cost_output)
+    put_cost(mut out, ",\"cacheRead\":", u.cost_read)
+    put_cost(mut out, ",\"cacheWrite\":", u.cost_write)
+    put_cost(mut out, ",\"total\":", u.cost())
+    if u.reported() { out.push_str(",\"totalFromProvider\":true") }
+    out.push_str("}}")
+}
+
+/// Writes `[{text}, {image}...]`, the block form of text with images.
+fn put_content(mut out: std.bytes.Bytes, text: str, images: Vec<pi.tool.Image>) {
+    out.push_str("[{\"type\":\"text\"")
+    put_field(mut out, "text", text)
+    out.push_byte('}')
+    for i in images {
+        out.push_str(",{\"type\":\"image\"")
+        put_field(mut out, "data", i.data)
+        put_field(mut out, "mimeType", i.mime)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+pub fn Block.put(b: Block, mut out: std.bytes.Bytes) {
+    match b {
+        .Text { text } => {
+            out.push_str("{\"type\":\"text\"")
+            put_field(mut out, "text", text)
+        }
+        .Thinking { text, signature } => {
+            out.push_str("{\"type\":\"thinking\"")
+            put_field(mut out, "thinking", text)
+            if signature.starts_with(REDACTED) {
+                put_field(mut out, "thinkingSignature", signature[REDACTED.len()..])
+                out.push_str(",\"redacted\":true")
+            } else if !signature.is_empty() { put_field(mut out, "thinkingSignature", signature) }
+        }
+        .Call { id, name, args } => {
+            out.push_str("{\"type\":\"toolCall\"")
+            put_field(mut out, "id", id)
+            put_field(mut out, "name", name)
+            out.push_str(",\"arguments\":")
+            // A model can send arguments that are not JSON; a transcript or request must still be.
+            let (fixed, problem) = pi.json_repair.tool_arguments(args)
+            out.push_str(fixed)
+            if !problem.is_empty() { put_field(mut out, "argumentsError", problem) }
+        }
+    }
+    out.push_byte('}')
+}
+
+pub fn Reply.namespace_at(r: Reply, at: u64) -> str {
+    for (i, name) in r.namespaces { if i == at { return name.clone() } }
+    ""
+}
+
+pub fn Reply.put(r: Reply, mut out: std.bytes.Bytes) {
+    out.push_str("{\"role\":\"assistant\",\"content\":[")
+    for i in 0..r.blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        let one = std.bytes.Bytes.new()
+        r.blocks[i].put(mut one)
+        let block = one.to_str() ?? "{}"
+        let sign = ""
+        for (at, kept) in r.signatures { if at == i { sign = kept.clone() } }
+        let space = r.namespace_at(i)
+        if sign.is_empty() && space.is_empty() { out.push_str(block); continue }
+        out.push_str(block[0..block.len() - 1])
+        if !sign.is_empty() { put_field(mut out, if r.blocks[i] is .Text { .. } { "textSignature" } else { "thoughtSignature" }, sign) }
+        if !space.is_empty() { put_field(mut out, "namespace", space) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    put_field(mut out, "api", r.api)
+    put_field(mut out, "provider", r.provider)
+    put_field(mut out, "model", r.model)
+    if !r.response_id.is_empty() { put_field(mut out, "responseId", r.response_id) }
+    if !r.response_model.is_empty() { put_field(mut out, "responseModel", r.response_model) }
+    if !r.raw_stop.is_empty() { put_field(mut out, "rawStopReason", r.raw_stop) }
+    if !r.thinking.is_empty() { put_field(mut out, "thinkingLevel", r.thinking) }
+    if r.end_turn is .Some(over) { out.push_str(",\"endTurn\":${over}") }
+    out.push_str(",\"usage\":")
+    r.usage.put(mut out)
+    put_field(mut out, "stopReason", r.stop.name())
+    if !r.error.is_empty() { put_field(mut out, "errorMessage", r.error) }
+    if !r.level.is_empty() { put_field(mut out, "providerThinkingLevel", r.level) }
+    if !r.thread.is_empty() { put_field(mut out, "thread", r.thread) }
+    if r.diagnostics.len() > 0 { out.push_str(",\"diagnostics\":[${std.text.join(r.diagnostics, ",")}]") }
+    put_count(mut out, "timestamp", r.at_ms)
+    if r.duration_ms is .Some(ms) { put_count(mut out, "durationMs", ms) }
+    out.push_byte('}')
+}
+
+fn put_system(mut out: std.bytes.Bytes, c: pi.transcript.Change, at_ms: u64) {
+    out.push_str("{\"role\":\"system\"")
+    put_field(mut out, "content", c.text)
+    for i in 0..c.sections.len() {
+        out.push_str(if i == 0 { ",\"sections\":{" } else { "," })
+        put_str(mut out, c.sections.names[i])
+        out.push_byte(':')
+        if c.sections.values[i] is .Some(v) { put_str(mut out, v) } else { out.push_str("null") }
+        if i + 1 == c.sections.len() { out.push_byte('}') }
+    }
+    for i in 0..c.added.len() {
+        out.push_str(if i == 0 { ",\"toolsAdded\":[" } else { "," })
+        out.push_str(pi.transcript.declaration(c.added[i]))
+        if i + 1 == c.added.len() { out.push_byte(']') }
+    }
+    for i in 0..c.removed.len() {
+        out.push_str(if i == 0 { ",\"toolsRemoved\":[{\"name\":" } else { ",{\"name\":" })
+        put_str(mut out, c.removed[i])
+        out.push_byte('}')
+        if i + 1 == c.removed.len() { out.push_byte(']') }
+    }
+    put_count(mut out, "timestamp", at_ms)
+    out.push_byte('}')
+}
+
+fn read_system(v: std.json.Value) -> pi.transcript.Change {
+    let images: Vec<pi.tool.Image> = []
+    let c = pi.transcript.Change { text: read_content(v, mut images) }
+    if v.get_view("sections") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { c.sections.set(keys[i], values[i].as_str()) }
+    }
+    if v.get_view("toolsAdded") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { c.added.push(pi.transcript.read_declaration(x)) } } }
+    if v.get_view("toolsRemoved") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { c.removed.push(pi.tool.text_at(x, "name")) } } }
+    c
+}
+
+pub fn Message.put(m: Message, mut out: std.bytes.Bytes) {
+    match m {
+        .System { change, at_ms } => put_system(mut out, change, at_ms),
+        .User { text, images, at_ms } => {
+            out.push_str("{\"role\":\"user\",\"content\":")
+            put_content(mut out, text, images)
+            put_count(mut out, "timestamp", at_ms)
+            out.push_byte('}')
+        }
+        .Assistant { reply } => reply.put(mut out),
+        .Result { call, tool, text, images, failed, at_ms, details, calls, usage, ms } => {
+            out.push_str("{\"role\":\"toolResult\"")
+            put_field(mut out, "toolCallId", call)
+            put_field(mut out, "toolName", tool)
+            out.push_str(",\"content\":")
+            // A tool that returned nothing has no block at all, not an empty one.
+            if text.is_empty() && images.len() == 0 { out.push_str("[]") } else { put_content(mut out, text, images) }
+            if !details.is_empty() { out.push_str(",\"details\":"); out.push_str(details) }
+            if !calls.is_empty() { out.push_str(",\"nestedCalls\":"); out.push_str(calls) }
+            if !usage.is_empty() { out.push_str(",\"usage\":"); out.push_str(usage) }
+            out.push_str(",\"isError\":")
+            out.push_str(if failed { "true" } else { "false" })
+            if ms is .Some(n) { out.push_str(",\"durationMs\":$n") }
+            put_count(mut out, "timestamp", at_ms)
+            out.push_byte('}')
+        }
+    }
+}
+
+// ---- reading back ----
+
+pub fn read_content(v: std.json.Value, mut images: Vec<pi.tool.Image>) -> str {
+    let .Some(c) = v.get_view("content") else { return "" }
+    if c.as_str() is .Some(s) { return s }
+    let parts: Vec<str> = []
+    for i in 0..c.len() {
+        let .Some(b) = c.at_view(i) else { break }
+        if pi.tool.text_at(b, "type") == "image" {
+            images.push(pi.tool.Image { mime: pi.tool.text_at(b, "mimeType"), data: pi.tool.text_at(b, "data") })
+        } else {
+            // A block of an unknown kind holds no text.
+            let said = pi.tool.text_at(b, "text")
+            if !said.is_empty() { parts.push(said) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn nano(v: std.json.Value, key: str) -> u64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    let d = x.as_f64() ?? 0.0
+    if d <= 0.0 { 0 } else { (d * 1000000000.0 + 0.5).to_u64() }
+}
+
+pub fn Usage.read(v: std.json.Value) -> Usage {
+    let u = Usage {
+        input: pi.tool.count_at(v, "input", 0), output: pi.tool.count_at(v, "output", 0),
+        cache_read: pi.tool.count_at(v, "cacheRead", 0), cache_write: pi.tool.count_at(v, "cacheWrite", 0),
+        cache_write_1h: pi.tool.count_at(v, "cacheWrite1h", 0),
+        reasoning: pi.tool.count_at(v, "reasoning", 0),
+    }
+    if v.get_view("cost") is .Some(c) {
+        u.cost_input = nano(c, "input")
+        u.cost_output = nano(c, "output")
+        u.cost_read = nano(c, "cacheRead")
+        u.cost_write = nano(c, "cacheWrite")
+        let total = nano(c, "total")
+        // A total that is not the sum of the parts is one somebody set, such as a `message_end` handler.
+        let parts = u.cost_input + u.cost_output + u.cost_read + u.cost_write
+        let flagged = pi.tool.flag_at(c, "totalFromProvider", false)
+        if flagged || c.get_view("total").is_some() && (total > parts + 4 || parts > total + 4) { u.billed = .Some(total); u.unreported = !flagged }
+    }
+    if v.get_view("imageOutput") is .Some(n) { u.image_output = n.as_u64() }
+    u
+}
+
+fn stop_named(name: str) -> Stop {
+    for s in [Stop.Stop, Stop.Length, Stop.ToolUse, Stop.Error, Stop.Aborted] { if s.name() == name { return s } }
+    Stop.Stop
+}
+
+/// What the model is told about a command the user ran.
+pub fn bash_text(v: std.json.Value) -> str {
+    let out = "Ran `${pi.tool.text_at(v, "command")}`\n"
+    let output = pi.tool.text_at(v, "output")
+    out.push(if output.is_empty() { "(no output)" } else { "```\n$output\n```" })
+    let code = pi.tool.count_at(v, "exitCode", 0)
+    if pi.tool.flag_at(v, "cancelled", false) { out.push("\n\n(command cancelled)") } else if code != 0 { out.push("\n\nCommand exited with code $code") }
+    if pi.tool.flag_at(v, "truncated", false) {
+        let full = pi.tool.text_at(v, "fullOutputPath")
+        let failed = pi.tool.text_at(v, "fullOutputError")
+        let note = if !full.is_empty() { ". Full output: $full" } else if !failed.is_empty() { ". Could not save the full output: $failed" } else { "" }
+        out.push("\n\n[Output truncated$note]")
+    }
+    out
+}
+
+/// Reads one message as [[Message.put]] writes it. Roles this port does not know give `.None`.
+pub fn Message.read(v: std.json.Value) -> Option<Message> {
+    let role = pi.tool.text_at(v, "role")
+    let at_ms = pi.tool.count_at(v, "timestamp", 0)
+    let images: Vec<pi.tool.Image> = []
+    if role == "system" { return .Some(Message.System { change: read_system(v), at_ms }) }
+    if role == "user" || role == "custom" {
+        let text = read_content(v, mut images)
+        return .Some(Message.User { text, images, at_ms })
+    }
+    if role == "bashExecution" {
+        if pi.tool.flag_at(v, "excludeFromContext", false) { return .None }
+        let size = pi.estimate.units(pi.tool.text_at(v, "command")) + pi.estimate.units(pi.tool.text_at(v, "output"))
+        return .Some(Message.User { text: bash_text(v), images: [], at_ms, size: .Some(size) })
+    }
+    if role == "toolResult" {
+        let text = read_content(v, mut images)
+        return .Some(Message.Result {
+            call: pi.tool.text_at(v, "toolCallId"), tool: pi.tool.text_at(v, "toolName"), text, images,
+            failed: pi.tool.flag_at(v, "isError", false), at_ms, details: pi.tool.raw_at(v, "details"),
+            calls: pi.tool.raw_at(v, "nestedCalls"), usage: pi.tool.raw_at(v, "usage"),
+            ms: if v.get_view("durationMs") is .Some(x) { x.as_u64() } else { .None },
+        })
+    }
+    if role != "assistant" { return .None }
+    let r = Reply {
+        api: pi.tool.text_at(v, "api"), provider: pi.tool.text_at(v, "provider"), model: pi.tool.text_at(v, "model"),
+        stop: stop_named(pi.tool.text_at(v, "stopReason")), error: pi.tool.text_at(v, "errorMessage"), at_ms,
+        response_id: pi.tool.text_at(v, "responseId"), response_model: pi.tool.text_at(v, "responseModel"), raw_stop: pi.tool.text_at(v, "rawStopReason"), thinking: pi.tool.text_at(v, "thinkingLevel"),
+        end_turn: if v.get_view("endTurn") is .Some(e) { e.as_bool() } else { .None },
+        level: pi.tool.text_at(v, "providerThinkingLevel"),
+        thread: pi.tool.text_at(v, "thread"),
+        duration_ms: if v.get_view("durationMs") is .Some(d) { d.as_u64() } else { .None },
+    }
+    if v.get_view("usage") is .Some(u) { r.usage = Usage.read(u) }
+    if v.get_view("diagnostics") is .Some(d) { for i in 0..d.len() { if d.at_view(i) is .Some(x) { r.diagnostics.push(x.encode()) } } }
+    if v.get_view("content") is .Some(c) { read_blocks(c, mut r) }
+    .Some(Message.Assistant { reply: r })
+}
+
+/// Appends the blocks of an assistant's content list to `r`.
+pub fn read_blocks(c: std.json.Value, mut r: Reply) {
+    for i in 0..c.len() {
+        let .Some(b) = c.at_view(i) else { break }
+        let kind = pi.tool.text_at(b, "type")
+        let sign = pi.tool.text_at(b, if kind == "text" { "textSignature" } else { "thoughtSignature" })
+        if !sign.is_empty() { r.signatures.push((r.blocks.len(), sign)) }
+        if kind == "text" { r.blocks.push(Block.Text { text: pi.tool.text_at(b, "text") }) }
+        else if kind == "thinking" {
+            let signature = pi.tool.text_at(b, "thinkingSignature")
+            r.blocks.push(Block.Thinking { text: pi.tool.text_at(b, "thinking"), signature: if pi.tool.flag_at(b, "redacted", false) { "$REDACTED$signature" } else { signature } })
+        }
+        else if kind == "toolCall" {
+            let space = pi.tool.text_at(b, "namespace")
+            if !space.is_empty() { r.namespaces.push((r.blocks.len(), space)) }
+            let problem = pi.tool.text_at(b, "argumentsError")
+            let args = if (try problem.find("Received arguments:\n")) is .Ok(at) { problem[at + 20..].clone() } else { pi.tool.raw_at(b, "arguments") }
+            r.blocks.push(Block.Call { id: pi.tool.text_at(b, "id"), name: pi.tool.text_at(b, "name"), args })
+        }
+    }
+}
+
+/// The text of a reply, without thinking and tool calls.
+pub fn Reply.text(r: Reply) -> str {
+    let parts: Vec<str> = []
+    for b in r.blocks { if b is .Text { text } { parts.push(text.clone()) } }
+    std.text.join(parts, "\n")
+}
+
+pub fn Reply.calls(r: Reply) -> Vec<pi.tool.Call> {
+    let out: Vec<pi.tool.Call> = []
+    for b in r.blocks {
+        if b is .Call { id, name, args } { out.push(pi.tool.Call { id: id.clone(), name: name.clone(), args: args.clone() }) }
+    }
+    out
+}

@@ -1,0 +1,73 @@
+/// RSASSA-PKCS1-v1_5 with SHA-256, which signs the token request of a Google service account. The standard
+/// library has no RSA.
+// ponytail: plain square-and-multiply, neither blinded nor constant-time; the only thing signed is a claim set this
+// process wrote itself, with the user's own key.
+namespace pi.rs256
+
+/// The DER value at `at`: its tag, where its content starts and where it ends.
+fn item(der: [u8], at: u64) -> Option<(u8, u64, u64)> {
+    if at + 2 > der.len() { return .None }
+    let tag = der[at]
+    let size = der[at + 1].to_u64()
+    let from = at + 2
+    if size > 127 {
+        let width = size - 128
+        if width == 0 || width > 4 || from + width > der.len() { return .None }
+        size = 0
+        for i in 0..width { size = size * 256 + der[from + i].to_u64() }
+        from += width
+    }
+    if from + size > der.len() { return .None }
+    .Some((tag, from, from + size))
+}
+
+fn number(bytes: [u8]) -> Option<std.bigint.BigInt> {
+    let hex = std.enc.hex_str(bytes)
+    if hex.is_empty() { return .None }
+    let got = try std.bigint.BigInt.parse_radix(hex, 16)
+    match got { .Ok(n) => .Some(n), .Err(_) => .None }
+}
+
+/// The modulus and private exponent of a PEM key, PKCS#8 or PKCS#1.
+fn key(pem: str) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    let text = std.bytes.Bytes.new()
+    for line in pem.split("\n") { if !line.trim().starts_with("-----") { text.push_str(line.trim()) } }
+    let read: Option<Vec<u8>> = try std.enc.base64_decode_vec(text.view_of(), std.enc.Base64.Standard)
+    let der = read ?? return .None
+    let outer = item(der, 0) ?? return .None
+    let version = item(der, outer.1) ?? return .None
+    let next = item(der, version.2) ?? return .None
+    // PKCS#8 wraps the PKCS#1 key in an octet string, after the algorithm.
+    if next.0 == 0x30 {
+        let wrapped = item(der, next.2) ?? return .None
+        outer = item(der, wrapped.1) ?? return .None
+        version = item(der, outer.1) ?? return .None
+        next = item(der, version.2) ?? return .None
+    }
+    let e = item(der, next.2) ?? return .None
+    let d = item(der, e.2) ?? return .None
+    .Some((number(der[next.1..next.2]) ?? return .None, number(der[d.1..d.2]) ?? return .None))
+}
+
+/// The signature of `message`, or `.None` when the key cannot be read.
+pub fn sign(pem: str, message: str) -> Option<Vec<u8>> {
+    let (n, d) = key(pem) ?? return .None
+    let size = (n.bit_len() + 7) / 8
+    // The DER prefix of a SHA-256 digest, then the digest, padded with FF.
+    let tail = "003031300d060960864801650304020105000420${std.enc.hex_32(std.crypto.sha256(message))}"
+    if size * 2 < tail.len() + 20 { return .None }
+    let padded = "0001"
+    for _ in 0..size - 2 - tail.len() / 2 { padded.push("ff") }
+    padded.push(tail)
+    let base = number(std.enc.hex_decode_vec(padded) ?? return .None) ?? return .None
+    let bits = d.to_str_radix(2)
+    let out = std.bigint.BigInt.one()
+    for i in 0..bits.len() {
+        out = out.mul(out).rem(n) ?? return .None
+        if bits.byte(i) == '1' { out = out.mul(base).rem(n) ?? return .None }
+    }
+    let hex = out.to_str_radix(16)
+    while hex.len() < size * 2 { hex = "0$hex" }
+    let bytes: Option<Vec<u8>> = try std.enc.hex_decode_vec(hex)
+    bytes
+}

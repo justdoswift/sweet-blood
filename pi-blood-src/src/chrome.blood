@@ -1,0 +1,205 @@
+namespace pi.chrome
+
+// The header, footer and working line layout.
+
+pub struct State {
+    /// When the running prompt began and how long the last one took, in milliseconds.
+    since: Option<u64> = .None,
+    took: Option<u64> = .None,
+    /// The active mode's working label, already in its color; "" without one.
+    mode: str = "",
+}
+
+pub fn elapsed(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m ${s % 60}s" }
+    "${s / 3600}h ${s % 3600 / 60}m ${s % 60}s"
+}
+
+/// The working line: the mode's label, else "Working…", then the time.
+pub fn working(s: State, ms: u64) -> str { "${if s.mode.is_empty() { "Working…" } else { s.mode.clone() }} ${elapsed(ms)}" }
+
+fn cut(s: str, max: u64, t: pi.theme.Theme) -> str { pi.ansi.truncate(s, max, t.fg("dim", "…"), false) }
+
+fn flow(label: str, pairs: str, t: pi.theme.Theme, width: u64, mut out: Vec<str>) {
+    let start: u64 = 12
+    let room = if width > start { width - start } else { 0 }
+    let sep = t.fg("dim", " · ")
+    let line = "  ${t.fg("warning", label)}${" ".repeat(8 - pi.ansi.width(label))}  "
+    let at = start
+    for pair in pairs.split(",") {
+        let k = pair.find("=") ?? continue
+        let seg = "${t.fg("accent", pair[0..k].clone())} ${t.fg("dim", pair[k + 1..].clone())}"
+        let w = pi.ansi.width(seg)
+        if at != start && at + pi.ansi.width(sep) + w <= width {
+            line.push("$sep$seg")
+            at += pi.ansi.width(sep) + w
+            continue
+        }
+        if at != start { out.push(line.clone()); line = " ".repeat(start); at = start }
+        let fit = if w <= room { seg.clone() } else { cut(seg, room, t) }
+        line.push(fit)
+        at += pi.ansi.width(fit)
+    }
+    out.push(line)
+}
+
+/// The version and the keys, grouped by what they are for.
+pub fn header(version: str, t: pi.theme.Theme, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0 { return out }
+    out.push("${pi.ansi.BOLD}${t.fg("accent", "pi-blood")}\x1b[22m ${t.fg("muted", "v$version")}")
+    out.push("")
+    flow("control", "esc=interrupt,ctrl+c=clear,ctrl+d=exit,ctrl+z=suspend,ctrl+k=delete to end", t, width, mut out)
+    flow("models", "ctrl+p=next,shift+ctrl+p=prev,ctrl+l=select,shift+tab=thinking", t, width, mut out)
+    flow("view", "ctrl+o=tools,ctrl+t=thinking,ctrl+g=editor", t, width, mut out)
+    flow("input", "/=commands,!=bash,!!=bash·nc,alt+enter=follow-up,alt+up=queue,ctrl+v=image,drop=attach files", t, width, mut out)
+    out.push("")
+    out.push("  ${t.fg("muted", "pi-blood can explain its own features and look up its docs.")}")
+    let fitted: Vec<str> = []
+    for l in out { fitted.push(cut(l, width, t)) }
+    fitted
+}
+
+/// The byte after the escape sequence that starts at `at`, and whether it only sets colors and styles.
+fn sequence(s: str, at: u64) -> (u64, bool) {
+    let n = s.len()
+    if at + 1 >= n { return (at + 1, false) }
+    let kind = s.byte(at + 1)
+    let i = at + 2
+    if kind == ']' {
+        while i < n && s.byte(i) != 7 && s.byte(i) != 27 { i += 1 }
+        if i < n && s.byte(i) == 7 { return (i + 1, false) }
+        if i + 1 < n && s.byte(i + 1) == '\\' { return (i + 2, false) }
+        return (i, false)
+    }
+    if kind != '[' { return (at + 1, false) }
+    let plain = true
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '?' { if s.byte(i) > ';' { plain = false }; i += 1 }
+    while i < n && s.byte(i) >= ' ' && s.byte(i) <= '/' { plain = false; i += 1 }
+    if i >= n || s.byte(i) < '@' || s.byte(i) > '~' { return (at + 1, false) }
+    (i + 1, plain && s.byte(i) == 'm')
+}
+
+/// One line of text that cannot move the cursor or retitle the terminal; colors stay.
+pub fn clean(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let space = false
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c.to_u64()
+        let end = at + d.len
+        let keep = c >= 32 && (c < 127 || c > 159)
+        if c == 27 {
+            let (next, sgr) = sequence(text, at)
+            end = next
+            keep = sgr
+        }
+        if c == 32 || c == 9 || c == 10 || c == 13 { space = true }
+        else if keep {
+            if space && !out.is_empty() { out.push(" ") }
+            space = false
+            out.push(text[at..end])
+        }
+        at = end
+    }
+    out
+}
+
+/// Left and right on one line; the left gives way first.
+fn apart(left: str, right: str, width: u64, t: pi.theme.Theme) -> str {
+    let r = if pi.ansi.width(right) > width { cut(right, width, t) } else { right.clone() }
+    let lw = pi.ansi.width(left)
+    let rw = pi.ansi.width(r)
+    if lw + rw + 1 <= width { return "$left${" ".repeat(width - lw - rw)}$r" }
+    let l = if width > rw + 1 { cut(left, width - rw - 1, t) } else { "" }
+    if l.is_empty() { r } else { "$l $r" }
+}
+
+fn provider_color(provider: str) -> str {
+    let p = std.text.lower(provider)
+    if p == "anthropic" || p == "opencode-go" { "accent" }
+    else if p == "openai" || p == "openai-codex" { "success" }
+    else if p == "google" || p == "google-vertex" { "warning" }
+    else if p == "amazon-bedrock" { "thinkingHigh" }
+    else if p == "github-copilot" { "mdLink" }
+    else if p == "deepseek" { "thinkingLow" }
+    else if p == "xai" || p == "groq" { "error" }
+    else { "muted" }
+}
+
+fn effort_color(level: str) -> str {
+    let l = level.clone()
+    if l == "minimal" { "thinkingMinimal" } else if l == "low" { "thinkingLow" } else if l == "high" { "thinkingHigh" }
+    else if l == "xhigh" { "thinkingXhigh" } else if l == "max" { "thinkingMax" } else { "thinkingMedium" }
+}
+
+fn percent(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}%" }
+
+/// Two rows: place and model; then usage, what the speed, the goal and extensions say, and context. Where it
+/// is narrow the bar shrinks and the usage goes, so that the statuses stay. The run's time is on the working line and
+/// its completion status, not here.
+pub fn footer(f: pi.footer.Facts, s: State, t: pi.theme.Theme, width: u64, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0 { return out }
+    let place = t.fg("accent", clean(pi.footer.cwd_label(f.cwd, f.home)))
+    let branch = clean(f.branch)
+    if !branch.is_empty() { place.push(" ${t.fg("dim", "branch")} ${t.fg("success", branch)}") }
+    let name = clean(f.name)
+    if !name.is_empty() { place.push(" ${t.fg("dim", "session")} ${t.fg("text", name)}") }
+    let provider = clean(if f.provider.is_empty() { "none" } else { f.provider.clone() })
+    let square = t.fg("dim", "▪")
+    let model = "${t.fg(provider_color(provider), provider)} $square ${t.fg("text", clean(f.model))}"
+    if f.reasoning { model.push(" $square ${t.fg(effort_color(f.thinking), f.thinking)}") }
+    if !f.routed.is_empty() { model.push(" ${t.fg("dim", "→")} ${t.fg("text", clean(f.routed))}") }
+    if !f.tier.is_empty() { model.push(" $square ${t.fg("warning", f.tier)}") }
+    if f.experimental { model.push(" $square ${t.fg("warning", "xp")}") }
+    out.push(apart(place, model, width, t))
+
+    let u = f.totals
+    let stats: Vec<str> = []
+    if u.asked_input > 0 { stats.push("${t.fg("dim", "in")} ${t.fg("accent", "↑${pi.footer.tokens(u.asked_input)}")}") }
+    if u.asked_output > 0 { stats.push("${t.fg("dim", "out")} ${t.fg("success", "↓${pi.footer.tokens(u.asked_output)}")}") }
+    if u.hit is .Some(h) { stats.push("${t.fg("dim", "cache hit")} ${t.fg(if h < 300 { "error" } else if h < 700 { "warning" } else { "success" }, percent(h))}") }
+    if u.asked_cost > 0 {
+        let milli = (u.asked_cost + 500000) / 1000000
+        let text = "$$${milli / 1000}.${"${1000 + milli % 1000}"[1..4]}${if f.billing == "(payg)" { " (payg)" } else if f.subscription { " (sub)" } else { "" }}"
+        stats.push("${t.fg("dim", "cost")} ${t.fg("warning", text)}")
+    }
+    let said: Vec<str> = []
+    for status in f.statuses { let c = clean(status); if !c.is_empty() { said.push(t.fg("dim", c)) } }
+    let sep = " ${t.fg("dim", "|")} "
+    let kept = pi.ansi.width(std.text.join(said, sep))
+    for one in said { stats.push(one.clone()) }
+    let right = std.text.join(stats, sep)
+    let used = f.used ?? 0
+    if used > 0 {
+        let tenths = if f.window > 0 { (used * 1000 + f.window / 2) / f.window } else { 0 }
+        let token = if tenths >= 900 { "error" } else if tenths >= 700 { "warning" } else { "borderAccent" }
+        let share = t.fg(token, percent(tenths))
+        let size = "${t.fg("text", pi.footer.tokens(used))}${t.fg("dim", "/")}${t.fg("text", pi.footer.tokens(f.window))}"
+        // The bar leaves room for the numbers.
+        let taken = pi.ansi.width(share) + pi.ansi.width(size) + 6
+        let cells = std.num.max<u64>(6, std.num.min<u64>(16, if width > taken { width - taken } else { 0 }))
+        // The numbers, the brackets and the spaces around them, as `taken` counts, and one more before them.
+        if kept > 0 && kept + taken + 7 <= width {
+            let over = pi.ansi.width(right) + taken + cells + 1
+            if over > width { cells = std.num.max<u64>(6, cells - std.num.min<u64>(cells, over - width)) }
+            while stats.len() > said.len() && pi.ansi.width(right) + taken + cells + 1 > width {
+                let _ = stats.remove(0) ?? ""
+                right = std.text.join(stats, sep)
+            }
+        }
+        let filled = std.num.min<u64>(cells, (tenths * cells + 500) / 1000)
+        let bar = "${t.fg("dim", "[")}${t.fg(token, "█".repeat(filled))}${t.fg("dim", "░".repeat(cells - filled))}${t.fg("dim", "]")}"
+        let context = "$bar $share $square $size"
+        right = if right.is_empty() { context } else { apart(right, context, width, t) }
+    }
+    if !right.is_empty() { out.push(right) }
+
+    let fitted: Vec<str> = []
+    for l in out { fitted.push(cut(l, width, t)) }
+    fitted
+}

@@ -1,0 +1,591 @@
+namespace pi.settings
+
+/// `settings.json` of the agent directory and, in a trusted project, `.pi-blood/settings.json` over it.
+pub struct Settings {
+    dir: str = "",
+    cwd: str = "",
+    project_trusted: bool = false,
+    /// The three layers as JSON objects, migrated: agent directory, project and command line.
+    global: str = "{}",
+    project: str = "{}",
+    over: str = "{}",
+    /// The effective settings.
+    all: str = "{}",
+    /// Files that could not be read, not yet reported.
+    errors: Vec<Problem> = [],
+    provider: str = "",
+    model: str = "",
+    thinking: str = "medium",
+    compact: bool = true,
+    /// `codemode.mode` is "only", not "on".
+    only_scripts: bool = false,
+    inline_budget: u64 = 0,
+    trusted: Vec<str> = [],
+}
+
+pub struct Problem { scope: str, path: str, error: str }
+
+pub struct Notices { cache_misses: bool, cache_warming: bool, compaction_costs: bool, reasoning_drops: bool }
+
+pub struct Retry { enabled: bool, max_retries: u64, base_delay_ms: u64, max_agent_delay_ms: u64 }
+
+/// The agent directory's settings alone.
+pub fn Settings.load(dir: str) -> Settings needs { pi.World, std.tasks.Tasks } { Settings.open(dir, "", false) }
+
+pub fn Settings.open(dir: str, cwd: str, project_trusted: bool) -> Settings needs { pi.World, std.tasks.Tasks } {
+    let s = Settings { dir: dir.clone(), cwd: cwd.clone(), project_trusted }
+    s.reload()
+    s
+}
+
+/// Settings that live in no file.
+pub fn Settings.memory(json: str) -> Settings {
+    let s = Settings {}
+    s.global = migrated(std.json.Value.parse(json) ?? std.json.Value.Null)
+    s.apply()
+    s
+}
+
+pub fn Settings.global_path(s: Settings) -> str { "${s.dir}/settings.json" }
+
+pub fn Settings.project_path(s: Settings) -> str { "${s.cwd}/.pi-blood/settings.json" }
+
+/// Reads the files again. A file that no longer parses keeps what was read before.
+pub fn Settings.reload(mut s: Settings) needs { pi.World, std.tasks.Tasks } {
+    if !s.dir.is_empty() {
+        let path = s.global_path()
+        match read(path) {
+            .Ok(text) => s.global = text,
+            .Err(error) => s.errors.push(Problem { scope: "global", path, error }),
+        }
+    }
+    if s.project_trusted && !s.cwd.is_empty() {
+        let path = s.project_path()
+        match read(path) {
+            .Ok(text) => s.project = text,
+            .Err(error) => s.errors.push(Problem { scope: "project", path, error }),
+        }
+    }
+    s.apply()
+}
+
+pub fn Settings.trust_project(mut s: Settings, trusted: bool) needs { pi.World, std.tasks.Tasks } {
+    if s.project_trusted == trusted { return }
+    s.project_trusted = trusted
+    if !trusted { s.project = "{}"; s.apply() } else { s.reload() }
+}
+
+/// Puts `json` on top of both files, for this process only.
+pub fn Settings.apply_overrides(mut s: Settings, json: str) {
+    s.over = layered(s.over, json)
+    s.apply()
+}
+
+fn read(path: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let _ = std.sys.Fs.stat(path) ?? return .Ok("{}")
+    let text = std.sys.Fs.read_text(path) ?? return .Err("the file cannot be read")
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    if body.trim().is_empty() { return .Ok("{}") }
+    let parsed = try std.json.Value.parse(body)
+    match parsed {
+        .Ok(v) => if v.is_object() { .Ok(migrated(v)) } else { .Err("the file is not a JSON object") },
+        .Err(bad) => .Err(bad.format_in(std.bytes.of_str(body).view_of())),
+    }
+}
+
+fn set_in(text: str, keys: Vec<str>, value: str) -> str {
+    with(std.json.Value.parse(text) ?? std.json.Value.Null, keys, 0, value)
+}
+
+fn member(text: str, key: str) -> str {
+    let v = std.json.Value.parse(text) ?? return ""
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.encode()
+}
+
+/// Rewrites names and shapes that older versions wrote.
+fn migrated(v: std.json.Value) -> str {
+    let out = if v.is_object() { v.encode() } else { "{}" }
+    if v.get_view("queueMode") is .Some(q) {
+        if v.get_view("steeringMode") is .None { out = set_in(set_in(out, ["steeringMode"], q.encode()), ["queueMode"], "") }
+    }
+    if v.get_view("websockets") is .Some(w) {
+        if v.get_view("transport") is .None && w.is_bool() {
+            out = set_in(set_in(out, ["transport"], if w.as_bool() ?? false { "\"websocket\"" } else { "\"sse\"" }), ["websockets"], "")
+        }
+    }
+    if v.get_view("showCacheMissNotices") is .Some(flag) {
+        if flag.is_bool() {
+            let had = v.get_view("notices")
+            let names: Vec<str> = ["cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"]
+            for name in names {
+                let set = if had is .Some(n) { n.get_view(name).is_some() } else { false }
+                if !set { out = set_in(out, ["notices", name.clone()], flag.encode()) }
+            }
+        }
+        out = set_in(out, ["showCacheMissNotices"], "")
+    }
+    if v.get_view("skills") is .Some(old) {
+        if old.is_object() {
+            if old.get_view("enableSkillCommands") is .Some(e) {
+                if v.get_view("enableSkillCommands") is .None { out = set_in(out, ["enableSkillCommands"], e.encode()) }
+            }
+            let dirs = if old.get_view("customDirectories") is .Some(d) { if d.is_array() && d.len() > 0 { d.encode() } else { "" } } else { "" }
+            out = set_in(out, ["skills"], dirs)
+        }
+    }
+    if v.get_view("retry") is .Some(r) {
+        if r.get_view("maxDelayMs") is .Some(max) {
+            let kept = if r.get_view("provider") is .Some(p) { if p.get_view("maxRetryDelayMs") is .Some(x) { !x.is_null() } else { false } } else { false }
+            if max.is_number() && !kept { out = set_in(out, ["retry", "provider", "maxRetryDelayMs"], max.encode()) }
+            out = set_in(out, ["retry", "maxDelayMs"], "")
+        }
+    }
+    out
+}
+
+fn is_modifier(entry: str) -> bool { entry.starts_with("+") || entry.starts_with("-") }
+
+/// Objects merge member by member; anything else in `over` replaces.
+fn merged(base: std.json.Value, over: std.json.Value) -> str {
+    if !base.is_object() || !over.is_object() { return over.encode() }
+    let out: Vec<str> = []
+    if base is .Object { keys, values } {
+        for i in 0..values.len() {
+            let text = if over.get_view(keys[i]) is .Some(o) { merged(values[i], o) } else { values[i].encode() }
+            out.push("${pi.tool.quoted(keys[i])}:$text")
+        }
+    }
+    if over is .Object { keys, values } {
+        for i in 0..values.len() {
+            if base.get_view(keys[i]) is .None { out.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") }
+        }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// `over` on `base`. A `defaultTools` list of only `+name` and `-name` entries changes the inherited one.
+fn layered(base: str, over: str) -> str {
+    let a = std.json.Value.parse(base) ?? return over.clone()
+    let b = std.json.Value.parse(over) ?? return base.clone()
+    let out = merged(a, b)
+    let .Some(mine) = b.get_view("defaultTools") else { return out }
+    let .Some(theirs) = a.get_view("defaultTools") else { return out }
+    if !mine.is_array() || !theirs.is_array() { return out }
+    let list: Vec<str> = []
+    for i in 0..theirs.len() { if theirs.at_view(i) is .Some(e) { list.push(e.encode()) } }
+    for i in 0..mine.len() {
+        let .Some(e) = mine.at_view(i) else { return out }
+        if !is_modifier(e.as_str() ?? "") { return out }
+        list.push(e.encode())
+    }
+    set_in(out, ["defaultTools"], "[${std.text.join(list, ",")}]")
+}
+
+/// Applies `+name` and `-name` entries to `base` in order; other entries are ignored.
+pub fn modify_tools(base: Vec<str>, entries: Vec<str>) -> Vec<str> {
+    let tools = base.clone()
+    for entry in entries {
+        if !is_modifier(entry) || entry.len() < 2 { continue }
+        let name = entry[1..].clone()
+        let at = tools.find_index({ t => t == name })
+        if entry.starts_with("+") { if at.is_none() { tools.push(name) } }
+        else if at is .Some(i) { let _ = tools.remove(i) ?? "" }
+    }
+    tools
+}
+
+pub fn default_tool_names() -> Vec<str> { ["read", "bash", "edit", "write", "grep", "find", "workspace_snapshot"] }
+
+fn Settings.apply(mut s: Settings) {
+    s.all = layered(layered(s.global, s.project), s.over)
+    s.provider = s.string(["defaultProvider"])
+    s.model = s.string(["defaultModel"])
+    let level = s.string(["defaultThinkingLevel"])
+    s.thinking = if pi.model.known_level(level) { level } else { "medium" }
+    s.compact = s.flag(["compaction", "enabled"], true)
+    s.only_scripts = s.string(["codemode", "mode"]) == "only"
+    s.inline_budget = s.count(["codemode", "inlineBudget"], 0)
+    let v = std.json.Value.parse(s.global) ?? std.json.Value.Null
+    s.trusted = pi.tool.strings_at(v, "trusted")
+}
+
+fn walk(text: str, keys: Vec<str>) -> std.json.Value {
+    let v = std.json.Value.parse(text) ?? return std.json.Value.Null
+    for k in keys {
+        let .Some(x) = v.get_view(k) else { return std.json.Value.Null }
+        let next = std.json.Value.parse(x.encode()) ?? return std.json.Value.Null
+        v = next
+    }
+    v
+}
+
+/// The effective value at `keys`, `Null` when unset.
+pub fn Settings.value(s: Settings, keys: Vec<str>) -> std.json.Value { walk(s.all, keys) }
+
+/// The value in one file: `"global"` or `"project"`.
+pub fn Settings.scoped(s: Settings, scope: str, keys: Vec<str>) -> std.json.Value {
+    walk(if scope == "project" { s.project } else { s.global }, keys)
+}
+
+pub fn Settings.string(s: Settings, keys: Vec<str>) -> str { s.value(keys).as_str() ?? "" }
+
+fn Settings.flag(s: Settings, keys: Vec<str>, other: bool) -> bool { s.value(keys).as_bool() ?? other }
+
+fn Settings.count(s: Settings, keys: Vec<str>, other: u64) -> u64 { s.value(keys).as_u64() ?? other }
+
+fn Settings.text(s: Settings, keys: Vec<str>) -> Option<str> {
+    let t = s.string(keys)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// `value` when it is one of `allowed`, else `other`.
+fn pick(value: str, allowed: Vec<str>, other: str) -> str { if allowed.contains(value) { value.clone() } else { other.clone() } }
+
+fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.as_str() is .Some(t) { out.push(t.clone()) } } }
+    out
+}
+
+/// The configured tool selection, with `+name` and `-name` applied; `.None` when unset.
+pub fn Settings.default_tools(s: Settings) -> Option<Vec<str>> {
+    let v = s.value(["defaultTools"])
+    if !v.is_array() { return .None }
+    let entries = strings(v)
+    let plain: Vec<str> = []
+    for e in entries { if !is_modifier(e) && !plain.contains(e) { plain.push(e.clone()) } }
+    let base = if plain.len() > 0 || entries.len() == 0 { plain } else { default_tool_names() }
+    .Some(modify_tools(base, entries))
+}
+
+pub fn Settings.notices(s: Settings) -> Notices {
+    Notices {
+        cache_misses: s.flag(["notices", "cacheMisses"], false), cache_warming: s.flag(["notices", "cacheWarming"], false),
+        compaction_costs: s.flag(["notices", "compactionCosts"], false), reasoning_drops: s.flag(["notices", "reasoningDrops"], false),
+    }
+}
+
+/// `editorPaddingX`: 0 to 3 cells.
+pub fn Settings.editor_padding(s: Settings) -> u64 { std.num.min<u64>(s.count(["editorPaddingX"], 0), 3) }
+
+/// `autocompleteMaxVisible`: 3 to 20 rows.
+pub fn Settings.menu_rows(s: Settings) -> u64 { std.num.max<u64>(3, std.num.min<u64>(s.count(["autocompleteMaxVisible"], 5), 20)) }
+
+pub fn Settings.hardware_cursor(s: Settings) -> bool needs { pi.World } {
+    s.value(["showHardwareCursor"]).as_bool() ?? (std.sys.Env.var("PI_HARDWARE_CURSOR") ?? "") == "1"
+}
+
+pub fn Settings.clear_on_shrink(s: Settings) -> bool needs { pi.World } {
+    s.value(["terminal", "clearOnShrink"]).as_bool() ?? (std.sys.Env.var("PI_CLEAR_ON_SHRINK") ?? "") == "1"
+}
+
+/// Cells an inline image may take, 0 when `terminal.showImages` is off.
+pub fn Settings.image_width(s: Settings) -> u64 {
+    if s.flag(["terminal", "showImages"], true) { std.num.max<u64>(1, s.count(["terminal", "imageWidthCells"], 60)) } else { 0 }
+}
+
+pub fn Settings.code_indent(s: Settings) -> str { s.value(["markdown", "codeBlockIndent"]).as_str() ?? "  " }
+
+pub fn Settings.show_link_urls(s: Settings) -> bool { s.flag(["markdown", "showLinkUrls"], false) }
+
+/// `thinkingBudgets`: tokens per level, for models that take a budget.
+pub fn Settings.thinking_budgets(s: Settings) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for level in ["minimal", "low", "medium", "high"] {
+        if s.value(["thinkingBudgets", level.clone()]).as_u64() is .Some(n) { out.push((level.clone(), n)) }
+    }
+    out
+}
+
+/// The theme setting as written, which may be `light/dark`.
+pub fn Settings.theme_setting(s: Settings) -> Option<str> { s.text(["theme"]) }
+
+/// The fixed theme, `.None` for an automatic `light/dark` pair.
+pub fn Settings.theme(s: Settings) -> Option<str> {
+    let t = s.string(["theme"])
+    if t.is_empty() || t.contains("/") { .None } else { .Some(t) }
+}
+
+pub fn Settings.default_trust(s: Settings) -> str {
+    pick(s.scoped("global", ["defaultProjectTrust"]).as_str() ?? "", ["ask", "always", "never"], "ask")
+}
+
+pub fn Settings.retry(s: Settings) -> Retry {
+    Retry {
+        enabled: s.flag(["retry", "enabled"], true), max_retries: s.count(["retry", "maxRetries"], 3),
+        base_delay_ms: s.count(["retry", "baseDelayMs"], 2000), max_agent_delay_ms: s.count(["retry", "maxAgentDelayMs"], 60000),
+    }
+}
+
+/// `retry.provider`: retries inside one request, none by default, and the longest wait a provider may ask for.
+pub fn Settings.provider_retry(s: Settings) -> (u64, u64) {
+    (s.count(["retry", "provider", "maxRetries"], 0), s.count(["retry", "provider", "maxRetryDelayMs"], 60000))
+}
+
+/// Milliseconds, 0 for disabled, `.None` when unset.
+fn Settings.timeout(s: Settings, key: str) -> Result<Option<u64>, str> {
+    let v = s.value([key.clone()])
+    if v.is_null() { return .Ok(.None) }
+    if v.as_str() is .Some(t) {
+        let t = t.trim()
+        if std.text.lower(t) == "disabled" { return .Ok(.Some(0)) }
+        if t.is_empty() { return .Ok(.None) }
+        if (try std.json.Value.parse(t)) is .Ok(n) { if n.as_f64() is .Some(x) { if x >= 0.0 { return .Ok(.Some(x.to_u64())) } } }
+        return .Err("Invalid $key setting: $t")
+    }
+    if v.as_f64() is .Some(x) { if x >= 0.0 { return .Ok(.Some(x.to_u64())) } }
+    .Err("Invalid $key setting: ${v.encode()}")
+}
+
+pub fn Settings.http_idle_ms(s: Settings) -> Result<u64, str> {
+    match s.timeout("httpIdleTimeoutMs") {
+        .Ok(found) => .Ok(found ?? 300000),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The `transport` setting, for providers that have more than one.
+pub fn Settings.transport(s: Settings) -> str { pick(s.value(["transport"]).as_str() ?? "", ["auto", "sse", "websocket", "websocket-cached"], "auto") }
+
+pub fn Settings.websocket_connect_ms(s: Settings) -> Result<Option<u64>, str> { s.timeout("websocketConnectTimeoutMs") }
+
+/// Read from the agent directory only, because warming costs money.
+pub fn Settings.cache_warming(s: Settings) -> str {
+    pick(s.scoped("global", ["cacheWarming"]).as_str() ?? "", ["off", "streaming", "idle"], "idle")
+}
+
+pub fn Settings.external_editor(s: Settings, windows: bool) -> str needs { pi.World } {
+    let set = s.string(["externalEditor"])
+    if !set.trim().is_empty() { return set }
+    for name in ["VISUAL", "EDITOR"] {
+        let v = std.sys.Env.var(name) ?? ""
+        if !v.is_empty() { return v }
+    }
+    if windows { "notepad" } else { "nano" }
+}
+
+pub fn Settings.tui_mode(s: Settings) -> str { pick(s.string(["tuiMode"]), ["regular", "fullscreen"], "fullscreen") }
+
+pub fn Settings.fullscreen_exit_output(s: Settings) -> str { pick(s.string(["fullscreenExitOutput"]), ["transcript", "resume-hint"], "transcript") }
+
+pub fn Settings.fullscreen_scrollbar(s: Settings) -> str { pick(s.string(["fullscreenScrollbar"]), ["auto", "always", "hidden"], "auto") }
+
+pub fn Settings.fullscreen_copy_on_select(s: Settings) -> bool { s.flag(["fullscreenCopyOnSelect"], true) }
+
+/// Lines per wheel event from 1 to 100, `.None` for automatic.
+pub fn Settings.wheel_scroll_lines(s: Settings) -> Option<u64> {
+    let x = s.value(["fullscreenWheelScrollLines"]).as_f64() ?? return .None
+    .Some(if x < 1.0 { 1 } else if x > 100.0 { 100 } else { x.to_u64() })
+}
+
+/// `true` hides the startup header and listing, `"header"` only the listing.
+pub fn Settings.quiet_startup(s: Settings) -> str {
+    let v = s.value(["quietStartup"])
+    if v.as_bool() == .Some(true) { "true" } else if v.as_str() == .Some("header") { "header" } else { "false" }
+}
+
+pub fn Settings.output_pad(s: Settings) -> u64 { if s.value(["outputPad"]).as_u64() == .Some(0) { 0 } else { 1 } }
+
+pub fn Settings.mermaid(s: Settings) -> str { pick(s.string(["markdown", "mermaid"]), ["off", "final", "streaming"], "streaming") }
+
+/// The terminal features the user forced, as the members of a JSON object; `auto` ones are left out.
+pub fn Settings.terminal_overrides(s: Settings) -> str {
+    let out: Vec<str> = []
+    let images = s.value(["terminal", "images"])
+    if images.as_bool() == .Some(false) { out.push("\"images\":null") }
+    else if pick(images.as_str() ?? "", ["kitty", "iterm2"], "") != "" { out.push("\"images\":${images.encode()}") }
+    for key in ["trueColor", "hyperlinks"] {
+        let v = s.value(["terminal", key.clone()])
+        if v.is_bool() { out.push("\"$key\":${v.encode()}") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+pub fn Settings.steering_mode(s: Settings) -> str { pick(s.string(["steeringMode"]), ["all", "one-at-a-time"], "one-at-a-time") }
+
+pub fn Settings.follow_up_mode(s: Settings) -> str { pick(s.string(["followUpMode"]), ["all", "one-at-a-time"], "one-at-a-time") }
+
+fn expand(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return "$home/${path[2..]}" }
+    path.clone()
+}
+
+/// As written apart from `~`: a relative one resolves against the working directory.
+pub fn Settings.session_dir(s: Settings, home: str) -> Option<str> {
+    let p = s.text(["sessionDir"]) ?? return .None
+    .Some(expand(p, home))
+}
+
+pub fn Settings.shell_path(s: Settings, home: str) -> Option<str> {
+    let p = s.text(["shellPath"]) ?? return .None
+    .Some(expand(p, home))
+}
+
+pub fn Settings.shell_command_prefix(s: Settings) -> Option<str> { s.text(["shellCommandPrefix"]) }
+
+pub fn Settings.hide_thinking(s: Settings) -> bool { s.flag(["hideThinkingBlock"], false) }
+
+pub fn Settings.show_terminal_progress(s: Settings) -> bool { s.flag(["terminal", "showTerminalProgress"], false) }
+
+pub fn Settings.skill_commands(s: Settings) -> bool { s.flag(["enableSkillCommands"], true) }
+
+pub fn Settings.block_images(s: Settings) -> bool { s.flag(["images", "blockImages"], false) }
+
+pub fn Settings.auto_resize_images(s: Settings) -> bool { s.flag(["images", "autoResize"], true) }
+
+pub fn Settings.radius_intro_shown(s: Settings) -> bool { s.flag(["radiusIntroShown"], false) }
+
+/// `modelThinkingLevels` as (`provider/id`, level).
+pub fn Settings.model_levels(s: Settings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.value(["modelThinkingLevels"]) is .Object { keys, values } { for i in 0..values.len() { out.push((keys[i].clone(), values[i].as_str() ?? "")) } }
+    out
+}
+
+pub fn Settings.enabled_models(s: Settings) -> Vec<str> { strings(s.value(["enabledModels"])) }
+
+/// The startup thinking level for one model: its own, else the general one, else `""`.
+pub fn Settings.thinking_for(s: Settings, provider: str, model: str) -> str {
+    let own = s.string(["modelThinkingLevels", "$provider/$model"])
+    if pi.model.known_level(own) { return own }
+    let level = s.string(["defaultThinkingLevel"])
+    if pi.model.known_level(level) { level } else { "" }
+}
+
+/// Paths of one resource list, both files together: relative ones start at the file's directory.
+pub fn Settings.paths(s: Settings, key: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (scope, base) in [("project", "${s.cwd}/.pi-blood"), ("global", s.dir.clone())] {
+        for p in strings(s.scoped(scope, [key.clone()])) {
+            let full = expand(p, home)
+            out.push(if full.starts_with("/") || full.starts_with("!") || full.starts_with("+") || full.starts_with("-") { full } else { std.path.normalize("$base/$full") })
+        }
+    }
+    out
+}
+
+/// The errors met since the last call, as warnings to show.
+pub fn Settings.drain_warnings(mut s: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.errors { out.push(warning(p)) }
+    s.errors.clear()
+    out
+}
+
+/// Each (type, message) once: startup and reload can meet the same file.
+pub fn unique(found: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in found { if out.find_index({ o => o.0 == d.0 && o.1 == d.1 }).is_none() { out.push(d.clone()) } }
+    out
+}
+
+pub fn warning(p: Problem) -> str {
+    if p.path.is_empty() { "Invalid ${p.scope} settings: ${p.error}" } else { "Invalid settings file ${p.path}: ${p.error}" }
+}
+
+/// Writes one member of the agent directory's file and keeps what other programs wrote there.
+/// `value` is JSON text; "" removes it. Returns "" or what went wrong.
+pub fn Settings.set(mut s: Settings, keys: Vec<str>, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if s.dir.is_empty() {
+        s.global = set_in(s.global, keys, value)
+        s.apply()
+        return ""
+    }
+    let wrong = save(s.global_path(), keys, value)
+    if wrong.is_empty() {
+        let fresh = read(s.global_path())
+        if fresh is .Ok(t) { s.global = t.clone() }
+        s.apply()
+    }
+    wrong
+}
+
+pub fn Settings.set_project(mut s: Settings, keys: Vec<str>, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if !s.project_trusted { return "Project is not trusted; refusing to write project settings" }
+    let wrong = save(s.project_path(), keys, value)
+    if wrong.is_empty() {
+        let fresh = read(s.project_path())
+        if fresh is .Ok(t) { s.project = t.clone() }
+        s.apply()
+    }
+    wrong
+}
+
+/// A random UUID that names this installation, written on first use and never read from a project.
+pub fn Settings.device_id(mut s: Settings) -> str needs { pi.World, std.tasks.Tasks } {
+    let had = s.scoped("global", ["deviceId"]).as_str() ?? ""
+    if !had.is_empty() { return had }
+    let h = pi.random_hex(16)
+    let id = "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+    let _ = s.set(["deviceId"], pi.tool.quoted(id))
+    id
+}
+
+/// `put`, after rewriting what older versions wrote.
+fn save(path: str, keys: Vec<str>, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let old = read(path)
+    let text = match old { .Ok(t) => t, .Err(e) => return "$path cannot be changed: $e" }
+    store(path, std.json.Value.parse(text) ?? std.json.Value.Null, keys, value)
+}
+
+/// Changes one member of a JSON object file, keeping everything else. `value` is JSON text; "" removes it.
+/// A file that does not parse is left alone. Returns "" or what went wrong.
+pub fn put(path: str, keys: Vec<str>, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let had: Option<str> = try { std.sys.Fs.read_text(path)? }
+    // A file that is there but cannot be read must not be written over.
+    if had.is_none() && (std.sys.Fs.exists(path) ?? false) { return "could not read $path" }
+    let read = had ?? "{}"
+    let text = if read.starts_with("\u{feff}") { read["\u{feff}".len()..].clone() } else { read }
+    let v = std.json.Value.parse(if text.trim().is_empty() { "{}" } else { text }) ?? return "$path is not valid JSON; fix it first"
+    store(path, v, keys, value)
+}
+
+fn store(path: str, v: std.json.Value, keys: Vec<str>, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let done = std.json.format_pretty(with(v, keys, 0, value)) ?? return "could not write $path"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let part = "$path.${pi.random_hex(4)}"
+        pi.write_private(part, "$done\n")?
+        keep_mode(path, part)
+        std.sys.Fs.rename(part, path)?
+        ""
+    } catch { std.sys.IoError { kind, path: p } => pi.tools.why(std.sys.IoError { kind, path: p }) }
+}
+
+/// Gives `part` the permissions of the file it replaces, which an administrator may have set.
+fn keep_mode(path: str, part: str) needs { pi.World, std.tasks.Tasks } {
+    let had: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+    let mode = if had is .Some(s) { s.mode & 0o777 } else { 0 }
+    if mode == 0 { return }
+    let got: Option<std.os.Fd> = try { std.sys.Fs.open(part, std.sys.OpenHow.ReadWrite)? }
+    let fd = got ?? return
+    let _ = try std.os.fchmod(fd.borrow().raw_fd(), mode.to_u32())
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn with(v: std.json.Value, keys: Vec<str>, at: u64, value: str) -> str {
+    if at == keys.len() { return value.clone() }
+    let out: Vec<str> = []
+    let found = false
+    if v is .Object { keys: names, values } {
+        for i in 0..values.len() {
+            let text = values[i].encode()
+            if names[i] == keys[at] { found = true; text = with(values[i], keys, at + 1, value) }
+            if !text.is_empty() { out.push("${pi.tool.quoted(names[i])}:$text") }
+        }
+    }
+    if !found {
+        let text = with(std.json.Value.Null, keys, at + 1, value)
+        if !text.is_empty() { out.push("${pi.tool.quoted(keys[at])}:$text") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+test "one setting changes and the rest stay" {
+    let v = std.json.Value.parse("{\"a\":1,\"b\":{\"c\":2,\"d\":3}}")?
+    assert with(v, ["b", "c"], 0, "9") == "{\"a\":1,\"b\":{\"c\":9,\"d\":3}}"
+    assert with(v, ["a"], 0, "") == "{\"b\":{\"c\":2,\"d\":3}}"
+    assert with(v, ["x", "y"], 0, "[]") == "{\"a\":1,\"b\":{\"c\":2,\"d\":3},\"x\":{\"y\":[]}}"
+}

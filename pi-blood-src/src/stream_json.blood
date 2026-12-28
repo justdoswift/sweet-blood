@@ -1,0 +1,407 @@
+namespace pi.stream_json
+
+// Tolerant JSON read piece by piece, such as tool arguments while they stream, as upstream's
+// StreamingJsonParser (MIT). Each piece is read once; `snapshot` gives the value of the text so far.
+
+/// Containers nested deeper than this are dropped: `std.json` cannot read a value this deep.
+const DEEPEST: u64 = 120;
+/// An unterminated number longer than this is not shown until it ends.
+const PENDING: u64 = 64;
+
+/// Where a value goes in its parent; `None` for one in an invalid position, which is read and dropped.
+enum Slot {
+    None,
+    Root,
+    Member { key: str },
+    Item,
+}
+
+enum Phase { Key, Colon, Value, Comma }
+
+struct Frame { array: bool, members: pi.schema.Members, items: Vec<std.json.Value>, slot: Slot, key: Option<str>, phase: Phase }
+
+/// An unterminated string. `high` is a `\ud8xx` escape still waiting for its other half.
+struct Text { key: bool, slot: Slot, text: str = "", escape: str = "", high: u32 = 0 }
+
+pub struct Parser {
+    root: Option<std.json.Value> = .None,
+    done: bool = false,
+    frames: Vec<Frame> = [],
+    /// Containers beyond `DEEPEST` that are still open.
+    skipped: u64 = 0,
+    string: Option<Text> = .None,
+    scalar: str = "",
+    scalar_slot: Slot = Slot.None,
+    /// Characters read, which bounds what a snapshot copies.
+    size: u64 = 0,
+    credit: u64 = 0,
+    dirty: bool = false,
+    last: Option<std.json.Value> = .None,
+}
+
+pub fn Parser.append(mut p: Parser, text: str) {
+    // A snapshot is paid for by the text read since the last one, so no stream costs more than linear time.
+    p.credit += 256 + 8 * text.len()
+    let i: u64 = 0
+    while i < text.len() && !p.done {
+        if p.string.is_some() {
+            i = p.read_string(text, i)
+        } else if !p.scalar.is_empty() {
+            i = p.read_scalar(text, i)
+        } else {
+            p.structural(text.byte(i))
+            if !p.scalar.is_empty() {
+                let n = std.text.scalar_len(text.byte(i))
+                p.scalar = text[i..i + n].clone()
+                i += n
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+fn Parser.read_string(mut p: Parser, text: str, start: u64) -> u64 {
+    let open = std.mem.replace(mut p.string, .None) ?? return text.len()
+    let run = start
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if !open.escape.is_empty() {
+            if escaped(mut open, c) {
+                i += 1
+                run = i
+                p.dirty = true
+                continue
+            }
+            // Not part of the escape: read it as a normal character.
+            run = i
+        }
+        if c == '"' {
+            if i > run { add(mut open, text[run..i].clone()) }
+            p.size += i - start
+            p.end_string(move open)
+            return i + 1
+        }
+        if c == '\\' {
+            if i > run { add(mut open, text[run..i].clone()) }
+            open.escape = "\\"
+            run = i + 1
+        }
+        i += 1
+    }
+    if text.len() > run && open.escape.is_empty() { add(mut open, text[run..].clone()) }
+    p.size += text.len() - start
+    if !open.key && !(open.slot is .None) { p.dirty = true }
+    p.string = .Some(move open)
+    text.len()
+}
+
+fn add(mut open: Text, piece: str) {
+    if open.high != 0 { open.high = 0; open.text.push("\u{fffd}") }
+    open.text.push(piece)
+}
+
+/// Continues an escape with `c`; false when `c` is not part of it and must be read normally.
+fn escaped(mut open: Text, c: u8) -> bool {
+    if open.escape == "\\" {
+        let decoded = if c == '"' { "\"" } else if c == '\\' { "\\" } else if c == '/' { "/" } else if c == 'b' { "\x08" }
+            else if c == 'f' { "\x0c" } else if c == 'n' { "\n" } else if c == 'r' { "\r" } else if c == 't' { "\t" } else { "" }
+        if !decoded.is_empty() {
+            open.escape = ""
+            add(mut open, decoded)
+            return true
+        }
+        if c == 'u' { open.escape = "\\u"; return true }
+        // An invalid escape keeps its backslash as text.
+        open.escape = ""
+        add(mut open, "\\")
+        return false
+    }
+    if pi.schema.hex(c) < 16 {
+        open.escape.push(std.text.from_scalar(c.to_u32()))
+        if open.escape.len() < 6 { return true }
+        let code: u32 = 0
+        for i in 2..6 { code = code * 16 + pi.schema.hex(open.escape.byte(i)).to_u32() }
+        open.escape = ""
+        if code >= 0xD800 && code < 0xDC00 {
+            add(mut open, "")
+            open.high = code
+        } else if code >= 0xDC00 && code < 0xE000 {
+            let high = open.high
+            open.high = 0
+            add(mut open, if high != 0 { std.text.from_scalar(0x10000 + (high - 0xD800) * 0x400 + (code - 0xDC00)) } else { "\u{fffd}" })
+        } else {
+            add(mut open, std.text.from_scalar(code))
+        }
+        return true
+    }
+    // `\u` without four hex digits stays as text.
+    let literal = open.escape.clone()
+    open.escape = ""
+    add(mut open, literal)
+    false
+}
+
+fn delimiter(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ':' || c == '{' || c == '}' || c == '[' || c == ']' || c == '"'
+}
+
+fn Parser.read_scalar(mut p: Parser, text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && !delimiter(text.byte(end)) { end += 1 }
+    if end > start {
+        p.scalar.push(text[start..end])
+        p.size += end - start
+        if !(p.scalar_slot is .None) { p.dirty = true }
+    }
+    if end < text.len() { p.end_scalar() }
+    end
+}
+
+/// One character outside strings. A number or a word leaves `scalar` non-empty.
+fn Parser.structural(mut p: Parser, c: u8) {
+    p.size += 1
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return }
+    if c == '"' { p.start_string(); return }
+    if c == '{' || c == '[' { p.open(c == '['); return }
+    if c == '}' || c == ']' { p.close(); return }
+    if c == ':' || c == ',' {
+        if p.skipped > 0 || p.frames.len() == 0 { return }
+        let k = p.frames.len() - 1
+        if c == ':' {
+            if !p.frames[k].array && p.frames[k].phase is .Colon { p.frames[k].phase = Phase.Value }
+        } else {
+            p.frames[k].phase = if p.frames[k].array { Phase.Value } else { Phase.Key }
+        }
+        return
+    }
+    p.scalar_slot = p.slot()
+    if !(p.scalar_slot is .None) { p.dirty = true }
+    p.scalar = "?"
+}
+
+/// Where a value that starts now goes.
+fn Parser.slot(p: Parser) -> Slot {
+    if p.skipped > 0 { return Slot.None }
+    if p.frames.len() == 0 { return if p.root.is_none() { Slot.Root } else { Slot.None } }
+    let k = p.frames.len() - 1
+    if p.frames[k].array { return Slot.Item }
+    // A missing colon is tolerated: `{"a" 1}` reads as `{"a": 1}`.
+    if (p.frames[k].phase is .Value || p.frames[k].phase is .Colon) && p.frames[k].key is .Some(key) {
+        return Slot.Member { key: key.clone() }
+    }
+    Slot.None
+}
+
+fn Parser.start_string(mut p: Parser) {
+    // A missing comma is tolerated: `{"a": 1 "b": 2}` reads the second member.
+    if p.skipped == 0 && p.frames.len() > 0 {
+        let k = p.frames.len() - 1
+        if !p.frames[k].array && (p.frames[k].phase is .Key || p.frames[k].phase is .Comma) {
+            p.string = .Some(Text { key: true, slot: Slot.None })
+            return
+        }
+    }
+    let slot = p.slot()
+    if !(slot is .None) { p.dirty = true }
+    p.string = .Some(Text { key: false, slot })
+}
+
+fn Parser.end_string(mut p: Parser, move open: Text) {
+    add(mut open, "")
+    if open.key {
+        if p.frames.len() == 0 { return }
+        let k = p.frames.len() - 1
+        p.frames[k].key = .Some(open.text.clone())
+        p.frames[k].phase = Phase.Colon
+        return
+    }
+    if !(open.slot is .None) { p.place(open.slot, std.json.Value.Str { value: open.text.clone() }) }
+    p.ended()
+}
+
+fn digits_from(s: str, i: u64) -> u64 {
+    let end = i
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    end
+}
+
+/// A JSON number; none for one too large to hold.
+fn number(s: str) -> Option<std.json.Value> {
+    let i: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let whole = digits_from(s, i)
+    if whole == i || (whole > i + 1 && s.byte(i) == '0') { return .None }
+    let at = whole
+    if at < s.len() && s.byte(at) == '.' {
+        at = digits_from(s, at + 1)
+        if at == whole + 1 { return .None }
+    }
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        let from = if at + 1 < s.len() && (s.byte(at + 1) == '+' || s.byte(at + 1) == '-') { at + 2 } else { at + 1 }
+        at = digits_from(s, from)
+        if at == from { return .None }
+    }
+    if at != s.len() { return .None }
+    let v = std.json.Value.parse(s) ?? return .None
+    let x = v.as_f64() ?? return .None
+    if x.is_finite() { .Some(pi.schema.normal(v)) } else { .None }
+}
+
+/// The value of a number or word. While it is `open`, the part that already reads as one.
+fn scalar_value(token: str, open: bool) -> Option<std.json.Value> {
+    let words: Vec<(str, std.json.Value)> = [("true", std.json.Value.Bool { value: true }), ("false", std.json.Value.Bool { value: false }), ("null", std.json.Value.Null)]
+    for (word, value) in words {
+        if token == word || (open && word.starts_with(token)) { return .Some(value.clone()) }
+    }
+    if number(token) is .Some(n) { return .Some(n.clone()) }
+    if !open { return .None }
+    // An exponent without digits is left out.
+    let body: str = if token.ends_with("+") || token.ends_with("-") { token[0..token.len() - 1].clone() } else { token.clone() }
+    if !(body.ends_with("e") || body.ends_with("E")) { return .None }
+    number(body[0..body.len() - 1].clone())
+}
+
+fn Parser.end_scalar(mut p: Parser) {
+    let value = scalar_value(p.scalar, false)
+    let slot = std.mem.replace(mut p.scalar_slot, Slot.None)
+    p.scalar = ""
+    if value is .Some(v) && !(slot is .None) { p.place(slot, v.clone()) }
+    p.ended()
+}
+
+fn Parser.open(mut p: Parser, array: bool) {
+    if p.skipped > 0 || p.frames.len() >= DEEPEST { p.skipped += 1; return }
+    let slot = p.slot()
+    p.frames.push(Frame { array, members: pi.schema.Members {}, items: [], slot, key: .None, phase: if array { Phase.Value } else { Phase.Key } })
+    p.dirty = true
+}
+
+fn Parser.close(mut p: Parser) {
+    if p.skipped > 0 { p.skipped -= 1; return }
+    // A closer outside any container is ignored.
+    let frame = p.frames.pop() ?? return
+    let Frame { array, members, items, slot, .. } = move frame
+    let value = if array { pi.schema.list(items) } else { members.value() }
+    p.dirty = true
+    if !(slot is .None) { p.place(slot, value) }
+    p.ended()
+}
+
+/// A value has ended. Text after the root value is ignored.
+fn Parser.ended(mut p: Parser) {
+    if p.skipped > 0 { return }
+    if p.frames.len() == 0 {
+        if p.root.is_some() { p.done = true }
+        return
+    }
+    p.frames[p.frames.len() - 1].phase = Phase.Comma
+}
+
+fn Parser.place(mut p: Parser, slot: Slot, move value: std.json.Value) {
+    p.dirty = true
+    if slot is .Root { p.root = .Some(value); return }
+    if p.frames.len() == 0 { return }
+    let k = p.frames.len() - 1
+    if slot is .Member { key } { p.frames[k].members.set(key, value) } else { p.frames[k].items.push(value) }
+}
+
+/// The open containers with what is still being read, innermost first.
+fn Parser.built(p: Parser) -> Option<std.json.Value> {
+    let child: Option<std.json.Value> = .None
+    let at = Slot.None
+    if p.string is .Some(s) && !s.key && !(s.slot is .None) {
+        child = .Some(std.json.Value.Str { value: s.text.clone() })
+        at = copy_slot(s.slot)
+    } else if !p.scalar.is_empty() && !(p.scalar_slot is .None) && p.scalar.len() <= PENDING {
+        if scalar_value(p.scalar, true) is .Some(v) {
+            child = .Some(v.clone())
+            at = copy_slot(p.scalar_slot)
+        }
+    }
+    let depth = p.frames.len()
+    while depth > 0 {
+        depth -= 1
+        let value = if p.frames[depth].array {
+            let items = p.frames[depth].items.clone()
+            if child is .Some(c) && at is .Item { items.push(c.clone()) }
+            pi.schema.list(items)
+        } else {
+            let members = pi.schema.Members { keys: p.frames[depth].members.keys.clone(), values: p.frames[depth].members.values.clone() }
+            if child is .Some(c) && at is .Member { key } { members.set(key, c.clone()) }
+            members.value()
+        }
+        child = .Some(value)
+        at = copy_slot(p.frames[depth].slot)
+    }
+    // The outermost value is the root unless it sits in an invalid position.
+    if at is .Root && child is .Some(c) { return .Some(c.clone()) }
+    if p.root is .Some(r) { return .Some(r.clone()) }
+    .None
+}
+
+fn copy_slot(s: Slot) -> Slot {
+    match s {
+        .None => Slot.None
+        .Root => Slot.Root
+        .Item => Slot.Item
+        .Member { key } => Slot.Member { key: key.clone() }
+    }
+}
+
+/// Brings `last` up to date; true when it changed. It can lag behind the text while a very large value is open,
+/// so that reading stays linear.
+pub fn Parser.refresh(mut p: Parser) -> bool {
+    // A finished value is copied once, so it is never left stale.
+    // An element of an open container is copied and written out again, which costs far more than a byte of a string.
+    let elements: u64 = 0
+    for i in 0..p.frames.len() { elements += p.frames[i].items.len() + p.frames[i].members.keys.len() }
+    let cost = if p.done { 0 } else { p.size / 16 + p.frames.len() + 2 * elements }
+    if !p.dirty || cost > p.credit { return false }
+    p.credit -= cost
+    p.dirty = false
+    p.last = p.built()
+    true
+}
+
+/// The value of the text read so far, or none before a value starts.
+pub fn Parser.snapshot(mut p: Parser) -> Option<std.json.Value> {
+    let _ = p.refresh()
+    if p.last is .Some(v) { return .Some(v.clone()) }
+    .None
+}
+
+/// The arguments of one streaming tool call: the raw text, for the one full parse at its end, and what reads so far.
+pub struct Arguments { text: str = "", parser: Parser = Parser {}, shown: str = "{}" }
+
+/// Adds a piece and brings `shown`, the partial arguments as JSON, up to date. Anything but an object shows as
+/// none yet.
+pub fn Arguments.add(mut a: Arguments, delta: str) {
+    a.text.push(delta)
+    a.parser.append(delta)
+    if a.parser.refresh() {
+        a.shown = "{}"
+        if a.parser.last is .Some(v) && v.is_object() { a.shown = v.encode() }
+    }
+}
+
+/// As [[Arguments.add]], with a copy of `shown`. A caller that takes every piece reads the field instead: a copy
+/// for each would cost the square of the length.
+pub fn Arguments.append(mut a: Arguments, delta: str) -> str {
+    a.add(delta)
+    a.shown.clone()
+}
+
+/// Takes the provider's complete text. When it continues what arrived, returns the missing piece.
+pub fn Arguments.replace(mut a: Arguments, text: str) -> Option<str> {
+    if text.starts_with(a.text) {
+        let delta = text[a.text.len()..].clone()
+        if !delta.is_empty() { a.add(delta) }
+        return .Some(delta)
+    }
+    a.text = ""
+    a.parser = Parser {}
+    a.shown = "{}"
+    a.add(text)
+    .None
+}

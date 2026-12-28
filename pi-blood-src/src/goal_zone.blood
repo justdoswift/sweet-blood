@@ -1,0 +1,115 @@
+/// UTC offsets of named time zones, from the system's TZif files. The std has local time only.
+namespace pi.goal.zone
+
+/// Seconds east of UTC at `t` (seconds since 1970). The zone "" is the machine's own.
+pub fn offset(name: str, t: i64) -> Option<i64> needs { pi.Crew } {
+    if name.is_empty() {
+        let local = try std.time.local(std.time.Timestamp { ns: t * 1000000000 })
+        let .Ok(d) = local else { return .None }
+        return .Some(std.time.days_from_civil(d.date) * 86400 + d.time.hour.to_i64() * 3600 + d.time.minute.to_i64() * 60 + d.time.second.to_i64() - t)
+    }
+    let upper = std.text.upper(name)
+    if upper == "UTC" || upper == "GMT" { return .Some(0) }
+    if !named(name) { return .None }
+    let data = std.sys.Fs.read("/usr/share/zoneinfo/$name") ?? return .None
+    read(data, t)
+}
+
+fn named(name: str) -> bool {
+    for part in name.split("/") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '+' || b == '-') { return false }
+        }
+    }
+    true
+}
+
+fn number(d: Vec<u8>, at: u64, width: u64) -> i64 {
+    let n: i64 = if d[at] >= 128 { -1 } else { 0 }
+    for i in at..at + width { n = n * 256 + d[i].to_i64() }
+    n
+}
+
+/// The counts of one data block: UT indicators, standard indicators, leap seconds, transitions, types, characters.
+fn counts(d: Vec<u8>, head: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let c: Vec<u64> = []
+    for i in 0..6 { c.push(number(d, head + 20 + i * 4, 4).to_u64()) }
+    (c[0], c[1], c[2], c[3], c[4], c[5])
+}
+
+fn read(d: Vec<u8>, t: i64) -> Option<i64> {
+    if d.len() < 44 || d[0] != 'T' || d[1] != 'Z' { return .None }
+    // Version 2 and later repeat the data with 64-bit times after the first block.
+    let (ut, std_, leap, times, types, chars) = counts(d, 0)
+    let wide: u64 = 4
+    let head: u64 = 0
+    if d[4] != 0 {
+        head = 44 + times * 5 + types * 6 + chars + leap * 8 + std_ + ut
+        if head + 44 > d.len() { return .None }
+        wide = 8
+        let (u2, s2, l2, t2, y2, c2) = counts(d, head)
+        ut = u2; std_ = s2; leap = l2; times = t2; types = y2; chars = c2
+    }
+    let at = head + 44
+    let body = times * wide + times + types * 6 + chars + leap * (wide + 4) + std_ + ut
+    if at + body > d.len() || types == 0 { return .None }
+    let found: Option<u64> = .None
+    let last = true
+    for i in 0..times {
+        if number(d, at + i * wide, wide) > t { last = false; break }
+        found = .Some(d[at + times * wide + i].to_u64())
+    }
+    if last && wide == 8 {
+        let from = at + body + 1
+        if from < d.len() {
+            let tail = std.text.from_utf8_lossy(d.view_of()[from..d.len()]).trim()
+            if rule(tail, t) is .Some(o) { return .Some(o) }
+        }
+    }
+    let kind = found ?? 0
+    .Some(number(d, at + times * wide + times + kind * 6, 4))
+}
+
+const RULE: str = r#"^(?:<[^>]*>|[A-Za-z]+)([+-]?\d+(?::\d+)*)(?:(?:<[^>]*>|[A-Za-z]+)([+-]?\d+(?::\d+)*)?,M(\d+)\.(\d)\.(\d)(?:/(-?\d+(?::\d+)*))?,M(\d+)\.(\d)\.(\d)(?:/(-?\d+(?::\d+)*))?)?$"#;
+
+fn seconds(text: str, other: i64) -> i64 {
+    if text.is_empty() { return other }
+    let digits = text[if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }..].clone()
+    let parts = digits.split(":")
+    let n: i64 = 0
+    for i in 0..3 { n = n * 60 + if i < parts.len() { parts[i].parse_i64() ?? 0 } else { 0 } }
+    if text.starts_with("-") { -n } else { n }
+}
+
+fn first_of(year: i64, month: i64) -> i64 { std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: std.time.Month(month.to_u8()), day: 1 }) }
+
+/// The second the rule `Mm.w.d` of `year` happens, in local time.
+fn transition(year: i64, month: i64, week: i64, day: i64) -> i64 {
+    let first = first_of(year, month)
+    // 1970-01-01 was a Thursday, day 4 of a week that starts on Sunday.
+    let at = first + (day - (first + 4) % 7 + 7) % 7 + (week - 1) * 7
+    let next = if month == 12 { first_of(year + 1, 1) } else { first_of(year, month + 1) }
+    while at >= next { at -= 7 }
+    at * 86400
+}
+
+fn part(c: regex.Captures, text: str, i: u64) -> str { c.text(text, i) ?? "" }
+
+fn int(c: regex.Captures, text: str, i: u64) -> i64 { part(c, text, i).parse_i64() ?? 0 }
+
+/// The POSIX rule that a TZif file ends with, for times after its last transition.
+fn rule(tail: str, t: i64) -> Option<i64> {
+    let m = regex.Matcher.compile(RULE, regex.CompileOptions {}) ?? return .None
+    let c = m.captures(tail) ?? return .None
+    // POSIX counts west of UTC.
+    let base = -seconds(part(c, tail, 1), 0)
+    if part(c, tail, 3).is_empty() { return .Some(base) }
+    let summer = if part(c, tail, 2).is_empty() { base + 3600 } else { -seconds(part(c, tail, 2), 0) }
+    let year = std.time.civil_from_days(t / 86400).year.to_i64()
+    let start = transition(year, int(c, tail, 3), int(c, tail, 4), int(c, tail, 5)) + seconds(part(c, tail, 6), 7200) - base
+    let end = transition(year, int(c, tail, 7), int(c, tail, 8), int(c, tail, 9)) + seconds(part(c, tail, 10), 7200) - summer
+    let inside = if start < end { t >= start && t < end } else { t >= start || t < end }
+    .Some(if inside { summer } else { base })
+}

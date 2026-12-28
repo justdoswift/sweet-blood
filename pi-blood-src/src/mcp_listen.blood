@@ -1,0 +1,104 @@
+namespace pi.mcp
+
+// The streams an HTTP server pushes on, held open in forks: the GET stream, and the response stream of a stateless
+// `subscriptions/listen`. A task must end inside the scope that started it, so one hub, forked for the life of the
+// program, starts them all.
+
+/// A stream to hold: `body` "" asks for the GET stream, else it is the `subscriptions/listen` request.
+pub struct Wanted { url: str, body: str, headers: Vec<(str, str)> }
+
+/// `stop` ends the stream; what arrives goes to `events`.
+pub linear struct Order { want: Wanted, events: std.sync.Sink<str>, stop: std.tasks.CancelSource }
+
+/// The stream a server has open.
+pub linear struct Held { events: std.sync.Channel<str>, stop: std.tasks.CancelSource }
+
+pub fn Held.end(move h: Held) {
+    let Held { events, stop } = move h
+    stop.cancel()
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move events)
+}
+
+/// The streams held at one time; a further server waits for one to end.
+const STREAMS: u64 = 4;
+
+/// Holds the stream of each order until `orders` is closed.
+pub fn hub(orders: std.sync.Channel<Order>) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..STREAMS { workers.push_linear(fork { work(orders) }) }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Lets go of an order no stream will be held for.
+pub fn Order.drop_order(move order: Order) {
+    let Order { events, stop, .. } = move order
+    std.sync.Sink.release(move events)
+    std.tasks.CancelSource.close(move stop)
+}
+
+/// Ends the hub once every server has let its stream go.
+pub fn close_hub(move orders: std.sync.Channel<Order>) {
+    std.sync.Channel.close_drain(move orders) { move order => order.drop_order() }
+}
+
+fn work(orders: std.sync.Channel<Order>) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    loop {
+        let next = try orders.recv()
+        let .Ok(order) = next else { break }
+        hold(move order)
+    }
+}
+
+/// Reads one stream until it is stopped or the server refuses it, reconnecting when it ends.
+fn hold(move order: Order) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let Order { want, events, stop } = move order
+    provide { http.tls.Live, pi.user_agent.Tls } {
+        let last = ""
+        let wait: u64 = 1000
+        while !stop.is_cancelled() {
+            let req = request(want, last) ?? break
+            let refused = false
+            let opened = try http.HttpStream.open_with_cancel(req, chosen_policy(want.url), stop.token())
+            match move opened {
+                .Ok(response) => {
+                    let r = response
+                    defer http.HttpStream.close(move r)
+                    refused = !r.is_ok() && r.status() < 500
+                    if r.is_ok() {
+                        let parsed = Events {}
+                        loop {
+                            let next = try r.next_chunk_with_cancel(stop.token())
+                            let .Ok(found) = next else { break }
+                            let .Some(chunk) = found else { break }
+                            let fed = try parsed.feed(chunk)
+                            let .Ok(list) = fed else { break }
+                            for ev in list { if !ev.data.is_empty() { let _ = events.try_send(ev.data.clone()) } }
+                        }
+                        if !parsed.last_id.is_empty() { last = parsed.last_id.clone() }
+                        if parsed.retry_ms > 0 { wait = parsed.retry_ms }
+                    }
+                }
+                .Err(_) => (),
+            }
+            if refused { break }
+            // A subscription ends with its stream; only the GET stream is opened again.
+            if !want.body.is_empty() { break }
+            let _ = stop.token().wait_timeout(std.num.min<u64>(wait, 30000) * 1000000)
+            wait = std.num.min<u64>(wait * 2, 30000)
+        }
+    }
+    std.sync.Sink.release(move events)
+    std.tasks.CancelSource.close(move stop)
+}
+
+fn request(want: Wanted, last: str) -> Option<http.ClientRequest> {
+    let r = if want.body.is_empty() { http.ClientRequest.get(want.url) } else { http.ClientRequest.post(want.url).with_json_body(want.body) }
+    try {
+        for (name, value) in want.headers { r = r.with_header(name, value)? }
+        if !last.is_empty() { r = r.with_header("last-event-id", last)? }
+        .Some(r.with_timeout(http.ClientTimeout { headers_ms: 30000, total_ms: 0, idle_ms: 0 }))
+    } catch { _ => Option.None }
+}

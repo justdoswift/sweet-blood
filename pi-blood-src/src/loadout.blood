@@ -1,0 +1,126 @@
+namespace pi.host
+
+// The tool loadout: which tools the model has, recorded in the session so that a resume and tree
+// navigation bring it back.
+
+const BUILTINS: str = "read bash edit write grep find ls"
+
+/// The tools that were turned on (declared) or off, `(name, on)`.
+fn Host.switches(h: Host) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for d in h.defs {
+        let off = h.ext.inactive.contains(d.name)
+        if off && h.dormant.contains(d.name) { continue }
+        if off || d.reach == pi.tool.Reach.Direct { out.push((d.name.clone(), !off)) }
+    }
+    out
+}
+
+/// What the settings select, the defaults when they select nothing.
+fn Host.selection(h: Host) -> Vec<str> { h.selected() ?? pi.settings.default_tool_names() }
+
+/// After a reload: what the session turned off stays off, unless `defaultTools` newly adds it, and
+/// what it had on stays on.
+fn Host.carry(mut h: Host, before: Vec<(str, bool)>) {
+    let now = h.selection()
+    for (name, on) in before {
+        let added = now.contains(name) && !h.chosen.contains(name)
+        for i in 0..h.defs.len() {
+            if h.defs[i].name != name { continue }
+            if on || added { h.declare_directly(i) }
+            h.switch_tool(name, on || added)
+        }
+    }
+    h.chosen = now
+}
+
+pub fn Host.switch_tool(mut h: Host, name: str, on: bool) {
+    if on { h.ext.inactive.retain({ n => n != name }) }
+    else if !h.steady(name) && !h.ext.inactive.contains(name) { h.ext.inactive.push(name.clone()) }
+}
+
+/// The tools the model is told about.
+fn Host.loadout(h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in h.defs { if d.reach == pi.tool.Reach.Direct && !h.ext.inactive.contains(d.name) { out.push(d.name.clone()) } }
+    out
+}
+
+/// The recorded loadout and every name a record ever added or removed.
+fn replay_loadout(entries: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let current: Vec<str> = []
+    let mentioned: Vec<str> = []
+    for e in entries {
+        let v = std.json.Value.parse(e) ?? continue
+        for n in pi.tool.strings_at(v, "removed") {
+            current.retain({ c => c != n })
+            mentioned.push(n.clone())
+        }
+        for n in pi.tool.strings_at(v, "added") {
+            current.push(n.clone())
+            mentioned.push(n.clone())
+        }
+    }
+    (current, mentioned)
+}
+
+/// The entry that records how the loadout changed since `entries`, "" when it did not.
+pub fn Host.loadout_change(mut h: Host, entries: Vec<str>) -> str {
+    // A tool `tool_search` loaded whose server did not connect in time is no longer waited for.
+    let was = replay_loadout(entries).0
+    let now = h.loadout()
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for n in now { if !was.contains(n) { added.push(pi.tool.quoted(n)) } }
+    for n in was { if !now.contains(n) { removed.push(pi.tool.quoted(n)) } }
+    if added.len() == 0 && removed.len() == 0 { return "" }
+    let entry = "{\"added\":[${std.text.join(added, ",")}],\"removed\":[${std.text.join(removed, ",")}]}"
+    let all = entries.clone()
+    all.push(entry.clone())
+    h.applied = std.text.join(all, "\n")
+    entry
+}
+
+/// Takes over the loadout a branch records. `--tools` names and `--no-builtin-tools` win over it.
+pub fn Host.restore_loadout(mut h: Host, entries: Vec<str>) {
+    let key = std.text.join(entries, "\n")
+    // A compaction replays the same records; what changed since the last one stays.
+    if key == h.applied { return }
+    h.applied = key
+    h.restored = []
+    if entries.len() == 0 || h.only.len() > 0 || h.no_builtin { return }
+    let (current, mentioned) = replay_loadout(entries)
+    for c in h.tool_changes {
+        let name = c[1..].clone()
+        current.retain({ n => n != name })
+        if c.starts_with("+") { current.push(name.clone()) }
+        mentioned.push(name)
+    }
+    h.ext.inactive = h.off.clone()
+    for i in 0..h.defs.len() {
+        let name = h.defs[i].name.clone()
+        if current.contains(name) {
+            h.declare_directly(i)
+            h.switch_tool(name, true)
+        } else if mentioned.contains(name) || BUILTINS.split(" ").contains(name) {
+            h.switch_tool(name, false)
+        }
+    }
+    // Removed tools of servers that are not connected yet stay off when they register.
+    for n in mentioned { if !current.contains(n) && !h.has(n) { h.switch_tool(n, false) } }
+    h.restored = current
+    h.wake()
+}
+
+/// An extension replaced the loadout: one that turns off a restored tool drops what is still waited for.
+pub fn Host.set_inactive(mut h: Host, move names: Vec<str>) {
+    let replaced = h.restored.any({ n => !h.ext.inactive.contains(n) && names.contains(n) })
+    if replaced {
+        let kept: Vec<(str, pi.tool.Reach)> = []
+        for (name, reach) in h.loaded { if h.has(name) { kept.push((name.clone(), reach)) } }
+        h.loaded = kept
+    }
+    names.retain({ n => !h.steady(n) })
+    h.ext.inactive = names
+    h.wake()
+}

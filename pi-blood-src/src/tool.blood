@@ -1,0 +1,131 @@
+namespace pi.tool
+
+/// Who can reach a tool: the model directly, only codemode scripts, only after `tool_search`, or nobody.
+@derive(Copy, Eq)
+pub enum Reach { Direct, Codemode, Deferred, Hidden }
+
+/// Who runs a tool. `Meta` tools need the host itself.
+@derive(Copy, Eq)
+pub enum Runner { Builtin, Meta, Mcp, Extension }
+
+/// `schema` and `output` are JSON Schema text; an empty `output` means the tool returns plain text.
+/// `server` and `remote` name an MCP tool the way its server does.
+pub struct Def {
+    name: str,
+    about: str,
+    schema: str = "{\"type\":\"object\"}",
+    output: str = "",
+    reach: Reach = Reach.Direct,
+    runner: Runner = Runner.Builtin,
+    server: str = "",
+    remote: str = "",
+    /// The namespace an extension puts its tool in, and what it says about it.
+    space: str = "",
+    space_about: str = "",
+    /// "prefer" asks providers for strict JSON-schema sampling where they have it.
+    sampling: str = "",
+    /// `constrainedSampling: false`: the request is as without one, but the declaration says it, so that
+    /// setting it counts as a changed tool.
+    unconstrained: bool = false,
+    /// The Lark grammar of the input, for providers with custom tools. `.Some("")` is a grammar tool without one.
+    grammar: Option<str> = .None,
+    /// An extension tool's line in the system prompt's tool list, and its rules.
+    snippet: str = "",
+    guidelines: Vec<str> = [],
+    /// A reply that calls this tool has its calls run one at a time.
+    sequential: bool = false,
+    /// Only the model calls it: tools and scripts do not (`exposure: "model-only"`).
+    model_only: bool = false,
+    /// Hints about what the tool does, as JSON; "" without any.
+    annotations: str = "",
+    /// The tool reaches other tools, as codemode and tool_search do.
+    reaches: bool = false,
+}
+
+pub struct Image { mime: str, data: str }
+
+/// `structured` is JSON text, set by tools that declare an output schema. `ms` is how long the tool took.
+/// `nested` lists the calls a codemode script made. `details` is JSON for the screen, never sent to the model.
+/// `usage` is what it spent on models, and `calls` its `pi.nested.Record` as JSON.
+pub struct Outcome { text: str, failed: bool = false, images: Vec<Image> = [], structured: str = "", ms: u64 = 0, nested: Vec<Nested> = [], terminate: bool = false, details: str = "", usage: pi.message.Usage = pi.message.Usage {}, calls: str = "", ended: u64 = 0 }
+
+/// `status` is `ok`, `error` or `cancelled`. `cost` is in billionths of a dollar.
+pub struct Nested { name: str, status: str, args: str = "", error: str = "", cost: u64 = 0, ms: u64 = 0 }
+
+pub fn ok(text: str) -> Outcome { Outcome { text: text.clone() } }
+
+pub fn bad(text: str) -> Outcome { Outcome { text: text.clone(), failed: true } }
+
+/// `args` is JSON text. `parent` is the call that made this one, "" for the model's own.
+pub struct Call { id: str, name: str, args: str, parent: str = "" }
+
+pub fn Reach.parse(s: str) -> Option<Reach> {
+    if s == "direct" { return .Some(Reach.Direct) }
+    if s == "codemode" || s == "codemode-deferred" { return .Some(Reach.Codemode) }
+    if s == "deferred" { return .Some(Reach.Deferred) }
+    if s == "hidden" { return .Some(Reach.Hidden) }
+    .None
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+pub fn count_at(v: std.json.Value, key: str, other: u64) -> u64 {
+    let .Some(x) = v.get_view(key) else { return other }
+    x.as_u64() ?? other
+}
+
+/// A count a model may give as any number: floored, and at least 1.
+pub fn limit_at(v: std.json.Value, key: str, other: u64) -> u64 {
+    let .Some(x) = v.get_view(key) else { return other }
+    let n = x.as_f64() ?? return other
+    if n < 1.0 { 1 } else { std.num.min<f64>(n, 9007199254740991.0).to_u64() }
+}
+
+pub fn flag_at(v: std.json.Value, key: str, other: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return other }
+    x.as_bool() ?? other
+}
+
+pub fn strings_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(s) { if s.as_str() is .Some(t) { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// JSON text of `v[key]`, or "" when it is absent.
+pub fn raw_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.encode()
+}
+
+pub fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    pi.message.put_str(mut out, s)
+    out.to_str() ?? ""
+}
+
+/// The declarations sent to the model, as Anthropic's tools array.
+pub fn declare(defs: Vec<Def>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let any = false
+    for d in defs {
+        if d.reach != Reach.Direct { continue }
+        if any { out.push_byte(',') }
+        any = true
+        out.push_str("{\"name\":")
+        pi.message.put_str(mut out, d.name)
+        pi.message.put_field(mut out, "description", d.about)
+        out.push_str(",\"input_schema\":")
+        out.push_str(d.schema)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}

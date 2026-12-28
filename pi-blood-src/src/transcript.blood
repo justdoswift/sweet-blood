@@ -1,0 +1,227 @@
+/// System instructions and tool declarations over a transcript, upstream's `utils/transcript.ts`. The leading
+/// system message is the prompt; later ones change it, and replaying them all gives the current one.
+namespace pi.transcript
+
+/// Named prompt sections in order. `.None` removes one.
+pub struct Sections { names: Vec<str> = [], values: Vec<Option<str>> = [] }
+
+/// What one system message says.
+pub struct Change {
+    text: str = "",
+    sections: Sections = Sections {},
+    added: Vec<pi.tool.Def> = [],
+    removed: Vec<str> = [],
+}
+
+pub fn Sections.of(pairs: Vec<(str, str)>) -> Sections {
+    let out = Sections {}
+    for (name, value) in pairs { out.set(name, .Some(value.clone())) }
+    out
+}
+
+pub fn Sections.len(s: Sections) -> u64 { s.names.len() }
+
+pub fn Sections.get(s: Sections, name: str) -> Option<str> {
+    for i in 0..s.names.len() { if s.names[i] == name { return s.values[i].clone() } }
+    .None
+}
+
+pub fn Sections.set(mut s: Sections, name: str, value: Option<str>) {
+    for i in 0..s.names.len() { if s.names[i] == name { s.values[i] = value.clone(); return } }
+    s.names.push(name.clone())
+    s.values.push(value.clone())
+}
+
+fn Sections.drop(mut s: Sections, name: str) {
+    for i in 0..s.names.len() {
+        if s.names[i] != name { continue }
+        let _ = try s.names.remove(i)
+        let _ = try s.values.remove(i)
+        return
+    }
+}
+
+/// The patch that turns the sections the model has into `desired`.
+pub fn Sections.diff(have: Sections, desired: Sections) -> Sections {
+    let patch = Sections {}
+    for i in 0..desired.len() {
+        if have.get(desired.names[i]) != desired.values[i] { patch.set(desired.names[i], desired.values[i]) }
+    }
+    for name in have.names { if desired.get(name).is_none() { patch.set(name, .None) } }
+    patch
+}
+
+/// A complete prompt: the instructions, then the sections.
+pub fn Change.render(c: Change) -> str {
+    let parts: Vec<str> = []
+    if !c.text.is_empty() { parts.push(c.text.clone()) }
+    for v in c.sections.values { if v is .Some(text) && !text.is_empty() { parts.push(text.clone()) } }
+    std.text.join(parts, "\n\n")
+}
+
+/// A later system message, for APIs that take one mid-conversation.
+pub fn Change.update(c: Change) -> str {
+    let parts: Vec<str> = []
+    if !c.text.is_empty() { parts.push(c.text.clone()) }
+    for i in 0..c.sections.len() {
+        let name = c.sections.names[i]
+        parts.push(match c.sections.values[i] {
+            .Some(value) => "Updated system prompt section \"$name\":\n\n$value",
+            .None => "Removed system prompt section \"$name\".",
+        })
+    }
+    std.text.join(parts, "\n\n")
+}
+
+fn position(tools: Vec<pi.tool.Def>, name: str) -> Option<u64> {
+    for i in 0..tools.len() { if tools[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn put_tool(mut tools: Vec<pi.tool.Def>, d: pi.tool.Def) {
+    if position(tools, d.name) is .Some(i) { tools[i] = d.clone() } else { tools.push(d.clone()) }
+}
+
+fn apply(mut tools: Vec<pi.tool.Def>, c: Change) {
+    for name in c.removed { if position(tools, name) is .Some(i) { let _ = try tools.remove(i) } }
+    for d in c.added { put_tool(mut tools, d) }
+}
+
+pub fn changes(messages: Vec<pi.message.Message>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for m in messages { if m is .System { change, .. } { out.push(change.clone()) } }
+    out
+}
+
+/// The tools available after every change in order.
+pub fn tools(messages: Vec<pi.message.Message>) -> Vec<pi.tool.Def> {
+    let out: Vec<pi.tool.Def> = []
+    for c in changes(messages) { apply(mut out, c) }
+    out
+}
+
+/// Every definition the transcript declared, in the order first declared.
+pub fn declared(messages: Vec<pi.message.Message>) -> Vec<pi.tool.Def> {
+    let out: Vec<pi.tool.Def> = []
+    for c in changes(messages) { for d in c.added { put_tool(mut out, d) } }
+    out
+}
+
+/// Every system message replayed into one.
+pub fn current(messages: Vec<pi.message.Message>) -> Option<Change> {
+    let all = changes(messages)
+    if all.len() == 0 { return .None }
+    let out = Change {}
+    let text: Vec<str> = []
+    for c in all {
+        if !c.text.is_empty() { text.push(c.text.clone()) }
+        for i in 0..c.sections.len() {
+            if c.sections.values[i] is .Some(_) { out.sections.set(c.sections.names[i], c.sections.values[i]) } else { out.sections.drop(c.sections.names[i]) }
+        }
+        apply(mut out.added, c)
+    }
+    out.text = std.text.join(text, "\n\n")
+    .Some(out)
+}
+
+pub fn prompt(messages: Vec<pi.message.Message>) -> str {
+    if current(messages) is .Some(c) { c.render() } else { "" }
+}
+
+/// The leading system message, if the transcript starts with one.
+pub fn head(messages: Vec<pi.message.Message>) -> Option<Change> {
+    if messages.len() > 0 && messages[0] is .System { change, .. } { return .Some(change.clone()) }
+    .None
+}
+
+pub fn without_system(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
+    let out: Vec<pi.message.Message> = []
+    for m in messages { if !(m is .System { .. }) { out.push(m.clone()) } }
+    out
+}
+
+/// For APIs without mid-conversation system messages: the replayed one leads and the later ones go.
+pub fn collapse(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
+    let rest = without_system(messages)
+    let now = current(messages) ?? return rest
+    let out: Vec<pi.message.Message> = [pi.message.Message.System { change: now, at_ms: 0 }]
+    for m in rest { out.push(m.clone()) }
+    out
+}
+
+/// `system` and `tools` as the leading system message of `messages`.
+pub fn lead(system: str, tools: Vec<pi.tool.Def>, messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
+    let added: Vec<pi.tool.Def> = []
+    for d in tools { if d.reach == pi.tool.Reach.Direct { added.push(d.clone()) } }
+    let all: Vec<pi.message.Message> = []
+    if !system.is_empty() || added.len() > 0 { all.push(pi.message.Message.System { change: Change { text: system.clone(), added }, at_ms: 0 }) }
+    for m in messages { all.push(m.clone()) }
+    all
+}
+
+/// How a wire API can express tool changes after the first request: not at all, by adding tools at a later
+/// message, by adding and removing them in place, or by declaring every tool in place where a later
+/// declaration replaces an earlier one.
+@derive(Copy, Eq)
+pub enum Support { None, Additions, Inline, Changes }
+
+/// `tools` go in the request's own tool list, which holds the changes of the first `folded` system messages;
+/// each later system message carries its own.
+pub struct Split { tools: Vec<pi.tool.Def>, folded: u64 }
+
+pub fn split(messages: Vec<pi.message.Message>, support: Support) -> Split {
+    let all = changes(messages)
+    if support == Support.Changes { return Split { tools: [], folded: 0 } }
+    let folded = all.len()
+    if support == Support.Inline {
+        folded = if head(messages).is_some() { 1 } else { 0 }
+    } else if support == Support.Additions {
+        // A removal or redefinition cannot be said in place, so the list moves past the last one.
+        folded = if head(messages).is_some() { 1 } else { 0 }
+        let seen: Vec<str> = []
+        for i in 0..all.len() {
+            let breaks = all[i].removed.len() > 0 || all[i].added.any({ d => seen.contains(d.name) })
+            if breaks && i + 1 > folded { folded = i + 1 }
+            for d in all[i].added { seen.push(d.name.clone()) }
+        }
+    }
+    let kept: Vec<pi.tool.Def> = []
+    for i in 0..folded { apply(mut kept, all[i]) }
+    Split { tools: kept, folded }
+}
+
+/// A tool as the transcript records it.
+pub fn declaration(d: pi.tool.Def) -> str {
+    let strict = if d.grammar is .Some(g) {
+        ",\"constrainedSampling\":{\"type\":\"grammar\",\"variants\":{${if g.is_empty() { "" } else { "\"openai_lark\":${pi.tool.quoted(g)}" }}}}"
+    } else if d.unconstrained { ",\"constrainedSampling\":false" } else if !d.sampling.is_empty() { ",\"constrainedSampling\":{\"type\":\"json_schema\",\"strict\":${pi.tool.quoted(d.sampling)}}" } else { "" }
+    let space = if d.space.is_empty() { "" } else { ",\"namespace\":{\"name\":${pi.tool.quoted(d.space)},\"description\":${pi.tool.quoted(d.space_about)}}" }
+    "{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parameters\":${d.schema}$strict$space}"
+}
+
+pub fn read_declaration(v: std.json.Value) -> pi.tool.Def {
+    let d = pi.tool.Def { name: pi.tool.text_at(v, "name"), about: pi.tool.text_at(v, "description"), schema: pi.tool.raw_at(v, "parameters") }
+    if v.get_view("constrainedSampling") is .Some(c) {
+        if c.as_bool() == .Some(false) { d.unconstrained = true }
+        else if pi.tool.text_at(c, "type") == "grammar" {
+            d.grammar = .Some(if c.get_view("variants") is .Some(x) { pi.tool.text_at(x, "openai_lark") } else { "" })
+        } else { d.sampling = pi.tool.text_at(c, "strict") }
+    }
+    if v.get_view("namespace") is .Some(n) { d.space = pi.tool.text_at(n, "name"); d.space_about = pi.tool.text_at(n, "description") }
+    d
+}
+
+/// The difference between two tool states. A changed definition is a removal followed by an addition.
+pub fn tool_changes(previous: Vec<pi.tool.Def>, now: Vec<pi.tool.Def>) -> (Vec<pi.tool.Def>, Vec<str>) {
+    let added: Vec<pi.tool.Def> = []
+    let removed: Vec<str> = []
+    for d in now {
+        let same = if position(previous, d.name) is .Some(i) { declaration(previous[i]) == declaration(d) } else { false }
+        if !same { added.push(d.clone()) }
+    }
+    for d in previous {
+        let same = if position(now, d.name) is .Some(i) { declaration(now[i]) == declaration(d) } else { false }
+        if !same { removed.push(d.name.clone()) }
+    }
+    (added, removed)
+}

@@ -1,0 +1,384 @@
+namespace pi.color
+
+// Oklab and OKHSL color spaces; the conversion follows the reference formulas.
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { r: f64, g: f64, b: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum Color { Indexed { index: u64 }, Direct { rgb: Rgb }, Oklch { l: f64, c: f64, h: f64 } }
+
+const PI: f64 = 3.141592653589793;
+
+struct V { x: f64, y: f64, z: f64 }
+
+fn dot(a: f64, b: f64, c: f64, v: V) -> f64 { a * v.x + b * v.y + c * v.z }
+
+fn to_lms(v: V) -> V {
+    V {
+        x: dot(0.4122214694707629, 0.5363325372617349, 0.0514459932675022, v),
+        y: dot(0.2119034958178251, 0.6806995506452344, 0.1073969535369405, v),
+        z: dot(0.0883024591900564, 0.2817188391361215, 0.6299787016738222, v),
+    }
+}
+
+fn lms_to_lab(v: V) -> V {
+    V {
+        x: dot(0.210454268309314, 0.793617774702305, -0.0040720430116193, v),
+        y: dot(1.9779985324311684, -2.42859224204858, 0.450593709617411, v),
+        z: dot(0.0259040424655478, 0.7827717124575296, -0.8086757549230774, v),
+    }
+}
+
+fn lab_to_lms(v: V) -> V {
+    V {
+        x: dot(1.0, 0.3963377773761749, 0.2158037573099136, v),
+        y: dot(1.0, -0.1055613458156586, -0.0638541728258133, v),
+        z: dot(1.0, -0.0894841775298119, -1.2914855480194092, v),
+    }
+}
+
+/// The row of the LMS to linear sRGB matrix for channel 0, 1 or 2.
+fn row(channel: u64) -> V {
+    if channel == 0 { V { x: 4.0767416360759583, y: -3.3077115392580629, z: 0.2309699031821043 } }
+    else if channel == 1 { V { x: -1.2684379732850315, y: 2.6097573492876882, z: -0.341319376002657 } }
+    else { V { x: -0.0041960761386756, y: -0.7034186179359362, z: 1.7076146940746117 } }
+}
+
+fn dot3(a: V, b: V) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+fn lab_to_linear(lab: V) -> V {
+    let s = lab_to_lms(lab)
+    let c = V { x: s.x * s.x * s.x, y: s.y * s.y * s.y, z: s.z * s.z * s.z }
+    V { x: dot3(row(0), c), y: dot3(row(1), c), z: dot3(row(2), c) }
+}
+
+const K1: f64 = 0.206;
+const K2: f64 = 0.03;
+
+/// Oklab lightness to OKHSL lightness.
+pub fn okhsl_lightness(x: f64) -> f64 {
+    let k3 = (1.0 + K1) / (1.0 + K2)
+    let a = k3 * x - K1
+    0.5 * (a + std.f64.sqrt(a * a + 4.0 * K2 * k3 * x))
+}
+
+fn oklab_lightness_of(x: f64) -> f64 { (x * x + K1 * x) / ((1.0 + K1) / (1.0 + K2) * (x + K2)) }
+
+fn encode(v: f64) -> f64 { if v > 0.0031308 { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } else { 12.92 * v } }
+
+pub fn linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+fn channel(v: f64) -> f64 { std.f64.round(std.f64.min(1.0, std.f64.max(0.0, encode(v))) * 255.0) }
+
+fn linear_to_rgb(v: V) -> Rgb { Rgb { r: channel(v.x), g: channel(v.y), b: channel(v.z) } }
+
+fn rgb_to_oklab(c: Rgb) -> V {
+    let s = to_lms(V { x: linear(c.r / 255.0), y: linear(c.g / 255.0), z: linear(c.b / 255.0) })
+    lms_to_lab(V { x: std.f64.cbrt(s.x), y: std.f64.cbrt(s.y), z: std.f64.cbrt(s.z) })
+}
+
+fn slopes(a: f64, b: f64) -> V {
+    let s = lab_to_lms(V { x: 0.0, y: a, z: b })
+    V { x: s.x, y: s.y, z: s.z }
+}
+
+fn max_saturation(a: f64, b: f64) -> f64 {
+    let at: u64 = 2
+    if -1.8817031 * a - 0.80936501 * b > 1.0 { at = 0 } else if 1.8144408 * a - 1.19445267 * b > 1.0 { at = 1 }
+    let k: Vec<f64> = if at == 0 { [1.19086277, 1.76576728, 0.59662641, 0.75515197, 0.56771245] }
+        else if at == 1 { [0.73956515, -0.45954404, 0.08285427, 0.12541073, -0.14503204] }
+        else { [1.35733652, -0.00915799, -1.1513021, -0.50559606, 0.00692167] }
+    let s = k[0] + k[1] * a + k[2] * b + k[3] * a * a + k[4] * a * b
+    let sl = slopes(a, b)
+    let w = row(at)
+    let base = V { x: 1.0 + s * sl.x, y: 1.0 + s * sl.y, z: 1.0 + s * sl.z }
+    let f = dot3(w, V { x: base.x * base.x * base.x, y: base.y * base.y * base.y, z: base.z * base.z * base.z })
+    let f1 = dot3(w, V { x: 3.0 * sl.x * base.x * base.x, y: 3.0 * sl.y * base.y * base.y, z: 3.0 * sl.z * base.z * base.z })
+    let f2 = dot3(w, V { x: 6.0 * sl.x * sl.x * base.x, y: 6.0 * sl.y * sl.y * base.y, z: 6.0 * sl.z * sl.z * base.z })
+    s - f * f1 / (f1 * f1 - 0.5 * f * f2)
+}
+
+/// Lightness and chroma of the most saturated sRGB color of a hue.
+fn cusp(a: f64, b: f64) -> (f64, f64) {
+    let s = max_saturation(a, b)
+    let c = lab_to_linear(V { x: 1.0, y: s * a, z: s * b })
+    let l = std.f64.cbrt(1.0 / std.f64.max(c.x, std.f64.max(c.y, c.z)))
+    (l, l * s)
+}
+
+fn max_chroma(a: f64, b: f64, lightness: f64, cl: f64, cc: f64) -> f64 {
+    if lightness <= cl { return cc * lightness / cl }
+    let t = cc * (lightness - 1.0) / (cl - 1.0)
+    let sl = slopes(a, b)
+    let s = V { x: lightness + t * sl.x, y: lightness + t * sl.y, z: lightness + t * sl.z }
+    let cubes = V { x: s.x * s.x * s.x, y: s.y * s.y * s.y, z: s.z * s.z * s.z }
+    let first = V { x: 3.0 * sl.x * s.x * s.x, y: 3.0 * sl.y * s.y * s.y, z: 3.0 * sl.z * s.z * s.z }
+    let second = V { x: 6.0 * sl.x * sl.x * s.x, y: 6.0 * sl.y * sl.y * s.y, z: 6.0 * sl.z * sl.z * s.z }
+    let step = 1.0e308
+    for i in 0..3u64 {
+        let w = row(i)
+        let f = dot3(w, cubes) - 1.0
+        let f1 = dot3(w, first)
+        let f2 = dot3(w, second)
+        let u = f1 / (f1 * f1 - 0.5 * f * f2)
+        if u >= 0.0 { step = std.f64.min(step, -f * u) }
+    }
+    t + step
+}
+
+/// OKHSL's chroma reference points: (c0, cMid, cMax).
+fn stops(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let (cl, cc) = cusp(a, b)
+    let c_max = max_chroma(a, b, l, cl, cc)
+    let k = c_max / std.f64.min(l * (cc / cl), (1.0 - l) * (cc / (1.0 - cl)))
+    let mid_s = 0.11516993 + 1.0 / (7.4477897 + 4.1590124 * b + a * (-2.19557347 + 1.75198401 * b + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))))
+    let mid_t = 0.11239642 + 1.0 / (1.6132032 - 0.68124379 * b + a * (0.40370612 + 0.90148123 * b + a * (-0.27087943 + 0.6122399 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))))
+    let p = std.f64.pow(l * mid_s, 4.0)
+    let q = std.f64.pow((1.0 - l) * mid_t, 4.0)
+    let c_mid = 0.9 * k * std.f64.sqrt(std.f64.sqrt(1.0 / (1.0 / p + 1.0 / q)))
+    let m = l * 0.4
+    let n = (1.0 - l) * 0.8
+    let c0 = std.f64.sqrt(1.0 / (1.0 / (m * m) + 1.0 / (n * n)))
+    (c0, c_mid, c_max)
+}
+
+fn turn(hue: f64) -> f64 { std.f64.rem_euclid(hue, 360.0) }
+
+/// Hue in degrees, saturation and lightness 0-1.
+pub fn okhsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
+    let l = oklab_lightness_of(lightness)
+    let lab = V { x: l, y: 0.0, z: 0.0 }
+    if l > 0.0 && l < 1.0 && saturation > 0.0 {
+        let angle = 2.0 * PI * turn(hue) / 360.0
+        let a = std.f64.cos(angle)
+        let b = std.f64.sin(angle)
+        let (c0, c_mid, c_max) = stops(l, a, b)
+        let chroma = 0.0
+        if saturation < 0.8 {
+            let t = 1.25 * saturation
+            let k1 = 0.8 * c0
+            chroma = t * k1 / (1.0 - (1.0 - k1 / c_mid) * t)
+        } else {
+            let t = 5.0 * (saturation - 0.8)
+            let k1 = 0.2 * c_mid * c_mid * 1.25 * 1.25 / c0
+            chroma = c_mid + t * k1 / (1.0 - (1.0 - k1 / (c_max - c_mid)) * t)
+        }
+        lab.y = chroma * a
+        lab.z = chroma * b
+    }
+    linear_to_rgb(lab_to_linear(lab))
+}
+
+pub struct Hsl { h: f64, s: f64, l: f64 }
+
+pub fn to_okhsl(c: Rgb) -> Hsl {
+    let lab = rgb_to_oklab(c)
+    let chroma = std.f64.hypot(lab.y, lab.z)
+    let l = okhsl_lightness(lab.x)
+    if chroma < 0.000000001 || l <= 0.0 || l >= 1.0 { return Hsl { h: 0.0, s: 0.0, l } }
+    let h = turn(std.f64.atan2(lab.z, lab.y) * 180.0 / PI)
+    let (c0, c_mid, c_max) = stops(lab.x, lab.y / chroma, lab.z / chroma)
+    let s = 0.0
+    if chroma < c_mid {
+        let k1 = 0.8 * c0
+        s = 0.8 * (chroma / (k1 + (1.0 - k1 / c_mid) * chroma))
+    } else {
+        let k1 = 0.2 * c_mid * c_mid * 1.25 * 1.25 / c0
+        let offset = chroma - c_mid
+        s = 0.8 + 0.2 * (offset / (k1 + (1.0 - k1 / (c_max - c_mid)) * offset))
+    }
+    Hsl { h, s: std.f64.min(1.0, std.f64.max(0.0, s)), l }
+}
+
+pub struct Lch { l: f64, c: f64, h: f64 }
+
+pub fn to_oklch(c: Color) -> Lch {
+    if c is .Oklch { l, c: chroma, h } { return Lch { l, c: chroma, h } }
+    let lab = rgb_to_oklab(to_rgb(c))
+    Lch { l: lab.x, c: std.f64.hypot(lab.y, lab.z), h: turn(std.f64.atan2(lab.z, lab.y) * 180.0 / PI) }
+}
+
+fn in_gamut(v: V) -> bool {
+    let e = 0.0000001
+    v.x >= -e && v.x <= 1.0 + e && v.y >= -e && v.y <= 1.0 + e && v.z >= -e && v.z <= 1.0 + e
+}
+
+fn oklch_to_rgb(l: f64, c: f64, h: f64) -> Rgb {
+    let radians = h * PI / 180.0
+    let cos = std.f64.cos(radians)
+    let sin = std.f64.sin(radians)
+    let direct = lab_to_linear(V { x: l, y: c * cos, z: c * sin })
+    if in_gamut(direct) { return linear_to_rgb(direct) }
+    // Less chroma until it fits; gray always does.
+    let best = lab_to_linear(V { x: l, y: 0.0, z: 0.0 })
+    let low = 0.0
+    let high = c
+    for _ in 0..20u64 {
+        let mid = (low + high) / 2.0
+        let v = lab_to_linear(V { x: l, y: mid * cos, z: mid * sin })
+        if in_gamut(v) { low = mid; best = v } else { high = mid }
+    }
+    linear_to_rgb(best)
+}
+
+const BASIC: str = "000000 800000 008000 808000 000080 800080 008080 c0c0c0 808080 ff0000 00ff00 ffff00 0000ff ff00ff 00ffff ffffff";
+
+fn cube(i: u64) -> f64 { if i == 0 { 0.0 } else { (55 + 40 * i).to_f64() } }
+
+pub fn to_rgb(c: Color) -> Rgb {
+    match c {
+        .Direct { rgb } => rgb,
+        .Oklch { l, c, h } => oklch_to_rgb(l, c, h),
+        .Indexed { index } => if index < 16 { hex_rgb(BASIC[index * 7..index * 7 + 6]) ?? Rgb { r: 0.0, g: 0.0, b: 0.0 } }
+            else if index < 232 { let n = index - 16; Rgb { r: cube(n / 36), g: cube(n % 36 / 6), b: cube(n % 6) } }
+            else { let g = (8 + (index - 232) * 10).to_f64(); Rgb { r: g, g: g, b: g } },
+    }
+}
+
+fn nibble(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u64() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u64() + 10) }
+    else { .None }
+}
+
+/// Three or six hex digits, without the `#`.
+fn hex_rgb(s: str) -> Option<Rgb> {
+    if s.len() != 3 && s.len() != 6 { return .None }
+    let each = s.len() / 3
+    let out: Vec<f64> = []
+    for i in 0..3u64 {
+        let hi = nibble(s.byte(i * each)) ?? return .None
+        let lo = nibble(s.byte(i * each + each - 1)) ?? return .None
+        out.push((hi * 16 + lo).to_f64())
+    }
+    .Some(Rgb { r: out[0], g: out[1], b: out[2] })
+}
+
+/// A number with an optional `%` (then divided by 100) or, for hues, `deg`.
+fn number(word: str, hue: bool) -> Option<(f64, bool)> {
+    let w = word.clone()
+    let percent = w.ends_with("%")
+    if percent { w = w[0..w.len() - 1].clone() } else if hue && w.ends_with("deg") { w = w[0..w.len() - 3].clone() }
+    if w.is_empty() || !(w.byte(w.len() - 1) == '.' || (w.byte(w.len() - 1) >= '0' && w.byte(w.len() - 1) <= '9')) { return .None }
+    let n = std.num.parse_f64(w) ?? return .None
+    .Some((n, percent))
+}
+
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { if !w.trim().is_empty() { out.push(w.trim()) } }
+    out
+}
+
+pub fn parse(value: str) -> Result<Color, str> {
+    let bad = "Invalid color value: $value"
+    if value.starts_with("#") {
+        let rgb = hex_rgb(value[1..]) ?? return .Err(bad)
+        return .Ok(Color.Direct { rgb })
+    }
+    let low = std.text.lower(value)
+    if low.len() < 7 || !low.ends_with(")") || !(low.starts_with("oklch(") || low.starts_with("okhsl(")) { return .Err(bad) }
+    let parts = words(low[6..low.len() - 1])
+    if parts.len() != 3 { return .Err(bad) }
+    if low.starts_with("oklch(") {
+        let (l, lp) = number(parts[0], false) ?? return .Err(bad)
+        let (c, cp) = number(parts[1], false) ?? return .Err(bad)
+        let (h, hp) = number(parts[2], true) ?? return .Err(bad)
+        if cp || hp { return .Err(bad) }
+        let lightness = if lp { l / 100.0 } else { l }
+        if lightness < 0.0 || lightness > 1.0 { return .Err("l must be between 0 and 1") }
+        if c < 0.0 { return .Err("c must not be negative") }
+        return .Ok(Color.Oklch { l: lightness, c, h: turn(h) })
+    }
+    let (h, hp) = number(parts[0], true) ?? return .Err(bad)
+    let (s, sp) = number(parts[1], false) ?? return .Err(bad)
+    let (l, lp) = number(parts[2], false) ?? return .Err(bad)
+    if hp { return .Err(bad) }
+    let saturation = if sp { s / 100.0 } else { s }
+    let lightness = if lp { l / 100.0 } else { l }
+    if saturation < 0.0 || saturation > 1.0 { return .Err("s must be between 0 and 1") }
+    if lightness < 0.0 || lightness > 1.0 { return .Err("l must be between 0 and 1") }
+    .Ok(Color.Direct { rgb: okhsl(h, saturation, lightness) })
+}
+
+fn pair(n: f64) -> str {
+    let v = std.f64.round(n).to_u64()
+    let digits = "0123456789abcdef"
+    "${digits[v / 16..v / 16 + 1]}${digits[v % 16..v % 16 + 1]}"
+}
+
+pub fn hex(c: Color) -> str {
+    let v = to_rgb(c)
+    "#${pair(v.r)}${pair(v.g)}${pair(v.b)}"
+}
+
+fn closest(n: f64, count: u64, value: u64 -> f64) -> u64 {
+    let best: u64 = 0
+    for i in 1..count { if std.f64.abs(n - value(i)) < std.f64.abs(n - value(best)) { best = i } }
+    best
+}
+
+fn distance(a: Rgb, b: Rgb) -> f64 {
+    let dr = a.r - b.r
+    let dg = a.g - b.g
+    let db = a.b - b.b
+    dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114
+}
+
+fn gray(i: u64) -> f64 { (8 + i * 10).to_f64() }
+
+fn to_256(c: Rgb) -> u64 {
+    let r = closest(c.r, 6, { i => cube(i) })
+    let g = closest(c.g, 6, { i => cube(i) })
+    let b = closest(c.b, 6, { i => cube(i) })
+    let y = std.f64.round(0.299 * c.r + 0.587 * c.g + 0.114 * c.b)
+    let k = closest(y, 24, { i => gray(i) })
+    let spread = std.f64.max(c.r, std.f64.max(c.g, c.b)) - std.f64.min(c.r, std.f64.min(c.g, c.b))
+    let v = gray(k)
+    if spread < 10.0 && distance(c, Rgb { r: v, g: v, b: v }) < distance(c, Rgb { r: cube(r), g: cube(g), b: cube(b) }) { return 232 + k }
+    16 + 36 * r + 6 * g + b
+}
+
+/// The escape that selects `c`; `truecolor` false picks the nearest of 256.
+pub fn ansi(c: Color, truecolor: bool, background: bool) -> str {
+    let kind: u64 = if background { 48 } else { 38 }
+    if c is .Indexed { index } { return "\x1b[$kind;5;${index}m" }
+    let v = to_rgb(c)
+    if truecolor { return "\x1b[$kind;2;${std.f64.round(v.r).to_u64()};${std.f64.round(v.g).to_u64()};${std.f64.round(v.b).to_u64()}m" }
+    "\x1b[$kind;5;${to_256(v)}m"
+}
+
+test "colors parse, convert and map to the gamut" {
+    assert hex(parse("#abc").unwrap_or(Color.Indexed { index: 0 })) == "#aabbcc"
+    assert to_rgb(Color.Oklch { l: 0.627955, c: 0.257683, h: 29.2339 }) == Rgb { r: 255.0, g: 0.0, b: 0.0 }
+    assert to_rgb(Color.Oklch { l: 1.0, c: 0.3, h: 150.0 }) == Rgb { r: 255.0, g: 255.0, b: 255.0 }
+    assert okhsl(29.23, 1.0, 0.568) == Rgb { r: 255.0, g: 0.0, b: 0.0 }
+    assert parse("red") is .Err(_) && parse("okhsl(250 160% 55%)") is .Err(_)
+    for h in ["#4f8eb3", "#20242a", "#f8f9fa"] {
+        let v = to_okhsl(to_rgb(parse(h).unwrap_or(Color.Indexed { index: 0 })))
+        assert hex(Color.Direct { rgb: okhsl(v.h, v.s, v.l) }) == h
+    }
+}
+
+/// Blends in OKLCH; a gray takes the other color's hue.
+pub fn mix(first: Color, second: Color, amount: f64) -> Color {
+    let a = to_oklch(first)
+    let b = to_oklch(second)
+    let from = if a.c < 0.0000001 { b.h } else { a.h }
+    let to = if b.c < 0.0000001 { from } else { b.h }
+    let delta = turn(to - from + 180.0) - 180.0
+    Color.Oklch { l: a.l + (b.l - a.l) * amount, c: a.c + (b.c - a.c) * amount, h: turn(from + delta * amount) }
+}
+
+/// `text` in colors and attributes, closed in reverse order.
+pub fn style(text: str, truecolor: bool, fg: Option<Color>, bg: Option<Color> = Option.None, bold: bool = false, italic: bool = false) -> str {
+    let open = ""
+    let close = ""
+    if fg is .Some(c) { open.push(ansi(c, truecolor, false)); close = "\x1b[39m" }
+    if bg is .Some(c) { open.push(ansi(c, truecolor, true)); close = "\x1b[49m$close" }
+    if bold { open.push("\x1b[1m"); close = "\x1b[22m$close" }
+    if italic { open.push("\x1b[3m"); close = "\x1b[23m$close" }
+    "$open$text$close"
+}

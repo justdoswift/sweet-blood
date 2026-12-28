@@ -1,0 +1,312 @@
+namespace pi
+
+pub const VERSION: str = "0.1.5-alpha";
+
+const HELP: str = "Usage: pi-blood --mode rpc [options]\n";
+
+/// Whether this start may load extensions.
+fn extends(a: pi.args.Args, dir: str, work: str, set: pi.settings.Settings) -> bool needs { pi.World, std.tasks.Tasks } {
+    !a.no_extensions && (a.extensions.len() > 0 || (std.sys.Fs.exists("$dir/extensions") ?? false) || (std.sys.Fs.exists("$work/.pi-blood/extensions") ?? false) || !set.value(["extensions"]).is_null() || !set.value(["packages"]).is_null())
+}
+
+fn usage(a: pi.args.Args) -> str {
+    for d in a.diagnostics { if d.kind == "error" { return d.message.clone() } }
+    if a.unknown.len() > 0 { return "Unknown option: --${a.unknown[0].0}" }
+    if a.name is .Some(n) { if pi.args.session_name(n).is_none() { return "--name requires a non-empty value" } }
+    if a.mode == "rpc" && a.files.len() > 0 { return "@file arguments are not supported in RPC mode" }
+    let with: Vec<str> = []
+    if !a.session.is_empty() { with.push("--session") }
+    if a.cont { with.push("--continue") }
+    if a.resume { with.push("--resume") }
+    if a.no_session { with.push("--no-session") }
+    if !a.fork_of.is_empty() && with.len() > 0 { return "--fork cannot be combined with ${std.text.join(with, ", ")}" }
+    if !a.session_id.is_empty() {
+        let other: Vec<str> = []
+        for f in with { if f != "--no-session" { other.push(f.clone()) } }
+        if other.len() > 0 { return "--session-id cannot be combined with ${std.text.join(other, ", ")}" }
+    }
+    ""
+}
+
+fn refuse(text: str) -> u8 needs { World, std.tasks.Tasks } {
+    std.sys.Stdio.eprintln("pi-blood: $text")
+    1
+}
+
+/// `text`, or the contents of the file it names.
+fn text_or_file(text: str) -> str needs { World, std.tasks.Tasks } {
+    if text.is_empty() || text.contains("\n") { return text.clone() }
+    std.sys.Fs.read_text(text) ?? text.clone()
+}
+
+/// The working directory, by the name the user reached it by when the shell knows one.
+fn here() -> str needs { World } { match working_dir() { .Ok(path) => path.clone(), .Err(_) => "." } }
+
+fn working_dir() -> Result<str, str> needs { World } {
+    let named = std.sys.Env.var("PWD") ?? ""
+    let found = try std.sys.Fs.resolve(".")
+    let real = match found { .Ok(path) => path.clone(), .Err(e) => return .Err(lost(e.kind)) }
+    .Ok(if !named.is_empty() && (std.sys.Fs.resolve(named) ?? "") == real { named } else { real })
+}
+
+/// Why the working directory cannot be named.
+fn lost(kind: std.sys.IoKind) -> str {
+    if kind is .NotFound { "The current working directory no longer exists. Change to an existing directory and try again." }
+    else if kind is .Denied { "The current working directory cannot be read: permission denied (EACCES)." }
+    else { "The current working directory cannot be read." }
+}
+
+/// Opens the session the options ask for, or an error text. `dir` holds this project's sessions.
+fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str, mut notes: Vec<str>) -> Result<pi.session.Session, str> needs { World, std.tasks.Tasks } {
+    let id = a.session_id.clone()
+    let saved_in = if a.no_session { "" } else { dir.clone() }
+    if !id.is_empty() && !pi.session.valid_id(id) { return .Err("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character") }
+    let ours = if a.session_dir.is_empty() { "" } else { cwd.clone() }
+    let taken = if id.is_empty() || a.no_session { "" } else { pi.session.by_id(dir, ours, id) }
+    let want = if a.fork_of.is_empty() { a.session.clone() } else { a.fork_of.clone() }
+    if !a.fork_of.is_empty() && !taken.is_empty() { return .Err("Session already exists with id '$id'") }
+    if !want.is_empty() {
+        let path = pi.session.locate(dir, root, want)
+        if path.is_empty() { return .Err("no session matches $want") }
+        let .Some(s) = pi.session.Session.open(path) else {
+            return .Err(if (try std.sys.Fs.stat(path)) is .Ok(_) { pi.session.refusal(path) } else { "no session matches $want" })
+        }
+        return .Ok(if a.fork_of.is_empty() { s } else { s.copy_to(saved_in, cwd, id) })
+    }
+    if a.cont {
+        let path = pi.session.most_recent(dir, ours)
+        if !path.is_empty() { if pi.session.Session.open(path) is .Some(s) { return .Ok(s.clone()) } }
+    }
+    if !id.is_empty() && !a.no_session {
+        if !taken.is_empty() { if pi.session.Session.open(taken) is .Some(s) { return .Ok(s.clone()) } }
+        notes.push("Warning: No project session found with id '$id'; creating a new session with that id.")
+    }
+    .Ok(pi.session.Session.new(saved_in, cwd, id, ""))
+}
+
+/// Takes over the settings an agent reads again on every reload.
+pub fn configure(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    let set = pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted)
+    a.host.default_tools = set.default_tools()
+    a.host.only_scripts = set.only_scripts
+    a.host.inline_budget = set.inline_budget
+    a.configure(set)
+    a.block_images = set.block_images()
+    a.host.shrink = set.auto_resize_images()
+    a.host.shell = set.shell_path(a.host.home) ?? "/bin/bash"
+    a.host.shell_prefix = set.shell_command_prefix() ?? ""
+    a.host.limits = pi.images.Limits.read(a.model.resize())
+}
+
+/// Applies `--tools`, `--exclude-tools`, `--no-tools` and `--no-builtin-tools`.
+pub fn choose_tools(mut host: pi.host.Host, a: pi.args.Args) {
+    let named = a.tools.is_some()
+    let listed = a.tools ?? []
+    let changes = listed.len() > 0 && (listed[0].starts_with("+") || listed[0].starts_with("-"))
+    host.only = if changes { [] } else { listed.clone() }
+    if changes && a.no_tools {
+        for c in listed { if c.starts_with("+") { host.only.push(c[1..].clone()) } }
+        if host.only.len() == 0 { host.only = ["-", "mcp__-"] }
+    }
+    if host.only.len() == 0 && !changes && (named || a.no_tools) { host.only = ["-", "mcp__-"] }
+    host.without = a.exclude.clone()
+    if changes {
+        host.tool_changes = listed.clone()
+        for c in listed { if c.starts_with("-") { host.without.push(c[1..].clone()) } }
+    }
+    host.no_builtin = a.no_builtin && !a.no_tools
+}
+
+const NO_MODEL: str = "no API key found. Set DEEPSEEK_API_KEY.";
+
+/// Whether requests to `m` are sure to be refused for want of a key.
+fn keyless(models: pi.model.Registry, m: pi.model.Model) -> bool needs { pi.World, std.tasks.Tasks } {
+    !m.is_none() && pi.provider.unsigned(models, m) && m.api != pi.virtual_models.API
+}
+
+fn no_key(dir: str, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let _ = dir
+    "no API key for $provider. Set DEEPSEEK_API_KEY."
+}
+
+pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let orders = std.sync.Channel.new<pi.mcp.Order>(0)
+    let listener = orders.sink()
+    let ran: Result<u8, std.sys.IoError> = .Ok(0)
+    let board = std.sync.Shared.new_mutex(pi.subagent.Board {})
+    let bell = std.sync.Channel.new<u8>(1)
+    let ringer = bell.sink()
+    scope {
+        let hub = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if std.tasks.Tasks.width() >= 4 { hub.push_linear(fork { pi.mcp.hub(orders) }) }
+        let supervisor = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if std.tasks.Tasks.width() >= 4 && !pi.subagent.is_child() {
+            supervisor.push_linear(fork { pi.subagent.supervise(board.share(), bell) })
+        }
+        ran = try launch(args, listener, board, ringer, !supervisor.is_empty_linear())
+        std.sync.Shared.with_mutex(board, { mut b => b.closed = true })
+        let _ = ringer.try_send(1)
+        supervisor.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        std.sync.Channel.close(orders)
+        hub.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Sink.release(move ringer)
+    std.sync.Channel.release(move bell)
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Sink.release(move listener)
+    pi.mcp.close_hub(move orders)
+    match ran { .Ok(code) => code, .Err(e) => fail e.clone() }
+}
+
+fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, ringer: std.sync.Sink<u8>, served: bool) -> u8 needs { World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let run_key = pi.subagent.take_run_key()
+    pi.proxy.mark_agent()
+    let split = pi.args.take_agent_dir(args)
+    let (argv, named_dir) = match split { .Ok(found) => found, .Err(text) => return refuse(text) }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let cwd = match working_dir() { .Ok(path) => path.clone(), .Err(why) => return refuse(why) }
+    let dir = if named_dir is .Some(d) { pi.tools.resolve(d, cwd, home) } else { std.sys.Env.var("PI_BLOOD_DIR") ?? "$home/.pi-blood" }
+    if named_dir is .Some(_) { pi.proxy.set_agent_dir(dir) }
+    for name in ["sessions", "subagents"] { pi.close_folder("$dir/$name") }
+    let http_proxy = pi.settings.Settings.load(dir).scoped("global", ["httpProxy"]).as_str() ?? ""
+    pi.proxy.apply_setting(http_proxy)
+    pi.proxy.Names.set(pi.proxy.read(http_proxy))
+    let a = pi.args.parse(argv)
+    if a.api_key.is_empty() { a.api_key = run_key }
+    if a.version { std.sys.Stdio.write_out("$VERSION\n")?; return 0 }
+    if a.help { std.sys.Stdio.write_out(HELP)?; return 0 }
+    for d in a.diagnostics { if d.kind == "warning" { std.sys.Stdio.eprintln("Warning: ${d.message}") } }
+    let wrong = usage(a)
+    if !wrong.is_empty() { return refuse(wrong) }
+    if a.mode != "rpc" { return refuse("only --mode rpc is supported") }
+    let models = if a.offline { pi.model.Registry.offline(dir) } else { pi.model.Registry.start(dir) }
+    models.override_key = a.api_key.clone()
+    let warned = models.problems.clone()
+    for p in warned { std.sys.Stdio.eprintln("Warning: ${p}") }
+    let decided = pi.trust.decide(dir, cwd, home, a.trust, pi.settings.Settings.load(dir).default_trust())
+    let trusted = decided ?? false
+    let set = pi.settings.Settings.open(dir, cwd, trusted)
+    let warnings = set.drain_warnings()
+    let custom = if !a.session_dir.is_empty() { a.session_dir.clone() } else { std.sys.Env.var("PI_BLOOD_SESSION_DIR") ?? "" }
+    if custom.is_empty() { custom = set.session_dir(home) ?? "" }
+    a.session_dir = custom
+    let root = if a.session_dir.is_empty() { "$dir/sessions" } else { pi.tools.resolve(a.session_dir, cwd, home) }
+    let here_dir = if a.session_dir.is_empty() { pi.session.dir_for(root, cwd) } else { root.clone() }
+    let notes: Vec<str> = []
+    let opened = open_session(a, here_dir, root, cwd, mut notes)
+    let session = match opened { .Ok(s) => s, .Err(text) => return refuse(text) }
+    for n in notes { std.sys.Stdio.eprintln(n) }
+    if a.name is .Some(n) { let _ = session.set_name(n.trim()) }
+    let work = if !session.cwd.is_empty() && (std.sys.Fs.exists(session.cwd) ?? false) { session.cwd.clone() } else { cwd.clone() }
+    let past = session.context()
+    let unlisted: Vec<str> = []
+    if !a.offline && a.model.is_empty() { unlisted = models.discover([(past.provider.clone(), past.model.clone()), (set.provider.clone(), set.model.clone())]) }
+    let all = models.all()
+    let ready = models.usable(all)
+    let cli = pi.resolve.cli(a.provider, a.model, a.thinking, !a.api_key.is_empty(), all, ready)
+    let late = extends(a, dir, work, set)
+    if !cli.error.is_empty() && !late { return refuse(cli.error) }
+    if !cli.warning.is_empty() { std.sys.Stdio.eprintln("Warning: ${cli.warning}") }
+    let available = all.clone()
+    available.retain({ m => ready.contains(m.provider) })
+    let patterns = a.models ?? set.enabled_models()
+    let scope = pi.resolve.scope(patterns, available)
+    for w in scope.warnings { std.sys.Stdio.eprintln("Warning: ${w.message}") }
+    let first_choice = pi.resolve.initial(pi.resolve.Start {
+        scoped: scope.models.clone(), continuing: !past.model.is_empty(), session_provider: past.provider.clone(), session_id: past.model.clone(),
+        saved_provider: set.provider.clone(), saved_id: set.model.clone(), thinking: set.thinking.clone(), per_model: set.model_levels(),
+    }, all, available)
+    if cli.model is .None && !first_choice.message.is_empty() { std.sys.Stdio.eprintln("Warning: ${first_choice.message}") }
+    let picked = if cli.model is .Some(m) { Option<pi.model.Model>.Some(m.clone()) } else if first_choice.defaulted {
+        let (found, why) = models.first_told()
+        if !why.is_empty() { unlisted.push(why) }
+        found
+    } else { first_choice.model.clone() }
+    if !unlisted.is_empty() { warnings.push(std.text.join(unlisted, " ")) }
+    if pi.session.missing_cwd(session, cwd) is .Some(why) { return refuse(why) }
+    let model = match picked {
+        .Some(m) => m,
+        .None if late => pi.model.none(),
+        .None => return refuse(NO_MODEL),
+    }
+    models.override_provider = model.provider.clone()
+    if !late && keyless(models, model) { return refuse(no_key(dir, model.provider)) }
+    let level = if !a.thinking.is_empty() { a.thinking.clone() } else if !cli.level.is_empty() { cli.level.clone() } else if past.thought { past.thinking.clone() } else { "" }
+    if level.is_empty() { level = if cli.model is .None { first_choice.level.clone() } else { set.thinking_for(model.provider, model.id) } }
+    if level.is_empty() { level = "medium" }
+
+    let host = pi.host.Host.new(work, home, dir)
+    let allowed = if work == cwd { decided } else { pi.trust.decide(dir, work, home, a.trust, set.default_trust()) }
+    host.trusted = allowed ?? false
+    host.titles = a.codemode_titles
+    host.ask_trust = allowed.is_none()
+    for p in a.extensions { if !p.starts_with("builtin:") { host.extra_extensions.push(pi.tools.resolve(p, cwd, home)) } }
+    host.listener.push_linear(listener.share())
+    if served { host.agents.push_linear(board.share()); host.bells.push_linear(ringer.share()) }
+    choose_tools(mut host, a)
+    let agent = pi.agent.Agent.new(move host, models, model, model.clamp(level), session)
+    agent.wanted = pi.context.Wanted { files: !a.no_context, offline: a.offline, system: a.system_prompt.clone(), appends: a.append.clone(), flags: pi.pkg.Flags {
+        extensions: a.extensions.clone(), skills: a.skills.clone(), templates: a.templates.clone(), themes: a.themes.clone(),
+        no_extensions: a.no_extensions, no_skills: a.no_skills, no_templates: a.no_templates, no_themes: a.no_themes,
+    } }
+    agent.custom = text_or_file(a.system_prompt)
+    let appended: Vec<str> = []
+    for text in a.append { appended.push(text_or_file(text)) }
+    agent.pinned = cli.model.is_some()
+    agent.scope_saved = a.models.is_none()
+    agent.scope = a.models ?? set.enabled_models()
+    for w in scope.warnings { agent.scope_told.push(w.message.clone()) }
+    for w in warnings { agent.scope_told.push(w.clone()) }
+    agent.appended = std.text.join(appended, "\n\n")
+    agent.mcp = !a.no_mcp
+    agent.start_mode = a.start_mode.clone()
+    agent.extensions = !a.no_extensions
+    agent.sessions = pi.session.follow(here_dir, cwd, work)
+    agent.all_sessions = root.clone()
+    defer agent.close()
+    agent.replay()
+    agent.ui_mode = "rpc"
+    agent.defer_start = true
+    agent.reload()
+    if late { agent.extension_actions() }
+    if late {
+        let all = agent.models.all()
+        let ready = agent.models.usable(all)
+        let asked = pi.resolve.cli(a.provider, a.model, a.thinking, !a.api_key.is_empty(), all, ready)
+        if !asked.error.is_empty() { return refuse(asked.error) }
+        if (agent.models.registered.len() > 0 || agent.models.virtuals.len() > 0) && (asked.model is .Some(_) || first_choice.defaulted) {
+            let usable = all.clone()
+            usable.retain({ m => ready.contains(m.provider) })
+            let recommended = agent.extension_recommendations()
+            let found = if asked.model is .Some(m) { Option<pi.model.Model>.Some(m.clone()) } else { pi.resolve.initial(pi.resolve.Start { recommended, per_model: set.model_levels() }, all, usable).model }
+            if found is .Some(m) {
+                model = m.clone()
+                agent.pinned = asked.model is .Some(_)
+                agent.models.override_provider = model.provider.clone()
+                agent.thinking = model.clamp(level.clone())
+                agent.model = model.clone()
+            }
+        }
+        if model.is_none() { return refuse(NO_MODEL) }
+        if keyless(agent.models, model) { return refuse(no_key(dir, model.provider)) }
+    }
+    if !model.is_none() && (past.model != model.id || past.provider != model.provider) { agent.set_model(model) }
+    if !past.thought || past.thinking != agent.thinking { let l = agent.thinking.clone(); agent.set_thinking(l) }
+    for w in warnings { agent.host.notes.push("Warning: ${w}") }
+    agent.begin_mode()
+    if decided.is_none() && agent.host.ask_trust { agent.host.notes.push("This project has its own settings or resources, which are not loaded. --approve loads them.") }
+    return pi.rpc.serve(mut agent)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { World } {
+        let ran = try start(std.os.args())
+        match ran {
+            .Ok(code) => code,
+            .Err(e) => {
+                let home = std.sys.Env.var("HOME") ?? "/"
+                pi.shutdown.crashed(std.sys.Env.var("PI_BLOOD_DIR") ?? "$home/.pi-blood", e, "", here())
+            }
+        }
+    }
+}

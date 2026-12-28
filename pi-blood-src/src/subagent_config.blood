@@ -1,0 +1,62 @@
+/// `subagents-config.json` in pi-blood's directory (`autoLimit`, `widgetCollapsed`), and `/subagents`.
+namespace pi.subagent
+
+pub fn config_path(dir: str) -> str { "$dir/subagents-config.json" }
+
+/// The file as a JSON object; a missing or unreadable one is empty, so a typo cannot break delegation.
+pub fn read_config(dir: str) -> std.json.Value needs { pi.Crew } {
+    let text: str = std.sys.Fs.read_text(config_path(dir)) ?? ""
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Ok(v) { if v is .Object { .. } { return v.clone() } }
+    std.json.Value.parse("{}") ?? std.json.Value.Null
+}
+
+/// Sets one key, keeping the others. `value` is JSON text.
+pub fn write_config(dir: str, name: str, value: str) needs { pi.Crew } {
+    let fields: Vec<str> = []
+    if read_config(dir) is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != name { fields.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    }
+    fields.push("${pi.tool.quoted(name)}:$value")
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic(config_path(dir), std.bytes.of_str("{${std.text.join(fields, ",")}}\n").view_of())
+}
+
+pub const OFF: str = "Subagents are off: they are reached from codemode scripts only, and codemode is off.";
+
+/// `/subagents`, `/subagents auto-limit [on|off]` and `/subagents toggle`; the terminal takes `peek` itself.
+pub fn command(mut a: pi.agent.Agent, args: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if !available(a.host) { return "Subagents are not available here." }
+    if !a.host.codemode || a.host.ext.inactive.contains("codemode") { return OFF }
+    let words = std.text.lower(args.trim()).split(" ")
+    let dir = a.host.dir.clone()
+    if words[0] == "auto-limit" {
+        let value: str = if words.len() > 1 { words[1].clone() } else { "" }
+        if value == "on" || value == "off" {
+            let on = value == "on"
+            write_config(dir, "autoLimit", "$on")
+            std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.auto_limit = on })
+            return "auto-limit $value — ${if on { "tasks without an explicit maxRuntimeMs get the 1 h default ceiling" } else { "raised 6 h ceiling applies (no 1 h cap)" }}."
+        }
+        let on: bool = std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.auto_limit })
+        return "auto-limit is ${if on { "on (1 h default ceiling)" } else { "off (6 h ceiling)" }} — use `/subagents auto-limit on|off`."
+    }
+    if words[0] == "toggle" {
+        let collapsed = !pi.tool.flag_at(read_config(dir), "widgetCollapsed", false)
+        write_config(dir, "widgetCollapsed", "$collapsed")
+        return "Subagents widget ${if collapsed { "collapsed" } else { "expanded" }}."
+    }
+    follow_session(mut a)
+    let runs: Vec<Run> = std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.listed() })
+    runs_text(runs, pi.now_ms())
+}
+
+pub fn runs_text(runs: Vec<Run>, now: u64) -> str {
+    if runs.is_empty() { return "No subagent runs in this session." }
+    let lines: Vec<str> = []
+    for i in 0..std.num.min<u64>(runs.len(), 10) {
+        for l in compact_lines(runs[i], now) { lines.push(l.clone()) }
+        lines.push("")
+    }
+    std.text.join(lines, "\n").trim_end().clone()
+}

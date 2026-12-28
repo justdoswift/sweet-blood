@@ -1,0 +1,271 @@
+namespace pi.mcp
+
+/// The servers of the `mcp.json` files read so far, and what is wrong with them.
+pub struct Loaded { servers: Vec<Config>, problems: Vec<str>, auto_codemode: bool = true }
+
+const OVERRIDE_KEYS: str = "enabled exposure toolExposure";
+const EXPOSURES: str = "\"codemode\", \"deferred\", \"direct\", \"hidden\"";
+
+fn has_key(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+/// Whether an entry only adjusts a server defined elsewhere.
+pub fn is_override(v: std.json.Value) -> bool { !has_key(v, "command") && !has_key(v, "url") && !has_key(v, "type") }
+
+fn kind_is(v: std.json.Value, key: str, kind: std.json.Kind) -> bool {
+    let .Some(x) = v.get_view(key) else { return true }
+    x.kind() == kind
+}
+
+fn text_map(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return true }
+    let .Object { values, .. } = x else { return false }
+    for i in 0..values.len() { if !values[i].is_str() { return false } }
+    true
+}
+
+fn text_list(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return true }
+    if !x.is_array() { return false }
+    for i in 0..x.len() { if x.at_view(i) is .Some(s) { if !s.is_str() { return false } } }
+    true
+}
+
+/// The host of an `http` or `https` url, "" for anything else.
+fn host_of(url: str) -> str {
+    let low = std.text.lower(url)
+    let skip = if low.starts_with("https://") { 8u64 } else if low.starts_with("http://") { 7u64 } else { return "" }
+    let end = skip
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let authority = url[skip..end].clone()
+    if authority.contains(" ") { return "" }
+    let user = authority.find("@") ?? authority.len()
+    if user < authority.len() { authority = authority[user + 1..].clone() }
+    if authority.starts_with("[") {
+        let shut = authority.find("]") ?? return ""
+        return authority[0..shut + 1].clone()
+    }
+    let cut = authority.find(":") ?? authority.len()
+    std.text.lower(authority[0..cut])
+}
+
+fn is_loopback(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" }
+
+/// The port written in an http url, 0 without one, and its path.
+fn port_and_path(url: str) -> (u64, str) {
+    let from = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let authority = url[from..end].clone()
+    let shut = authority.find("]") ?? 0
+    let port: u64 = 0
+    let colon = authority.find_from(":", shut) ?? authority.len()
+    if colon < authority.len() { port = std.num.parse_u64(authority[colon + 1..].clone()) ?? 0 }
+    (port, if end == url.len() { "/" } else { url[end..].clone() })
+}
+
+/// Whether pi's client metadata documents list a redirect URI for this callback url.
+pub fn document_lists(callback: str) -> bool {
+    if callback.is_empty() { return true }
+    let (_, path) = port_and_path(callback)
+    host_of(callback) != "[::1]" && path == "/callback"
+}
+
+fn check_oauth(o: std.json.Value) -> str {
+    if !o.is_object() { return "oauth must be an object" }
+    if !kind_is(o, "clientId", std.json.Kind.Str) { return "oauth.clientId must be a string" }
+    if !kind_is(o, "clientSecret", std.json.Kind.Str) { return "oauth.clientSecret must be a string" }
+    let port: u64 = 0
+    if o.get_view("callbackPort") is .Some(x) {
+        port = x.as_u64() ?? 0
+        if port < 1 || port > 65535 { return "oauth.callbackPort must be a port number" }
+    }
+    let callback = pi.tool.text_at(o, "callbackUrl")
+    if has_key(o, "callbackUrl") {
+        let plain = std.text.lower(callback).starts_with("http://") && is_loopback(host_of(callback)) && !callback.contains("?") && !callback.contains("#")
+        if !plain { return "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment" }
+        let (named, _) = port_and_path(callback)
+        if named > 0 && port > 0 && named != port { return "oauth.callbackUrl and oauth.callbackPort name different ports" }
+    }
+    if !kind_is(o, "scope", std.json.Kind.Str) { return "oauth.scope must be a string" }
+    if has_key(o, "clientName") && pi.tool.text_at(o, "clientName").trim().is_empty() { return "oauth.clientName must be a non-empty string" }
+    let registration = pi.tool.text_at(o, "clientRegistration")
+    if has_key(o, "clientRegistration") && registration != "auto" && registration != "dcr" {
+        if registration != "cimd" { return "oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"" }
+        if has_key(o, "clientId") || has_key(o, "clientName") { return "oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName" }
+        if !document_lists(callback) { return "oauth.clientRegistration \"cimd\" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback" }
+    }
+    if has_key(o, "authServerMetadataUrl") {
+        let url = pi.tool.text_at(o, "authServerMetadataUrl")
+        let host = host_of(url)
+        let safe = !host.is_empty() && (std.text.lower(url).starts_with("https://") || is_loopback(host))
+        if !safe { return "oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]" }
+    }
+    ""
+}
+
+fn check_exposures(s: std.json.Value) -> str {
+    if s.get_view("exposure") is .Some(x) {
+        if pi.tool.Reach.parse(x.as_str() ?? "") is .None { return "exposure must be one of $EXPOSURES" }
+    }
+    let .Some(all) = s.get_view("toolExposure") else { return "" }
+    let .Object { keys, values } = all else { return "toolExposure must map tool names to exposures" }
+    for i in 0..values.len() {
+        if pi.tool.Reach.parse(values[i].as_str() ?? "") is .None { return "toolExposure \"${keys[i]}\" must be one of $EXPOSURES" }
+    }
+    ""
+}
+
+fn check_fields(s: std.json.Value) -> str {
+    if !kind_is(s, "enabled", std.json.Kind.Bool) { return "enabled must be a boolean" }
+    let protocol = pi.tool.text_at(s, "protocol")
+    if has_key(s, "protocol") && protocol != "auto" && protocol != STATELESS { return "protocol must be \"auto\" or \"$STATELESS\"" }
+    if !kind_is(s, "description", std.json.Kind.Str) { return "description must be a string" }
+    if s.get_view("timeout") is .Some(t) {
+        if (t.as_f64() ?? 0.0) <= 0.0 { return "timeout must be a positive number of seconds" }
+    }
+    ""
+}
+
+/// "stdio" or "http", "" for an entry that names no transport.
+fn transport_of(s: std.json.Value) -> str {
+    let kind = pi.tool.text_at(s, "type")
+    let has_url = if s.get_view("url") is .Some(u) { u.is_str() } else { false }
+    let has_command = if s.get_view("command") is .Some(c) { c.is_str() } else { false }
+    if has_url && (!has_key(s, "type") || kind == "http" || kind == "streamable-http") { return "http" }
+    if has_command && (!has_key(s, "type") || kind == "stdio") { return "stdio" }
+    ""
+}
+
+/// What is wrong with one entry of `mcpServers`, or "".
+pub fn check_server(name: str, s: std.json.Value) -> str {
+    if !valid_name(name) { return "invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")" }
+    if !s.is_object() { return "server \"$name\" must be an object" }
+    let problem = check_fields(s)
+    if !problem.is_empty() { return "server \"$name\": $problem" }
+    if pi.tool.text_at(s, "type") == "sse" { return "server \"$name\": legacy SSE transport is not supported; use the streamable HTTP URL" }
+    let transport = transport_of(s)
+    if transport.is_empty() { return "server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)" }
+    let url = pi.tool.text_at(s, "url")
+    if transport == "http" {
+        if host_of(url).is_empty() { problem = "url must be an http or https URL" }
+        else if !text_map(s, "headers") { problem = "headers must map names to strings" }
+        else if s.get_view("oauth") is .Some(o) { problem = check_oauth(o.to_owned()) }
+    } else if !text_list(s, "args") { problem = "args must be an array of strings" }
+    else if !text_map(s, "env") { problem = "env must map names to strings" }
+    else if !kind_is(s, "cwd", std.json.Kind.Str) { problem = "cwd must be a string" }
+    if problem.is_empty() { problem = check_exposures(s) }
+    if problem.is_empty() && transport == "http" && s.get_view("auth") is .Some(a) {
+        let host = host_of(url)
+        if pi.tool.text_at(a, "provider").is_empty() { problem = "auth.provider must be a provider name" }
+        else if !std.text.lower(url).starts_with("https://") && !is_loopback(host) { problem = "auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]" }
+    }
+    if problem.is_empty() { "" } else { "server \"$name\": $problem" }
+}
+
+fn put_reach(mut c: Config, s: std.json.Value) {
+    c.enabled = pi.tool.flag_at(s, "enabled", c.enabled)
+    if pi.tool.Reach.parse(pi.tool.text_at(s, "exposure")) is .Some(r) { c.reach = r }
+    if s.get_view("toolExposure") is .None { return }
+    c.tool_reach.clear()
+    for (pattern, name) in pairs_at(s, "toolExposure") {
+        if pi.tool.Reach.parse(name) is .Some(r) { c.tool_reach.push((pattern.clone(), r)) }
+    }
+}
+
+/// A checked entry as a config.
+fn entry(name: str, file: str, s: std.json.Value) -> Config {
+    let http = transport_of(s) == "http"
+    let ms: u64 = 60000
+    if s.get_view("timeout") is .Some(t) { ms = std.num.max<u64>(1, ((t.as_f64() ?? 60.0) * 1000.0).to_u64()) }
+    let c = Config {
+        name: name.clone(), file: file.clone(), about: pi.tool.text_at(s, "description"),
+        timeout_ms: ms, stateless: pi.tool.text_at(s, "protocol") == STATELESS,
+    }
+    if http {
+        c.url = pi.tool.text_at(s, "url")
+        c.headers = pairs_at(s, "headers")
+        if s.get_view("auth") is .Some(a) { c.auth_provider = pi.tool.text_at(a, "provider") }
+        if s.get_view("oauth") is .Some(o) {
+            c.client_id = pi.tool.text_at(o, "clientId")
+            c.client_secret = pi.tool.text_at(o, "clientSecret")
+            c.client_name = pi.tool.text_at(o, "clientName")
+            c.callback_port = std.num.min<u64>(pi.tool.count_at(o, "callbackPort", 0), 65535).to_u16()
+            c.callback_url = pi.tool.text_at(o, "callbackUrl")
+            c.registration = pi.tool.text_at(o, "clientRegistration")
+            c.scope = pi.tool.text_at(o, "scope")
+            c.metadata_url = pi.tool.text_at(o, "authServerMetadataUrl")
+        }
+    } else {
+        c.command = pi.tool.text_at(s, "command")
+        c.args = pi.tool.strings_at(s, "args")
+        c.env = pairs_at(s, "env")
+        c.cwd = pi.tool.text_at(s, "cwd")
+    }
+    put_reach(mut c, s)
+    c
+}
+
+/// Adds the servers of one `mcp.json` to `into`. A project file replaces global entries of the same
+/// name; its entries naming no transport only change `enabled` and the exposure of a global server.
+pub fn load(text: str, file: str, project: bool, mut into: Loaded) {
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    let v = std.json.Value.parse(body) ?? { into.problems.push("$file: not valid JSON"); return }
+    let servers = v.get_view("mcpServers")
+    let shaped = if servers is .Some(x) { x.is_object() } else { true }
+    if !v.is_object() || !shaped { into.problems.push("$file: expected an object with an \"mcpServers\" object"); return }
+    if v.get_view("autoEnableCodemode") is .Some(x) {
+        if x.as_bool() is .Some(b) { into.auto_codemode = b } else { into.problems.push("$file: autoEnableCodemode must be a boolean") }
+    }
+    let .Some(.Object { keys, values }) = v.get_view("mcpServers") else { return }
+    for i in 0..values.len() {
+        let name = keys[i].clone()
+        let s = values[i].clone()
+        if project && s.is_object() && is_override(s) {
+            override_entry(name, s, file, mut into)
+            continue
+        }
+        let problem = check_server(name, s)
+        if !problem.is_empty() { into.problems.push("$file: $problem"); continue }
+        let c = entry(name, file, s)
+        c.project = project
+        // Names that differ only in `-` and `_` would share a namespace.
+        let clash = ""
+        for other in into.servers { if other.name != name && namespace_of(other.name) == namespace_of(name) { clash = other.name.clone() } }
+        if !clash.is_empty() { into.problems.push("$file: server \"$name\" conflicts with \"$clash\""); continue }
+        if project && !c.auth_provider.is_empty() { into.problems.push("$file: server \"$name\": auth is only allowed in the global mcp.json"); continue }
+        match into.servers.find_index({ o => o.name == name }) {
+            .Some(k) => into.servers[k] = move c,
+            .None => into.servers.push(move c),
+        }
+    }
+}
+
+fn override_entry(name: str, s: std.json.Value, file: str, mut into: Loaded) {
+    let .Some(k) = into.servers.find_index({ o => o.name == name }) else {
+        into.problems.push("$file: server \"$name\" needs \"command\" or \"url\", or a global server to override")
+        return
+    }
+    let .Object { keys, .. } = s else { return }
+    for i in 0..keys.len() {
+        if !" $OVERRIDE_KEYS ".contains(" ${keys[i]} ") {
+            into.problems.push("$file: server \"$name\": an override can only set enabled, exposure, toolExposure")
+            return
+        }
+    }
+    let problem = check_fields(s)
+    if problem.is_empty() { problem = check_exposures(s) }
+    if !problem.is_empty() { into.problems.push("$file: server \"$name\": $problem"); return }
+    put_reach(mut into.servers[k], s)
+    into.servers[k].override_file = file.clone()
+}
+
+/// Saves `enabled` or `exposure` of a server. The defaults remove the member, except in an override,
+/// which needs them to replace the global server's. Returns "" or what went wrong.
+pub fn update(file: str, name: str, key: str, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "{}") ?? return "$file is not valid JSON; fix it first"
+    let entry: Option<std.json.Value> = .None
+    if v.get_view("mcpServers") is .Some(all) { if all.get_view(name) is .Some(x) { entry = .Some(x.to_owned()) } }
+    let found = entry ?? return "$file does not define MCP server \"$name\""
+    let written = if key == "enabled" { value.clone() } else { pi.tool.quoted(value) }
+    let standard = (key == "enabled" && value == "true") || (key == "exposure" && value == "codemode")
+    pi.settings.put(file, ["mcpServers", name.clone(), key.clone()], if standard && !is_override(found) { "" } else { written })
+}

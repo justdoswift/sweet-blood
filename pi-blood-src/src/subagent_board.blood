@@ -1,0 +1,427 @@
+/// The state the leader's tools and the supervisor share: the runs, what waits to be told to the leader, and the
+/// lines for the children. Nothing here touches a process or a file, so tests drive it directly.
+namespace pi.subagent
+
+/// A question of a child that waits for its answer.
+pub struct Ask { run: str, task: str, id: str, at_ms: u64 }
+
+/// A message the leader has not been told yet. `kind` is update, final or terminal; `steer` ones do not wait for
+/// the leader to finish.
+pub struct Notice { run: str, tasks: Vec<str>, kind: str, body: str, steer: bool = false }
+
+/// A child message kept for the `await_subagent` that waits on its run.
+pub struct Parked { kind: str, task: str, agent: str, text: str, last: bool = false }
+
+pub struct Waiter { run: str, msgs: Vec<Parked> = [] }
+
+pub struct Mail { to: str, from: str, text: str }
+
+const PARKED_CAP: u64 = 24;
+
+pub struct Board {
+    runs: Vec<Run> = [],
+    notices: Vec<Notice> = [],
+    /// Updates already sent, so an identical one is not sent again in the same attempt.
+    seen: Vec<(str, str)> = [],
+    /// Task key and outcome: rendered by an await or `subagent_result`, and reported by a task notice.
+    covered: Vec<(str, str)> = [],
+    told: Vec<(str, str)> = [],
+    waiting: Vec<Waiter> = [],
+    mail: Vec<Mail> = [],
+    asks: Vec<Ask> = [],
+    /// Task key and line for the child's stdin.
+    send: Vec<(str, str)> = [],
+    /// How to start a child.
+    env: Env = Env {},
+    auto_limit: bool = false,
+    closed: bool = false,
+    /// The runs changed since they were last saved.
+    dirty: bool = false,
+    /// A supervisor serves this board.
+    served: bool = false,
+}
+
+/// What a child process is started with.
+pub struct Env {
+    exe: str = "",
+    dir: str = "",
+    session_file: str = "",
+    trusted: bool = false,
+    titles: bool = false,
+    /// The run's `--api-key` and the provider it is for.
+    run_key: str = "",
+    key_provider: str = "",
+    /// The environment of a child, as `name=value`.
+    vars: Vec<str> = [],
+}
+
+pub fn key(run: str, task: str) -> str { "$run:$task" }
+
+pub fn Board.run_at(b: Board, run: str) -> Option<u64> { b.runs.find_index({ r => r.id == run }) }
+
+pub fn Board.find(b: Board, run: str, task: str) -> Option<(u64, u64)> {
+    let i = b.run_at(run)?
+    let j = b.runs[i].tasks.find_index({ t => t.id == task })?
+    .Some((i, j))
+}
+
+/// Changes when the task's outcome does.
+fn outcome(t: Task) -> str { "${t.started_ms} ${t.status} ${t.tool_calls} ${t.final_text} ${t.error} ${artifacts(t)}" }
+
+fn artifacts(t: Task) -> str {
+    if t.changed.is_empty() && t.diff_stat.is_empty() && t.worktree_error.is_empty() { return "" }
+    "${t.branch}\n${std.text.join(t.changed, "\n")}\n${t.diff_stat}\n${t.worktree_error}"
+}
+
+/// The final answer is the final report again, with no tool call since.
+fn reported(t: Task) -> bool { !t.report.is_empty() && t.report_calls == t.tool_calls && cap(t.report).trim() == t.final_text.trim() }
+
+pub fn Board.waited(b: Board, run: str) -> bool { b.waiting.any({ w => w.run == run }) }
+
+/// Hands a child message to the waits on its run. False when nothing waits.
+pub fn Board.park(mut b: Board, run: str, msg: Parked) -> bool {
+    let delivered = false
+    for i in 0..b.waiting.len() {
+        if b.waiting[i].run != run { continue }
+        if b.waiting[i].msgs.len() < PARKED_CAP {
+            b.waiting[i].msgs.push(msg.clone())
+            delivered = true
+        } else if msg.kind == "ask" {
+            let at = b.waiting[i].msgs.find_index({ m => m.kind != "ask" }) ?? (PARKED_CAP - 1)
+            let _ = try b.waiting[i].msgs.remove(at)
+            b.waiting[i].msgs.push(msg.clone())
+            delivered = true
+        }
+    }
+    delivered
+}
+
+/// `notify_parent`, and `send_agent_message` to the leader.
+pub fn Board.report(mut b: Board, run: str, task: str, message: str, level: str, last: bool) -> bool {
+    let .Some((i, j)) = b.find(run, task) else { return false }
+    let agent = b.runs[i].tasks[j].agent.clone()
+    let body = "[Subagent $agent ($task, $run)]${if last { " Final result:" } else { "" }}${if level == "info" || level.is_empty() { "" } else { " [$level]" }} $message"
+    if last {
+        b.runs[i].tasks[j].report = message.clone()
+        b.runs[i].tasks[j].report_calls = b.runs[i].tasks[j].tool_calls
+        b.runs[i].tasks[j].report_artifacts = artifacts(b.runs[i].tasks[j])
+    }
+    let k = key(run, task)
+    if b.seen.any({ s => s.0 == k && s.1 == body }) { return true }
+    b.seen.push((k, body.clone()))
+    if b.park(run, Parked { kind: "notify", task: task.clone(), agent, text: message.clone(), last }) { return true }
+    b.notices.push(Notice { run: run.clone(), tasks: [task.clone()], kind: if last { "final" } else { "update" }, body })
+    true
+}
+
+/// A child asks the leader and waits. `id` is what its reply must name.
+pub fn Board.ask(mut b: Board, run: str, task: str, id: str, question: str, urgent: bool, now: u64) {
+    let .Some((i, j)) = b.find(run, task) else { return }
+    if b.runs[i].tasks[j].done() {
+        b.answer_child(key(run, task), id, "(your task has already ended — stop work and return immediately)")
+        return
+    }
+    b.runs[i].tasks[j].status = "awaiting_parent"
+    b.asks.push(Ask { run: run.clone(), task: task.clone(), id: id.clone(), at_ms: now })
+    let agent = b.runs[i].tasks[j].agent.clone()
+    if b.park(run, Parked { kind: "ask", task: task.clone(), agent: agent.clone(), text: question.clone() }) { return }
+    b.notices.push(Notice { run: run.clone(), tasks: [task.clone()], kind: "update", body: ask_notice(run, task, agent, question, urgent), steer: true })
+}
+
+/// The line that answers a child's talk tool.
+pub fn Board.answer_child(mut b: Board, k: str, id: str, text: str, failed: bool = false) {
+    b.send.push((k.clone(), "{\"type\":\"extension_ui_response\",\"id\":${pi.tool.quoted(id)},\"value\":${pi.tool.quoted(text)},\"isError\":$failed}"))
+}
+
+/// `reply_subagent`. False when the task asked nothing.
+pub fn Board.reply(mut b: Board, run: str, task: str, message: str) -> bool {
+    let .Some(at) = b.asks.find_index({ a => a.run == run && a.task == task }) else { return false }
+    let a = b.asks[at].clone()
+    let _ = try b.asks.remove(at)
+    b.answer_child(key(run, task), a.id, if message.is_empty() { "(parent gave no answer)" } else { message })
+    if b.find(run, task) is .Some((i, j)) { if b.runs[i].tasks[j].status == "awaiting_parent" { b.runs[i].tasks[j].status = "running" } }
+    true
+}
+
+/// Answers the questions nobody answered in time.
+pub fn Board.expire_asks(mut b: Board, now: u64) {
+    loop {
+        let .Some(at) = b.asks.find_index({ a => now >= a.at_ms + REPLY_TIMEOUT_MS }) else { return }
+        let a = b.asks[at].clone()
+        let _ = b.reply(a.run, a.task, "The parent did not answer in time. Proceed autonomously with your best judgment and state the assumption you made in your final answer.")
+    }
+}
+
+fn Board.forget_asks(mut b: Board, run: str, task: str) { b.asks.retain({ a => !(a.run == run && a.task == task) }) }
+
+/// `send_agent_message` to a sibling. False for a sender or target that is not a task of this run.
+pub fn Board.mail_to(mut b: Board, run: str, from: str, to: str, text: str) -> bool {
+    let .Some(i) = b.run_at(run) else { return false }
+    let live = b.runs[i].tasks.find_index({ t => t.id == from }) is .Some(_) && b.runs[i].tasks.find_index({ t => t.id == to }) is .Some(_) && !b.runs[i].done()
+    if !live { return false }
+    b.mail.push(Mail { to: key(run, to), from: key(run, from), text: text.clone() })
+    true
+}
+
+/// `poll_agent_messages`.
+pub fn Board.poll(mut b: Board, run: str, task: str) -> str {
+    let k = key(run, task)
+    let lines: Vec<str> = []
+    for m in b.mail { if m.to == k { lines.push("from ${m.from}: ${m.text}") } }
+    b.mail.retain({ m => m.to != k })
+    if lines.is_empty() { return "No messages." }
+    let body = std.text.join(lines, "\n")
+    if body.len() <= 4000 { return body }
+    let end: u64 = 4000
+    while end > 0 && !body.is_char_boundary(end) { end -= 1 }
+    body[..end].clone()
+}
+
+/// A task is over and its child is gone: what the leader is told about it.
+pub fn Board.task_settled(mut b: Board, i: u64, j: u64) {
+    b.runs[i].tasks[j].settled = true
+    b.dirty = true
+    if !b.runs[i].notify_per_task { return }
+    b.tell_task(i, j)
+}
+
+fn Board.tell_task(mut b: Board, i: u64, j: u64) {
+    let run = b.runs[i].clone()
+    let t = run.tasks[j].clone()
+    let k = key(run.id, t.id)
+    let fp = outcome(t)
+    if b.covered.any({ c => c.0 == k && c.1 == fp }) || b.told.any({ c => c.0 == k && c.1 == fp }) { return }
+    let final_ = t.status == "completed" && reported(t)
+    b.told.push((k, fp))
+    if final_ && artifacts(t) == t.report_artifacts { return }
+    let body = if final_ { artifact_notice(run, t) } else { task_notice(run, t) }
+    if b.park(run.id, Parked { kind: "done", task: t.id.clone(), agent: t.agent.clone(), text: body.clone() }) { return }
+    b.notices.push(Notice { run: run.id.clone(), tasks: [t.id.clone()], kind: "terminal", body, steer: t.status == "failed" })
+}
+
+/// Sets the status of a run whose tasks are all over, and reports what no task notice did. Call it once.
+pub fn Board.run_settled(mut b: Board, i: u64, now: u64) {
+    let failed = b.runs[i].tasks.any({ t => t.status == "failed" })
+    let aborted = b.runs[i].tasks.any({ t => t.status == "aborted" })
+    b.runs[i].status = if aborted { "aborted" } else if failed { "failed" } else { "completed" }
+    let run = b.runs[i].clone()
+    b.dirty = true
+    b.mail.retain({ m => !m.to.starts_with("${run.id}:") })
+    // Whoever waits renders the run itself.
+    if b.waited(run.id) { return }
+    let left: Vec<Task> = []
+    for t in run.tasks {
+        let k = key(run.id, t.id)
+        let fp = outcome(t)
+        if b.covered.any({ c => c.0 == k && c.1 == fp }) || b.told.any({ c => c.0 == k && c.1 == fp }) { continue }
+        if run.status == "completed" && reported(t) && artifacts(t) == t.report_artifacts { continue }
+        b.told.push((k, fp))
+        left.push(t.clone())
+    }
+    if left.is_empty() { return }
+    let ids: Vec<str> = []
+    for t in left { ids.push(t.id.clone()) }
+    b.notices.push(Notice { run: run.id.clone(), tasks: ids, kind: "terminal", body: run_notice(run, left), steer: run.status == "failed" })
+}
+
+/// An await or `subagent_result` showed these tasks, so what waits to be said about them is not said.
+pub fn Board.cover(mut b: Board, run: str, tasks: Vec<str>) {
+    let .Some(i) = b.run_at(run) else { return }
+    for t in b.runs[i].tasks {
+        if !t.done() || !tasks.contains(t.id) { continue }
+        b.covered.push((key(run, t.id), outcome(t)))
+    }
+    let done = b.runs[i].clone()
+    b.notices.retain({ n =>
+        !(n.run == run && n.kind != "update" && !n.tasks.any({ id =>
+            !done.tasks.any({ t => t.id == id && t.done() && tasks.contains(id) && (n.kind == "terminal" || reported(t)) })
+        }))
+    })
+}
+
+/// The notices that are due: with `steer_only`, those that do not wait for the leader to finish. "" for none.
+pub fn Board.take_notices(mut b: Board, steer_only: bool) -> str {
+    let bodies: Vec<str> = []
+    for n in b.notices { if !steer_only || n.steer { bodies.push(n.body.clone()) } }
+    if bodies.is_empty() { return "" }
+    b.notices.retain({ n => steer_only && !n.steer })
+    batch(bodies)
+}
+
+/// Stops one task; false when it is over already.
+pub fn Board.cancel_task(mut b: Board, run: str, task: str, why: str, now: u64) -> bool {
+    let .Some((i, j)) = b.find(run, task) else { return false }
+    if b.runs[i].tasks[j].done() { return false }
+    b.runs[i].tasks[j].status = "aborted"
+    if b.runs[i].tasks[j].error.is_empty() { b.runs[i].tasks[j].error = why.clone() }
+    b.runs[i].tasks[j].ended_ms = now
+    b.forget_asks(run, task)
+    b.mail.retain({ m => m.to != key(run, task) })
+    b.dirty = true
+    true
+}
+
+/// `subagent_cancel`: how many tasks it stopped.
+pub fn Board.cancel_run(mut b: Board, run: str, now: u64) -> u64 {
+    let .Some(i) = b.run_at(run) else { return 0 }
+    if b.runs[i].done() { return 0 }
+    let stopped: u64 = 0
+    let ids: Vec<str> = []
+    for t in b.runs[i].tasks { ids.push(t.id.clone()) }
+    for id in ids { if b.cancel_task(run, id, "Canceled by subagent_cancel", now) { stopped += 1 } }
+    b.runs[i].status = "aborted"
+    stopped
+}
+
+/// A resumed task starts a fresh outcome.
+pub fn Board.forget(mut b: Board, run: str, task: str) {
+    let k = key(run, task)
+    b.seen.retain({ s => s.0 != k })
+    b.covered.retain({ c => c.0 != k })
+    b.told.retain({ c => c.0 != k })
+    b.notices.retain({ n => !(n.run == run && n.tasks.contains(task)) })
+}
+
+/// What `subagent_status` and the pane list: the newest run first.
+pub fn Board.listed(b: Board) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in b.runs { out.insert(0, r.clone()) ?? {} }
+    out
+}
+
+pub fn Board.busy(b: Board) -> bool { b.runs.any({ r => r.tasks.any({ t => !t.settled }) }) }
+
+/// One line from a child. True when the child has settled: it has nothing more to do.
+pub fn Board.heard(mut b: Board, run: str, task: str, line: str, now: u64) -> bool {
+    let .Some((i, j)) = b.find(run, task) else { return false }
+    let v = std.json.Value.parse(line) ?? return false
+    let kind = pi.tool.text_at(v, "type")
+    if kind == "message_end" {
+        let .Some(m) = v.get_view("message").map({ move x => x.to_owned() }) else { return false }
+        if pi.tool.text_at(m, "role") != "assistant" { return false }
+        b.runs[i].tasks[j].coming.clear()
+        b.runs[i].tasks[j].turns += 1
+        if m.get_view("usage") is .Some(u) { b.runs[i].tasks[j].usage.add(pi.message.Usage.read(u.to_owned())) }
+        let text = first_text(m)
+        if !text.is_empty() {
+            b.runs[i].tasks[j].final_text = cap(text)
+            b.runs[i].tasks[j].activity = snippet(text, 90)
+        }
+        let stop = pi.tool.text_at(m, "stopReason")
+        // The last answer decides: a retry that succeeds clears the failure.
+        b.runs[i].tasks[j].failure = if stop != "" && stop != "stop" && stop != "end" && stop != "toolUse" {
+            let why = pi.tool.text_at(m, "errorMessage")
+            if !why.is_empty() { why } else if stop == "aborted" { "Subagent was aborted." } else { "Subagent ended with stopReason \"$stop\"." }
+        } else { "" }
+    } else if kind == "message_update" {
+        let .Some(e) = v.get_view("assistantMessageEvent").map({ move x => x.to_owned() }) else { return false }
+        let what = pi.tool.text_at(e, "type")
+        let at = pi.tool.count_at(e, "contentIndex", 0)
+        if what == "toolcall_start" { b.runs[i].tasks[j].coming.push((at, pi.tool.text_at(e, "toolName"), "")) }
+        else if what == "toolcall_delta" {
+            for k in 0..b.runs[i].tasks[j].coming.len() {
+                if b.runs[i].tasks[j].coming[k].0 == at { b.runs[i].tasks[j].coming[k].2.push(pi.tool.text_at(e, "delta")) }
+            }
+        }
+        else if what == "text_delta" || what == "thinking_delta" {
+            // The answer's own words stand beside its calls, under a name no tool can have.
+            let part = if what == "text_delta" { "\ntext" } else { "\nthinking" }
+            if !b.runs[i].tasks[j].coming.any({ c => c.0 == at }) { b.runs[i].tasks[j].coming.push((at, part, "")) }
+            for k in 0..b.runs[i].tasks[j].coming.len() {
+                if b.runs[i].tasks[j].coming[k].0 == at { b.runs[i].tasks[j].coming[k].2.push(pi.tool.text_at(e, "delta")) }
+            }
+        }
+    } else if kind == "tool_execution_start" {
+        b.runs[i].tasks[j].tool_calls += 1
+        let args = v.get_view("args").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+        b.runs[i].tasks[j].activity = describe_call(pi.tool.text_at(v, "toolName"), args, b.runs[i].tasks[j].cwd)
+    } else if kind == "agent_settled" {
+        return true
+    } else if kind == "response" && pi.tool.text_at(v, "id") == "prompt" && !pi.tool.flag_at(v, "success", true) {
+        b.runs[i].tasks[j].failure = pi.tool.text_at(v, "error")
+        return true
+    } else if kind == "response" && pi.tool.text_at(v, "id") == "state" {
+        if v.get_view("data") is .Some(d) {
+            let data = d.to_owned()
+            b.runs[i].tasks[j].session_file = pi.tool.text_at(data, "sessionFile")
+            let level = pi.tool.text_at(data, "thinkingLevel")
+            if !level.is_empty() { b.runs[i].tasks[j].thinking = level }
+        }
+    } else if kind == "extension_ui_request" && pi.tool.text_at(v, "method") == "subagent" {
+        b.talk(run, task, pi.tool.text_at(v, "id"), pi.tool.text_at(v, "tool"), v.get_view("args").map({ move x => x.to_owned() }) ?? std.json.Value.Null, now)
+    }
+    false
+}
+
+/// A talk tool of a child.
+pub fn Board.talk(mut b: Board, run: str, task: str, id: str, tool: str, args: std.json.Value, now: u64) {
+    let k = key(run, task)
+    let message = pi.tool.text_at(args, "message")
+    let last = pi.tool.flag_at(args, "final", false)
+    if tool == "ask_parent" {
+        b.ask(run, task, id, pi.tool.text_at(args, "question"), pi.tool.flag_at(args, "urgent", false), now)
+    } else if tool == "notify_parent" {
+        let ok = b.report(run, task, message, pi.tool.text_at(args, "level"), last)
+        b.answer_child(k, id, if ok { "Submitted to parent (or already submitted). Receipt is tracked separately." } else { "Parent notification could not be submitted; retry or include it in your final answer." }, !ok)
+    } else if tool == "send_agent_message" {
+        let to = pi.tool.text_at(args, "to")
+        if to == "leader" {
+            let ok = b.report(run, task, message, "info", last)
+            b.answer_child(k, id, if ok { "Submitted to leader (or already submitted). Receipt is tracked separately." } else { "Parent notification could not be submitted; retry or include it in your final answer." }, !ok)
+        } else if b.mail_to(run, task, to, message) {
+            b.answer_child(k, id, "Sent.")
+        } else {
+            b.answer_child(k, id, "Unknown target '$to'. Use a sibling task id in this run or 'leader'.", true)
+        }
+    } else if tool == "poll_agent_messages" {
+        let text = b.poll(run, task)
+        b.answer_child(k, id, text)
+    }
+}
+
+fn first_text(message: std.json.Value) -> str {
+    let .Some(content) = message.get_view("content") else { return "" }
+    for i in 0..content.len() {
+        let .Some(part) = content.at_view(i).map({ move x => x.to_owned() }) else { continue }
+        if pi.tool.text_at(part, "type") == "text" { return pi.tool.text_at(part, "text") }
+    }
+    ""
+}
+
+fn flat(text: str) -> str {
+    let words: Vec<str> = []
+    for w in std.text.replace(std.text.replace(text, "\n", " "), "\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    std.text.join(words, " ")
+}
+
+fn snippet(text: str, max: u64) -> str {
+    let line = flat(text)
+    if pi.schema.code_points(line) > max { "${pi.discovery.take(line, max)}…" } else { line }
+}
+
+const ARG_KEYS: str = "pattern query command path file_path filePath url name subject task";
+
+/// The argument that says most about a call; "" without one.
+fn call_argument(args: std.json.Value) -> str {
+    for k in ARG_KEYS.split(" ") {
+        let value = pi.tool.text_at(args, k)
+        if !value.trim().is_empty() { return value }
+    }
+    if args is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let value = pi.tool.text_at(args, keys[i])
+            if !value.trim().is_empty() { return value }
+        }
+    }
+    ""
+}
+
+/// `Read src/main.rs`: the tool and the argument that says most about the call.
+pub fn describe_call(tool: str, args: std.json.Value, cwd: str) -> str {
+    let verb = if tool.is_empty() { "" } else { "${std.text.upper(tool[..1].clone())}${tool[1..]}" }
+    let value = call_argument(args)
+    if value.is_empty() { return verb }
+    let text = flat(value)
+    if !cwd.is_empty() && text.starts_with("$cwd/") { text = text[cwd.len() + 1..].clone() }
+    "$verb ${snippet(text, 60)}"
+}

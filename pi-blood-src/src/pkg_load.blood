@@ -1,0 +1,183 @@
+namespace pi.pkg
+
+// What a session loads: the resolved packages, settings and directories, with the command line's own
+// paths around them. The order is upstream's core/resource-loader.ts (MIT).
+
+/// The resource flags of the command line.
+pub struct Flags {
+    extensions: Vec<str> = [],
+    skills: Vec<str> = [],
+    templates: Vec<str> = [],
+    themes: Vec<str> = [],
+    no_extensions: bool = false,
+    no_skills: bool = false,
+    no_templates: bool = false,
+    no_themes: bool = false,
+}
+
+pub struct Warning { path: str, text: str }
+
+/// `extensions` may name `builtin:<name>`. Every list is best first: the first of one name wins.
+pub struct Loaded {
+    extensions: Vec<str> = [],
+    skills: Vec<str> = [],
+    prompts: Vec<str> = [],
+    themes: Vec<str> = [],
+    origins: Vec<pi.context.Origin> = [],
+    warnings: Vec<Warning> = [],
+    /// Why nothing can start.
+    broken: str = "",
+}
+
+/// Dependencies pi provides itself; a copy installed beside an extension would be a second one.
+const HOST_PACKAGES: str = "@earendil-works/pi-agent-core @earendil-works/pi-ai @earendil-works/pi-coding-agent @earendil-works/pi-tui @sinclair/typebox typebox";
+
+fn enabled(list: Vec<Resource>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in list { if r.enabled { out.push(r.path.clone()) } }
+    out
+}
+
+/// `lists` one after another; a file named twice stays where it came first.
+fn merged(lists: Vec<Vec<str>>) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let seen = Map.new<str, bool>()
+    let out: Vec<str> = []
+    for list in lists {
+        for path in list {
+            let key = canonical(path)
+            if seen.contains(key) { continue }
+            seen.insert(key.clone(), true)
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// Paths given by a flag. A missing one is reported.
+fn given(m: Manager, paths: Vec<str>, what: str, mut warnings: Vec<Warning>) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for p in paths {
+        let path = m.resolve_from(p, m.cwd)
+        if !exists(path) { warnings.push(Warning { path: path.clone(), text: "$what path does not exist: $path" }) }
+        out.push(path)
+    }
+    out
+}
+
+fn install_warning(f: Failure) -> Warning {
+    let hint = if f.scope == "temporary" { "Check the source and try again." }
+        else { "Run \"pi-blood remove ${f.source}${if f.scope == "project" { " --local" } else { "" }}\" to remove it from settings.json." }
+    Warning { path: f.source.clone(), text: "failed to install (${f.message}). $hint" }
+}
+
+/// Warnings about the `package.json` of each package an extension is loaded from.
+fn Loaded.manifests(mut l: Loaded, lists: Vec<Vec<Resource>>) needs { pi.World, std.tasks.Tasks } {
+    let seen = Map.new<str, bool>()
+    for list in lists {
+        for r in list {
+            let root = r.meta.package_root.clone()
+            if !r.enabled || root.is_empty() || seen.contains(root) || !l.extensions.contains(r.path) { continue }
+            seen.insert(root.clone(), true)
+            let path = "$root/package.json"
+            let text = std.sys.Fs.read_text(path) ?? continue
+            let v = std.json.Value.parse(without_bom(text)) ?? { l.broken = "$path is not valid JSON"; continue }
+            let .Some(deps) = v.get_view("dependencies") else { continue }
+            let host: Vec<str> = []
+            if deps is .Object { keys } {
+                for i in 0..keys.len() { let name = keys[i].clone(); if HOST_PACKAGES.split(" ").contains(name) { host.push(name) } }
+            }
+            if host.len() == 0 { continue }
+            host.sort()
+            l.warnings.push(Warning { path, text: "Host-provided extension packages must be declared in peerDependencies with a \"*\" range, not dependencies: ${std.text.join(host, ", ")}. Installed copies can bypass the extension loader and create duplicate runtime modules." })
+        }
+    }
+}
+
+/// What `pi.context.load` should read: exactly these skills and prompts, in this order.
+pub fn Loaded.wanted(l: Loaded, base: pi.context.Wanted) -> pi.context.Wanted {
+    let want = base.clone()
+    want.skills = false
+    want.templates = false
+    want.extra_skills = l.skills.clone()
+    want.extra_templates = l.prompts.clone()
+    want.origins = l.origins.clone()
+    want
+}
+
+/// Installs what is missing, unless offline, and lists what to load.
+pub fn Manager.load(mut m: Manager, flags: Flags) -> Loaded needs { pi.World, std.tasks.Tasks } {
+    let r = m.resolve("install")
+    let c = m.resolve_sources(flags.extensions, "temporary")
+    let l = Loaded {}
+    let unknown: Vec<str> = []
+    for source in flags.extensions {
+        if source.starts_with("builtin:") && !m.builtins.contains(source[8..].clone()) {
+            unknown.push(source.clone())
+            l.warnings.push(Warning { path: source.clone(), text: "Unknown built-in extension: $source" })
+        }
+    }
+    for f in r.failures { l.warnings.push(install_warning(f)) }
+    for f in c.failures { l.warnings.push(install_warning(f)) }
+    for source in flags.extensions {
+        if !(parse_source(source).kind is .Local) || source.starts_with("builtin:") { continue }
+        let path = m.resolve_from(source, m.cwd)
+        if !exists(path) { l.warnings.push(Warning { path: path.clone(), text: "Extension path does not exist: $path" }) }
+    }
+    let nothing: Vec<str> = []
+    l.extensions = merged([enabled(c.kinds[EXTENSIONS]), if flags.no_extensions { nothing.clone() } else { enabled(r.kinds[EXTENSIONS]) }])
+    l.extensions.retain({ e => !unknown.contains(e) && !(e.starts_with("builtin:") && m.disabled.contains(e[8..].clone())) })
+    let skills = given(m, flags.skills, "Skill", mut l.warnings)
+    l.skills = merged([enabled(c.kinds[SKILLS]), if flags.no_skills { nothing.clone() } else { enabled(r.kinds[SKILLS]) }, skills])
+    let prompts = given(m, flags.templates, "Prompt template", mut l.warnings)
+    l.prompts = merged([enabled(c.kinds[PROMPTS]), if flags.no_templates { nothing.clone() } else { enabled(r.kinds[PROMPTS]) }, prompts])
+    let themes = given(m, flags.themes, "Theme", mut l.warnings)
+    l.themes = merged([enabled(c.kinds[THEMES]), if flags.no_themes { nothing.clone() } else { enabled(r.kinds[THEMES]) }, themes])
+    for kinds in [c.kinds.clone(), r.kinds.clone()] {
+        for k in [EXTENSIONS, SKILLS, PROMPTS, THEMES] {
+            for x in kinds[k] { if x.enabled { l.origins.push(pi.context.Origin { root: x.path.clone(), source: x.meta.source.clone(), scope: x.meta.scope.clone(), origin: x.meta.origin.clone(), base: x.meta.base_dir.clone() }) } }
+        }
+    }
+    // pi-subagents is a Node ESM package; pi-blood ships the same tool surface as harness/extensions/subagents.js.
+    let skip: Vec<str> = []
+    for o in l.origins {
+        if o.origin == "package" && o.source.starts_with("npm:pi-subagents") { skip.push(o.root.clone()) }
+    }
+    if skip.len() > 0 { l.extensions.retain({ e => !skip.contains(e) }) }
+    l.manifests([c.kinds[EXTENSIONS].clone(), r.kinds[EXTENSIONS].clone()])
+    l
+}
+
+pub struct Notes { name: str, version: str, markdown: str }
+
+/// The changelog entries of packages that moved on since the last start, one per package, recording the
+/// versions seen in the user settings at `dir`. Call it for new sessions only.
+pub fn changelog_updates(dir: str, extensions: Vec<Resource>) -> Vec<Notes> needs { pi.World, std.tasks.Tasks } {
+    let file = "$dir/settings.json"
+    let out: Vec<Notes> = []
+    let seen = Map.new<str, bool>()
+    for r in extensions {
+        let base = r.meta.base_dir.clone()
+        if !r.enabled || r.meta.origin != "package" || base.is_empty() || r.meta.changelog.is_empty() { continue }
+        let key = "{\"source\":${pi.tool.quoted(r.meta.source)},\"scope\":${pi.tool.quoted(r.meta.scope)}}"
+        if seen.contains(key) { continue }
+        seen.insert(key.clone(), true)
+        let text = std.sys.Fs.read_text("$base/package.json") ?? continue
+        let manifest = std.json.Value.parse(without_bom(text)) ?? continue
+        let version = pi.tool.text_at(manifest, "version")
+        if version.is_empty() { continue }
+        let settings = std.json.Value.parse(without_bom(std.sys.Fs.read_text(file) ?? "{}")) ?? std.json.Value.Null
+        let last = if settings.get_view("extensionChangelogVersions") is .Some(map) { pi.tool.text_at(map, key) } else { "" }
+        let fresh: Option<Vec<pi.changelog.Entry>> = if last.is_empty() { .None } else { pi.changelog.newer_than(pi.changelog.read(r.meta.changelog), last) }
+        // Without a readable last version, only record this one.
+        if fresh is .Some(entries) {
+            if entries.len() == 0 { continue }
+            let name = pi.tool.text_at(manifest, "name")
+            if name.is_empty() { name = r.meta.source.clone() }
+            let parts: Vec<str> = []
+            for e in entries { parts.push(if e.content.starts_with("## ") { "## $name ${e.content[3..].trim()}" } else { e.content.clone() }) }
+            out.push(Notes { name, version: version.clone(), markdown: std.text.join(parts, "\n\n").trim() })
+        }
+        let _ = pi.settings.put(file, ["extensionChangelogVersions", key], pi.tool.quoted(version))
+    }
+    out
+}

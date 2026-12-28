@@ -1,0 +1,193 @@
+namespace pi.tps
+
+// The user's `pi-core-tps-stats`: how fast the model in use answers. One rate on purpose: all output tokens over the
+// time from the start of the turn to the end of the response, so queue, prefill and first token count and tools do
+// not. The arrival of the later pieces says how the gateway flushes, not how fast the model writes.
+
+/// The newest samples that are kept.
+pub const MOST: u64 = 200;
+/// How long a reset shows.
+const FLASH_MS: u64 = 2000;
+
+pub struct Stats {
+    /// Millionths of a token per second, and milliseconds to the first token.
+    rates: Vec<u64> = [],
+    firsts: Vec<u64> = [],
+    /// When the turn and its first token came, 0 for not yet.
+    began: u64 = 0,
+    first: u64 = 0,
+    /// The model a reset names, until when.
+    label: str = "",
+    until: u64 = 0,
+    /// The status last shown.
+    told: str = "",
+}
+
+fn push(mut list: Vec<u64>, v: u64) {
+    list.push(v)
+    if list.len() > MOST { let _ = try list.remove(0) }
+}
+
+fn median(list: Vec<u64>) -> u64 {
+    let n = list.len()
+    if n == 0 { return 0 }
+    let sorted = list.clone()
+    sorted.sort()
+    if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2 }
+}
+
+fn mean(list: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    for v in list { sum += v }
+    if list.len() == 0 { 0 } else { sum / list.len() }
+}
+
+fn rate(tokens: u64, from: u64, to: u64) -> Option<u64> {
+    if tokens == 0 || to <= from { .None } else { .Some(tokens * 1000000000 / (to - from)) }
+}
+
+/// `v` millionths with one digit after the point.
+fn tenths(v: u64) -> str { let t = (v + 50000) / 100000; "${t / 10}.${t % 10}" }
+
+fn lasted(ms: u64) -> str {
+    if ms < 10000 { let t = (ms + 50) / 100; return "${t / 10},${t % 10}s" }
+    let s = (ms + 500) / 1000
+    if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" }
+}
+
+pub fn Stats.start(mut s: Stats, now: u64) { s.began = now; s.first = 0 }
+
+/// Some of the response is there; thinking counts.
+pub fn Stats.token(mut s: Stats, now: u64) { if s.began > 0 && s.first == 0 { s.first = now } }
+
+/// The response is whole.
+pub fn Stats.end(mut s: Stats, tokens: u64, now: u64) {
+    if s.began == 0 || tokens == 0 { return }
+    if s.first >= s.began { push(mut s.firsts, s.first - s.began) }
+    if rate(tokens, s.began, now) is .Some(r) { push(mut s.rates, r) }
+    s.began = 0
+    s.first = 0
+}
+
+/// Forgets the samples, also of the response under way: another model, thinking level or speed tier answers now.
+pub fn Stats.reset(mut s: Stats, model: str, now: u64) {
+    let had = s.rates.len() > 0 || s.firsts.len() > 0
+    s.clear()
+    if had { s.label = model.clone(); s.until = now + FLASH_MS }
+}
+
+/// Starts over, as for another session.
+pub fn Stats.clear(mut s: Stats) {
+    s.rates.clear()
+    s.firsts.clear()
+    s.began = 0
+    s.first = 0
+    s.label = ""
+}
+
+pub fn Stats.status(s: Stats, now: u64) -> str {
+    if s.rates.len() == 0 { return if !s.label.is_empty() && now < s.until { "t/s reset ${s.label}" } else { "" } }
+    let speed = "eff ${(median(s.rates) + 500000) / 1000000} t/s"
+    if s.firsts.len() == 0 { speed } else { "$speed | ${lasted(median(s.firsts))} ttft" }
+}
+
+/// Milliseconds until the status changes by itself.
+pub fn Stats.due(s: Stats, now: u64) -> Option<u64> {
+    if s.status(now) != s.told { return .Some(0) }
+    if s.rates.len() == 0 && !s.label.is_empty() && now < s.until { .Some(s.until - now) } else { .None }
+}
+
+/// What `/tps-stats` says.
+pub fn Stats.report(s: Stats) -> str {
+    let n = s.rates.len()
+    if n == 0 { return "t/s Stats: no data yet. Send a prompt first." }
+    let sorted = s.rates.clone()
+    sorted.sort()
+    let out = "effective t/s (output tokens / assistant response, prefill included)\nSamples: $n\nAverage: ${tenths(mean(s.rates))}\nMedian:  ${tenths(median(s.rates))}\nMin:     ${tenths(sorted[0])}\nMax:     ${tenths(sorted[n - 1])}"
+    if s.firsts.len() > 0 { out.push("\n---\nTTFT avg:    ${lasted(mean(s.firsts))}\nTTFT median: ${lasted(median(s.firsts))}") }
+    out
+}
+
+/// A status in the theme's colors; the speed by its band.
+pub fn colored(text: str, t: pi.theme.Theme) -> str {
+    let words = text.split(" ")
+    if words.len() == 3 && words[1] == "reset" { return "${t.fg("dim", "t/s reset")} ${t.fg("accent", words[2])}" }
+    if words.len() < 3 { return text.clone() }
+    let v = std.num.parse_u64(words[1]) ?? 0
+    let band = if v <= 40 { "error" } else if v <= 80 { "warning" } else if v < 100 { "text" } else { "success" }
+    let out = "${t.fg("dim", "eff")} ${t.fg(band, words[1])} ${t.fg("dim", "t/s")}"
+    let at = text.find(" | ") ?? return out
+    "$out ${t.fg("dim", "|")} ${t.fg("warning", text[at + 3..text.len() - " ttft".len()].clone())} ${t.fg("dim", "ttft")}"
+}
+
+/// Shows the status where it changed. Only a screen or an RPC client has a place for it.
+pub fn pi.agent.Agent.tps_show(mut a: pi.agent.Agent, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    if a.ui_mode != "tui" && a.ui_mode != "rpc" { return }
+    let text = a.tps.status(pi.now_ms())
+    if text == a.tps.told { return }
+    a.tps.told = text.clone()
+    io.emit("{\"type\":\"extension_ui_request\",\"id\":\"tps-status\",\"method\":\"setStatus\",\"statusKey\":\"tps\"${if text.is_empty() { "" } else { ",\"statusText\":${pi.tool.quoted(text)}" }}}")
+}
+
+pub fn pi.agent.Agent.tps_reset(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } { a.tps.reset("${a.model.provider}/${a.model.id}", pi.now_ms()) }
+
+pub fn pi.agent.Agent.tps_due(a: pi.agent.Agent) -> Option<u64> needs { pi.World, std.tasks.Tasks } {
+    if a.ui_mode == "tui" || a.ui_mode == "rpc" { a.tps.due(pi.now_ms()) } else { .None }
+}
+
+fn sampled(mut s: Stats) {
+    s.start(1000)
+    s.token(1200)
+    s.end(50, 2000)
+}
+
+test "tps: median, mean and the bounded list of samples" {
+    assert median([]) == 0 && median([5, 1, 3]) == 3 && median([40, 10, 30, 20]) == 25
+    assert mean([]) == 0 && mean([1, 2, 6]) == 3
+    let ring: Vec<u64> = []
+    for i in 0..MOST + 10 { push(mut ring, i) }
+    assert ring.len() == MOST && ring[0] == 10 && ring[MOST - 1] == MOST + 9
+}
+
+test "tps: no tokens and no time give no sample, and the rate counts the whole response" {
+    assert rate(0, 0, 1000) is .None && rate(100, 1000, 1000) is .None && rate(100, 2000, 1000) is .None
+    assert rate(100, 0, 1000) == .Some(100000000) && rate(50, 0, 2000) == .Some(25000000)
+    // Measured responses, where the time between first and last piece gave 263, 801 and 89 t/s.
+    for (tokens, ms) in [(58u64, 1400u64), (124, 8810), (1024, 18490)] {
+        let r = rate(tokens, 0, ms) ?? 0
+        assert r > 5000000 && r < 200000000
+    }
+}
+
+test "tps: durations" {
+    assert lasted(6900) == "6,9s" && lasted(9999) == "10,0s" && lasted(10000) == "10s" && lasted(59400) == "59s" && lasted(65000) == "1m 5s"
+}
+
+test "tps: samples add up, a reset forgets them with the response under way, and its notice passes" {
+    let s = Stats {}
+    assert s.report() == "t/s Stats: no data yet. Send a prompt first." && s.status(0) == ""
+    s.reset("p/m", 1000)
+    assert s.status(1000) == ""
+    sampled(mut s)
+    sampled(mut s)
+    assert s.report().contains("Samples: 2\nAverage: 50.0\nMedian:  50.0") && s.report().ends_with("TTFT avg:    0,2s\nTTFT median: 0,2s")
+    assert s.status(3000) == "eff 50 t/s | 0,2s ttft"
+    s.start(3000)
+    s.reset("openai/gpt-6.2-astra", 4000)
+    s.token(4100)
+    s.end(50, 4200)
+    assert s.report().contains("no data yet") && s.status(5999) == "t/s reset openai/gpt-6.2-astra"
+    s.told = s.status(5000)
+    assert s.due(5000) == .Some(1000) && s.due(6000) == .Some(0) && s.status(6000) == ""
+    sampled(mut s)
+    assert s.report().contains("Samples: 1")
+}
+
+test "tps: the speed is colored by its band" {
+    let t = pi.theme.builtin("dark", true) ?? pi.theme.system(pi.theme.Terminal {}, 1.0, "", true)
+    for (v, band) in [("40", "error"), ("41", "warning"), ("80", "warning"), ("81", "text"), ("99", "text"), ("100", "success")] {
+        let got = colored("eff $v t/s | 1m 5s ttft", t)
+        assert got.contains(t.fg(band, v)) && pi.ansi.strip(got) == "eff $v t/s | 1m 5s ttft"
+    }
+    assert colored("t/s reset a/b", t).contains(t.fg("accent", "a/b"))
+}

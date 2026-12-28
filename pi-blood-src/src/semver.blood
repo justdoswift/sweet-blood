@@ -1,0 +1,197 @@
+namespace pi.semver
+
+// Versions and npm ranges, as the `semver` package reads them.
+
+pub struct Version { major: u64 = 0, minor: u64 = 0, patch: u64 = 0, pre: Vec<str> = [] }
+
+fn number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// A whole version, `v` allowed in front; `.None` for anything else.
+pub fn parse(text: str) -> Option<Version> {
+    let p = partial(text.trim()) ?? return .None
+    if p.given < 3 { return .None }
+    .Some(p.version)
+}
+
+struct Partial { version: Version, given: u64 }
+
+/// `1`, `1.2`, `1.2.x` or `1.2.3-beta.1+build`; `given` counts the leading numbers.
+fn partial(text: str) -> Option<Partial> {
+    let t = if text.starts_with("v") || text.starts_with("=") { text[1..].clone() } else { text.clone() }
+    if pi.pkg.pos(t, "+") is .Some(i) { t = t[0..i].clone() }
+    let pre: Vec<str> = []
+    if pi.pkg.pos(t, "-") is .Some(i) {
+        for part in t[i + 1..].clone().split(".") {
+            if part.is_empty() { return .None }
+            pre.push(part.clone())
+        }
+        t = t[0..i].clone()
+    }
+    let parts = t.split(".")
+    if parts.len() > 3 { return .None }
+    let nums: Vec<u64> = []
+    let wild = false
+    for part in parts {
+        if part == "x" || part == "X" || part == "*" { wild = true; continue }
+        let n = number(part) ?? return .None
+        if !wild { nums.push(n) }
+    }
+    let given = nums.len()
+    while nums.len() < 3 { nums.push(0) }
+    .Some(Partial { given, version: Version { major: nums[0], minor: nums[1], patch: nums[2], pre } })
+}
+
+fn compare_u64(a: u64, b: u64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+pub fn compare(a: Version, b: Version) -> i64 {
+    for c in [compare_u64(a.major, b.major), compare_u64(a.minor, b.minor), compare_u64(a.patch, b.patch)] { if c != 0 { return c } }
+    if a.pre.len() == 0 || b.pre.len() == 0 { return compare_u64(b.pre.len(), a.pre.len()) }
+    for i in 0..std.num.min<u64>(a.pre.len(), b.pre.len()) {
+        let c = match (number(a.pre[i]), number(b.pre[i])) {
+            (.Some(x), .Some(y)) => compare_u64(x, y),
+            (.Some(_), .None) => -1,
+            (.None, .Some(_)) => 1,
+            (.None, .None) => if a.pre[i] < b.pre[i] { -1 } else if a.pre[i] > b.pre[i] { 1 } else { 0 },
+        }
+        if c != 0 { return c }
+    }
+    compare_u64(a.pre.len(), b.pre.len())
+}
+
+/// Whether `candidate` is newer; versions that do not parse are newer when they differ.
+pub fn newer(candidate: str, current: str) -> bool {
+    match (parse(candidate), parse(current)) {
+        (.Some(a), .Some(b)) => compare(a, b) > 0,
+        _ => candidate.trim() != current.trim(),
+    }
+}
+
+struct Bound { op: str, version: Version }
+
+fn at(major: u64, minor: u64, patch: u64) -> Version { Version { major, minor, patch } }
+
+/// The first version past what the given numbers cover.
+fn above(p: Partial) -> Version {
+    let v = p.version
+    if p.given == 1 { at(v.major + 1, 0, 0) } else { at(v.major, v.minor + 1, 0) }
+}
+
+fn floor(p: Partial) -> Version {
+    Version { major: p.version.major, minor: p.version.minor, patch: p.version.patch, pre: p.version.pre.clone() }
+}
+
+/// The comparators one token stands for; `.None` when it is not one.
+fn bounds(token: str, mut out: Vec<Bound>) -> Option<()> {
+    let op = ""
+    for candidate in [">=", "<=", "~>", ">", "<", "^", "~", "="] { if op.is_empty() && token.starts_with(candidate) { op = candidate.clone() } }
+    let p = partial(token[op.len()..].trim()) ?? return .None
+    if p.given == 0 {
+        if op == "<" || op == ">" { out.push(Bound { op: "<", version: at(0, 0, 0) }) }
+        return .Some(())
+    }
+    let v = floor(p)
+    if op == "^" {
+        let top = if v.major > 0 || p.given == 1 { at(v.major + 1, 0, 0) } else if v.minor > 0 || p.given == 2 { at(0, v.minor + 1, 0) } else { at(0, 0, v.patch + 1) }
+        out.push(Bound { op: ">=", version: v })
+        out.push(Bound { op: "<", version: top })
+    } else if op == "~" || op == "~>" {
+        let top = if p.given == 1 { at(v.major + 1, 0, 0) } else { at(v.major, v.minor + 1, 0) }
+        out.push(Bound { op: ">=", version: v })
+        out.push(Bound { op: "<", version: top })
+    } else if op.is_empty() || op == "=" {
+        if p.given == 3 { out.push(Bound { op: "=", version: v }) } else {
+            out.push(Bound { op: ">=", version: v })
+            out.push(Bound { op: "<", version: above(p) })
+        }
+    } else if p.given < 3 && op == ">" {
+        out.push(Bound { op: ">=", version: above(p) })
+    } else if p.given < 3 && op == "<=" {
+        out.push(Bound { op: "<", version: above(p) })
+    } else {
+        out.push(Bound { op, version: v })
+    }
+    .Some(())
+}
+
+/// The alternatives of a range, each a set of comparators that must all hold.
+fn alternatives(range: str) -> Option<Vec<Vec<Bound>>> {
+    let out: Vec<Vec<Bound>> = []
+    for alternative in range.split("||") {
+        let set: Vec<Bound> = []
+        let tokens: Vec<str> = []
+        let held = ""
+        for word in alternative.split(" ") {
+            if word.is_empty() { continue }
+            if word == ">=" || word == "<=" || word == ">" || word == "<" || word == "=" || word == "^" || word == "~" { held = word.clone(); continue }
+            tokens.push("$held$word")
+            held = ""
+        }
+        if !held.is_empty() { return .None }
+        if tokens.len() == 3 && tokens[1] == "-" {
+            let _ = bounds(">=${tokens[0]}", mut set) ?? return .None
+            let _ = bounds("<=${tokens[2]}", mut set) ?? return .None
+        } else {
+            for t in tokens { let _ = bounds(t, mut set) ?? return .None }
+        }
+        out.push(set)
+    }
+    .Some(out)
+}
+
+pub fn valid_range(range: str) -> bool { alternatives(range).is_some() }
+
+/// A prerelease matches only a range that names a prerelease of the same release.
+pub fn satisfies(version: str, range: str) -> bool {
+    let v = parse(version) ?? return false
+    let sets = alternatives(range) ?? return false
+    for set in sets {
+        let ok = true
+        let named = v.pre.len() == 0
+        for b in set {
+            let c = compare(v, b.version)
+            ok = ok && match b.op {
+                ">=" => c >= 0,
+                "<=" => c <= 0,
+                ">" => c > 0,
+                "<" => c < 0,
+                _ => c == 0,
+            }
+            named = named || (b.version.pre.len() > 0 && b.version.major == v.major && b.version.minor == v.minor && b.version.patch == v.patch)
+        }
+        if ok && named { return true }
+    }
+    false
+}
+
+/// The highest of `versions` that the range allows; all of them when the range is empty.
+pub fn highest(versions: Vec<str>, range: str) -> Option<str> {
+    let best = ""
+    for text in versions {
+        let v = parse(text) ?? continue
+        if !range.is_empty() && !satisfies(text, range) { continue }
+        if best.is_empty() || compare(v, parse(best) ?? continue) > 0 { best = text.clone() }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
+}
+
+test "npm ranges allow what npm allows" {
+    for (version, range, want) in [
+        ("1.2.3", "^1.0.0", true), ("2.0.0", "^1.0.0", false), ("0.2.5", "^0.2.3", true), ("0.3.0", "^0.2.3", false),
+        ("1.2.9", "~1.2.3", true), ("1.3.0", "~1.2.3", false), ("1.9.0", "1.x", true), ("2.0.0", "1", false),
+        ("1.5.0", ">=1.0.0 <2.0.0", true), ("1.5.0", ">= 1.6", false), ("3.0.0", "^1 || ^3", true),
+        ("1.2.3", "1.0.0 - 1.2", true), ("1.0.0-beta.1", "^1.0.0", false), ("1.0.0-beta.2", ">=1.0.0-beta.1", true),
+    ] {
+        assert satisfies(version, range) == want
+    }
+    assert !valid_range("latest") && valid_range("*")
+    assert (highest(["1.0.0", "1.4.0", "2.0.0"], "^1.0.0") ?? "") == "1.4.0"
+}

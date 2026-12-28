@@ -1,0 +1,341 @@
+namespace pi.terminal
+
+// What pi-tui asks the terminal about itself, and what it does with the answers: the Kitty keyboard
+// protocol with its modifyOtherKeys fallback, program status support and theme colors.
+
+/// Disambiguated codes, event types and alternate keys.
+const KEYBOARD_QUERY: str = "\x1b[>7u\x1b[?u";
+const DA1_QUERY: str = "\x1b[c";
+const OTHER_KEYS_ON: str = "\x1b[>4;2m";
+const OTHER_KEYS_OFF: str = "\x1b[>4;0m";
+const FRAGMENT_MS: u64 = 150;
+
+/// What to write to the terminal, and what is input after all.
+pub struct Out { writes: Vec<str> = [], forward: Vec<str> = [] }
+
+/// `.Some(flags)` for a Kitty flags reply.
+fn kitty_flags(s: str) -> Option<u64> {
+    if !s.starts_with("\x1b[?") || !s.ends_with("u") { return .None }
+    .Some(std.num.parse_u64(s[3..s.len() - 1]) ?? return .None)
+}
+
+fn parameters(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !(std.text.is_ascii_digit(c) || c == ';') { return false } }
+    true
+}
+
+pub fn is_attributes(s: str) -> bool { s.starts_with("\x1b[?") && s.ends_with("c") && parameters(s[3..s.len() - 1]) }
+
+fn prefix(s: str) -> bool { s == "\x1b[" || (s.starts_with("\x1b[?") && parameters(s[3..])) }
+
+pub struct Negotiation {
+    program: pi.protocols.Reporter = pi.protocols.Reporter {},
+    kitty: bool = false,
+    other_keys: bool = false,
+    pushed: bool = false,
+    /// DA1 replies owed to our queries. Later ones answer other queries.
+    owed: u64 = 0,
+    /// The start of a reply that was cut in two.
+    held: str = "",
+    due: Option<u64> = Option.None,
+    /// The pixels of a character cell, once the terminal says.
+    cell: Option<pi.term_image.Cell> = Option.None,
+}
+
+/// `setting` is `PI_PROGRAM_STATUS`.
+pub fn Negotiation.start(mut n: Negotiation, setting: str) -> Vec<str> {
+    n.pushed = true
+    n.owed += 1
+    n.held = ""
+    n.due = .None
+    let status = n.program.start(setting)
+    let out: Vec<str> = ["$KEYBOARD_QUERY$status$DA1_QUERY"]
+    out
+}
+
+fn Negotiation.other_on(mut n: Negotiation, mut out: Out) {
+    if n.kitty || n.other_keys { return }
+    out.writes.push(OTHER_KEYS_ON.clone())
+    n.other_keys = true
+}
+
+fn Negotiation.other_off(mut n: Negotiation, mut out: Vec<str>) {
+    if !n.other_keys { return }
+    out.push(OTHER_KEYS_OFF.clone())
+    n.other_keys = false
+}
+
+fn Negotiation.reply(mut n: Negotiation, s: str, mut out: Out) {
+    if kitty_flags(s) is .Some(flags) {
+        if flags != 0 { n.other_off(mut out.writes); n.kitty = true } else { n.other_on(mut out) }
+    } else if n.owed == 0 {
+        out.forward.push(s.clone())
+    } else {
+        n.owed -= 1
+        n.program.attributes()
+        n.other_on(mut out)
+    }
+}
+
+/// Images are sized in cells, so their pixel size matters.
+pub const CELL_QUERY: str = "\x1b[16t";
+
+fn cell_reply(s: str) -> Option<pi.term_image.Cell> {
+    if !s.starts_with("\x1b[6;") || !s.ends_with("t") { return .None }
+    let body = s[4..s.len() - 1].clone()
+    let parts = body.split(";")
+    if parts.len() != 2 { return .None }
+    let height = std.num.parse_u64(parts[0]) ?? return .None
+    let width = std.num.parse_u64(parts[1]) ?? return .None
+    if width == 0 || height == 0 { return .None }
+    .Some(pi.term_image.Cell { width, height })
+}
+
+/// Takes one whole input sequence.
+pub fn Negotiation.input(mut n: Negotiation, s: str, now: u64) -> Out {
+    let out = Out {}
+    if pi.protocols.is_status_reply(s) {
+        let report = n.program.answered()
+        if !report.is_empty() { out.writes.push(report) }
+        return out
+    }
+    if cell_reply(s) is .Some(cell) { n.cell = .Some(cell); return out }
+    let whole = "${n.held}$s"
+    if kitty_flags(whole).is_some() || is_attributes(whole) {
+        n.held = ""
+        n.due = .None
+        n.reply(whole, mut out)
+    } else if prefix(whole) {
+        n.held = whole
+        if n.due.is_none() { n.due = .Some(now + FRAGMENT_MS) }
+    } else {
+        if !n.held.is_empty() {
+            out.forward.push(n.held.clone())
+            n.held = ""
+            n.due = .None
+            let next = n.input(s, now)
+            for w in next.writes { out.writes.push(w.clone()) }
+            for f in next.forward { out.forward.push(f.clone()) }
+            return out
+        }
+        out.forward.push(s.clone())
+    }
+    out
+}
+
+/// A held reply that did not finish in time was typed.
+pub fn Negotiation.tick(mut n: Negotiation, now: u64) -> Out {
+    let out = Out {}
+    if n.due is .Some(at) {
+        if now >= at {
+            out.forward.push(n.held.clone())
+            n.held = ""
+            n.due = .None
+        }
+    }
+    out
+}
+
+pub fn Negotiation.stop(mut n: Negotiation) -> Vec<str> {
+    let out: Vec<str> = []
+    let status = n.program.stop()
+    if !status.is_empty() { out.push(status) }
+    if n.pushed || n.kitty { out.push("\x1b[<u") }
+    n.pushed = false
+    n.kitty = false
+    n.other_off(mut out)
+    n.held = ""
+    n.due = .None
+    out
+}
+
+// ---- theme colors ----
+
+const PALETTE: u64 = 16;
+
+/// OSC 10, 11 and 4 for every palette color, then DA1 to mark the end.
+pub fn color_query() -> str {
+    let out = "\x1b]10;?\x07\x1b]11;?\x07"
+    for i in 0..PALETTE { out.push("\x1b]4;$i;?\x07") }
+    out.push(DA1_QUERY)
+    out
+}
+
+fn hex_digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u64() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u64() + 10) }
+    else { .None }
+}
+
+/// Hex digits as a share of their range, on 0 to 255.
+fn channel(part: str) -> Option<f64> {
+    if part.is_empty() || part.len() > 12 { return .None }
+    let n: u64 = 0
+    let most: u64 = 1
+    for i in 0..part.len() {
+        n = n * 16 + (hex_digit(part.byte(i)) ?? return .None)
+        most *= 16
+    }
+    .Some((n.to_f64() * 255.0 / (most - 1).to_f64()).round())
+}
+
+fn rgb(r: str, g: str, b: str) -> Option<pi.color.Rgb> {
+    .Some(pi.color.Rgb { r: channel(r) ?? return .None, g: channel(g) ?? return .None, b: channel(b) ?? return .None })
+}
+
+fn color_value(raw: str) -> Option<pi.color.Rgb> {
+    let value = raw.trim()
+    if value.starts_with("#") {
+        let hex = value[1..].clone()
+        return if hex.len() == 6 { rgb(hex[0..2], hex[2..4], hex[4..6]) }
+            else if hex.len() == 12 { rgb(hex[0..4], hex[4..8], hex[8..12]) }
+            else { .None }
+    }
+    let lower = std.text.lower(value)
+    let body = if lower.starts_with("rgb:") { value[4..].clone() } else if lower.starts_with("rgba:") { value[5..].clone() } else { value.clone() }
+    let parts = body.split("/")
+    if parts.len() < 3 { return .None }
+    rgb(parts[0], parts[1], parts[2])
+}
+
+/// `slot` is 0 to 15 for a palette color, or `FOREGROUND` or `BACKGROUND`. `rgb` is `.None` for a reply
+/// whose color cannot be read.
+pub struct ColorReply { slot: u64, rgb: Option<pi.color.Rgb> = Option.None }
+
+pub const FOREGROUND: u64 = 1000;
+pub const BACKGROUND: u64 = 1001;
+
+/// `.None` when `data` is not an OSC 10, 11 or 4 reply.
+pub fn color_reply(data: str) -> Option<ColorReply> {
+    if !data.starts_with("\x1b]") { return .None }
+    let end: u64 = if data.ends_with("\x07") { 1 } else if data.ends_with("\x1b\\") { 2 } else { return .None }
+    let body = data[2..data.len() - end].clone()
+    if body.contains("\x07") || body.contains("\x1b") { return .None }
+    let slot: u64 = 0
+    let at: u64 = 0
+    if body.starts_with("10;") { slot = FOREGROUND; at = 3 }
+    else if body.starts_with("11;") { slot = BACKGROUND; at = 3 }
+    else if body.starts_with("4;") {
+        let rest = body[2..].clone()
+        let sep = rest.find(";") ?? return .None
+        if sep > 3 { return .None }
+        slot = std.num.parse_u64(rest[0..sep]) ?? return .None
+        at = sep + 3
+    } else { return .None }
+    .Some(ColorReply { slot, rgb: color_value(body[at..]) })
+}
+
+/// A color scheme report (`CSI ? 997 ; 1 n` dark, `2` light), or a run of them: the last one counts.
+pub fn scheme_report(data: str) -> Option<str> {
+    let HEAD = "\x1b[?997;"
+    let step = HEAD.len() + 2
+    if data.is_empty() || data.len() % step != 0 { return .None }
+    let last = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let one = data[at..at + step].clone()
+        if one != "${HEAD}1n" && one != "${HEAD}2n" { return .None }
+        last = if one.ends_with("1n") { "dark" } else { "light" }
+        at += step
+    }
+    .Some(last)
+}
+
+struct Query {
+    foreground: Option<pi.color.Rgb> = Option.None,
+    background: Option<pi.color.Rgb> = Option.None,
+    palette: Vec<Option<pi.color.Rgb>>,
+    replied: u64 = 0,
+    seen: Vec<u64> = [],
+    id: u64,
+}
+
+fn Query.colors(q: Query) -> pi.theme.Terminal {
+    let palette: Vec<pi.color.Rgb> = []
+    for c in q.palette { if c is .Some(v) { palette.push(v) } }
+    if palette.len() < PALETTE { palette.clear() }
+    pi.theme.Terminal { foreground: q.foreground, background: q.background, palette }
+}
+
+/// The queries the terminal still owes answers to, oldest first.
+pub struct Colors { pending: Vec<Query> = [], next: u64 = 0 }
+
+/// Write `color_query()` for it; the id names it to `give_up`.
+pub fn Colors.ask(mut c: Colors) -> u64 {
+    let palette: Vec<Option<pi.color.Rgb>> = []
+    for _ in 0..PALETTE { palette.push(.None) }
+    c.next += 1
+    c.pending.push(Query { palette, id: c.next })
+    c.next
+}
+
+/// What the colors are so far, when waiting ends before the answers do. They are still consumed later.
+pub fn Colors.so_far(c: Colors, id: u64) -> pi.theme.Terminal {
+    for q in c.pending { if q.id == id { return q.colors() } }
+    pi.theme.Terminal {}
+}
+
+/// `.None` when `data` is not an answer to a pending query. A finished query comes back with its id;
+/// `.Some((0, _))` is an answer that finishes nothing.
+pub fn Colors.input(mut c: Colors, data: str) -> Option<(u64, pi.theme.Terminal)> {
+    if c.pending.len() == 0 { return .None }
+    let none: (u64, pi.theme.Terminal) = (0, pi.theme.Terminal {})
+    if color_reply(data) is .Some(reply) {
+        if reply.slot >= PALETTE && reply.slot != FOREGROUND && reply.slot != BACKGROUND { return .Some(none) }
+        let q = c.pending[0].clone()
+        if q.seen.contains(reply.slot) { return .Some(none) }
+        q.seen.push(reply.slot)
+        if reply.slot == FOREGROUND { q.foreground = reply.rgb }
+        else if reply.slot == BACKGROUND { q.background = reply.rgb }
+        else { q.palette[reply.slot] = reply.rgb }
+        // Every answer is in: the DA1 that follows belongs to this query too.
+        let done = q.seen.len() == PALETTE + 2
+        let out = if done { (q.id, q.colors()) } else { none }
+        c.pending[0] = q
+        return .Some(out)
+    }
+    if !is_attributes(data) { return .None }
+    let q = c.pending.remove(0) ?? return .None
+    if q.seen.len() == PALETTE + 2 { return .Some(none) }
+    .Some((q.id, q.colors()))
+}
+
+// ---- progress ----
+
+pub const PROGRESS_ON: str = "\x1b]9;4;3\x07";
+pub const PROGRESS_OFF: str = "\x1b]9;4;0\x07";
+
+// ---- native Shift ----
+
+pub shareable extern service Modifiers {
+    /// Whether Shift is held now; 0 where the system cannot tell.
+    fn shift() -> i32 = "pi_shift_down";
+}
+
+/// Apple Terminal sends Return, or Alt+Enter, for Shift+Enter.
+pub fn shift_return(data: str, detect: bool, shift: bool) -> str {
+    if detect && shift && (data == "\r" || data == "\x1b\r") { "\x1b[13;2u" } else { data.clone() }
+}
+
+// ---- size ----
+
+/// Where the terminal reports no size: `COLUMNS` and `LINES`.
+pub fn fallback_size(columns: str, lines: str) -> (u64, u64) { (std.num.parse_u64(columns) ?? 80, std.num.parse_u64(lines) ?? 24) }
+
+/// Removes the variable, so that the programs we start do not inherit it.
+pub shareable extern service Environment {
+    fn forget_resume_token() -> i32 = "pi_forget_resume_token";
+    fn quiet_broken_pipe() -> i32 = "pi_quiet_broken_pipe";
+    fn typed_ahead(mut out: [u8]) -> i32 = "pi_typed_ahead";
+    fn resize_fd() -> i32 = "pi_resize_fd";
+    fn resize_seen() -> i32 = "pi_resize_seen";
+}
+
+/// The keys typed while the program started.
+pub fn typed_ahead() -> str needs { Environment } {
+    let room: Vec<u8> = []
+    for _ in 0..4096 { room.push(0) }
+    let n = Environment.typed_ahead(mut room)
+    std.text.from_utf8_lossy(room[0..std.num.max<i32>(n, 0).to_u64()])
+}

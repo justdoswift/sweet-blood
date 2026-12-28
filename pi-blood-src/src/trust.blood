@@ -1,0 +1,168 @@
+namespace pi.trust
+
+// Project trust: `trust.json` of the agent directory maps a directory to true or false, and a directory
+// without a decision inherits its nearest ancestor's.
+
+pub struct Choice { label: str, trusted: bool, updates: Vec<(str, Option<bool>)> }
+
+fn file_of(dir: str) -> str { "$dir/trust.json" }
+
+fn real(path: str) -> str needs { pi.World } { std.sys.Fs.resolve(path) ?? std.path.normalize(path) }
+
+fn there(path: str) -> bool needs { pi.World, std.tasks.Tasks } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+fn read(dir: str) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
+    let path = file_of(dir)
+    if !there(path) { return .Ok(std.json.Value.parse("{}") ?? std.json.Value.Null) }
+    let text = std.sys.Fs.read_text(path) ?? return .Err("Failed to read trust store $path")
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    let v = std.json.Value.parse(body) ?? return .Err("Failed to read trust store $path: it is not valid JSON")
+    if !v.is_object() { return .Err("Invalid trust store $path: expected an object") }
+    if v is .Object { keys, values } {
+        for i in 0..values.len() {
+            if !values[i].is_bool() && !values[i].is_null() {
+                return .Err("Invalid trust store $path: value for ${pi.tool.quoted(keys[i])} must be true, false, or null")
+            }
+        }
+    }
+    .Ok(v)
+}
+
+/// The saved decision for `cwd` or its nearest ancestor that has one.
+pub fn get(dir: str, cwd: str) -> Result<Option<bool>, str> needs { pi.World, std.tasks.Tasks } {
+    let found = entry(dir, cwd)
+    match found {
+        .Ok(e) => if e is .Some(saved) { .Ok(.Some(saved.1)) } else { .Ok(.None) },
+        .Err(text) => .Err(text.clone()),
+    }
+}
+
+/// The saved decision with the directory it was saved for.
+pub fn entry(dir: str, cwd: str) -> Result<Option<(str, bool)>, str> needs { pi.World, std.tasks.Tasks } {
+    let found = read(dir)
+    let data = match found { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+    let at = real(cwd)
+    loop {
+        if data.get_view(at) is .Some(v) { if v.as_bool() is .Some(b) { return .Ok(.Some((at.clone(), b))) } }
+        let up = std.path.parent(at) ?? break
+        if up == at || up.is_empty() { break }
+        at = up
+    }
+    .Ok(.None)
+}
+
+/// Saves decisions; `.None` removes one. Returns "" or what went wrong.
+pub fn set_many(dir: str, updates: Vec<(str, Option<bool>)>) -> str needs { pi.World, std.tasks.Tasks } {
+    let found = read(dir)
+    let data = match found { .Ok(v) => v, .Err(e) => return e.clone() }
+    let entries: Vec<(str, str)> = []
+    if data is .Object { keys, values } {
+        for i in 0..values.len() { entries.push((keys[i].clone(), values[i].encode())) }
+    }
+    for (path, decision) in updates {
+        let key = real(path)
+        if entries.find_index({ e => e.0 == key }) is .Some(i) { let _ = entries.remove(i) ?? ("", "") }
+        if decision is .Some(b) { entries.push((key, if b { "true" } else { "false" })) }
+    }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.0.clone()) }
+    names.sort()
+    let out: Vec<str> = []
+    for n in names { for e in entries { if e.0 == n { out.push("  ${pi.tool.quoted(e.0)}: ${e.1}") } } }
+    let text = if out.len() == 0 { "{}\n" } else { "{\n${std.text.join(out, ",\n")}\n}\n" }
+    let wrote = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let part = "${file_of(dir)}.${pi.random_hex(4)}"
+        pi.write_private(part, text)?
+        std.sys.Fs.rename(part, file_of(dir))?
+        ""
+    } catch { std.sys.IoError { kind, path } => pi.tools.why(std.sys.IoError { kind, path }) }
+    wrote
+}
+
+pub fn set(dir: str, cwd: str, decision: Option<bool>) -> str needs { pi.World, std.tasks.Tasks } { set_many(dir, [(cwd.clone(), decision)]) }
+
+/// Whether `cwd` holds anything of its own that may only load once trusted.
+pub fn required(cwd: str, home: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let at = real(cwd)
+    for name in ["settings.json", "mcp.json", "modes.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"] {
+        if there("$at/.pi-blood/$name") { return true }
+    }
+    let mine = "${real(home)}/.agents/skills"
+    loop {
+        let skills = std.path.join(at, ".agents/skills")
+        if skills != mine && there(skills) { return true }
+        let up = std.path.parent(at) ?? return false
+        if up == at || up.is_empty() { return false }
+        at = up
+    }
+}
+
+/// What a trust prompt offers.
+pub fn choices(cwd: str, session_only: bool) -> Vec<Choice> needs { pi.World } {
+    let at = real(cwd)
+    let out: Vec<Choice> = [Choice { label: "Trust", trusted: true, updates: [(at.clone(), .Some(true))] }]
+    let up = std.path.parent(at) ?? ""
+    if !up.is_empty() && up != at {
+        out.push(Choice { label: "Trust parent folder ($up)", trusted: true, updates: [(up.clone(), .Some(true)), (at.clone(), .None)] })
+    }
+    if session_only { out.push(Choice { label: "Trust (this session only)", trusted: true, updates: [] }) }
+    out.push(Choice { label: "Do not trust", trusted: false, updates: [(at.clone(), .Some(false))] })
+    if session_only { out.push(Choice { label: "Do not trust (this session only)", trusted: false, updates: [] }) }
+    out
+}
+
+/// Whether the project's own settings and resources load. `.None` means the user has to be asked.
+pub fn decide(dir: str, cwd: str, home: str, flag: Option<bool>, default_trust: str) -> Option<bool> needs { pi.World, std.tasks.Tasks } {
+    if flag is .Some(b) { return .Some(b) }
+    let found = get(dir, cwd)
+    let saved: Option<bool> = match found { .Ok(s) => s, .Err(_) => .None }
+    if saved is .Some(b) { return .Some(b) }
+    // Older versions kept the list in settings.json.
+    if pi.settings.Settings.load(dir).trusted.contains(cwd) { return .Some(true) }
+    if !required(cwd, home) { return .Some(true) }
+    if default_trust == "always" { return .Some(true) }
+    if default_trust == "never" { return .Some(false) }
+    .None
+}
+
+/// The trust chooser: the choices with the saved one marked.
+pub struct Selector { cwd: str, saved: Option<(str, bool)>, current: bool, options: Vec<Choice>, at: u64 }
+
+/// Whether `c` is what `saved` came from.
+fn is_saved(c: Choice, saved: Option<(str, bool)>) -> bool {
+    let .Some(s) = saved else { return false }
+    c.updates.len() > 0 && c.trusted == s.1 && c.updates[0].0 == s.0
+}
+
+pub fn selector(cwd: str, saved: Option<(str, bool)>, current: bool) -> Selector needs { pi.World } {
+    let options = choices(cwd, false)
+    let at = options.find_index({ c => is_saved(c, saved) }) ?? 0
+    Selector { cwd: real(cwd), saved: saved.clone(), current, options, at }
+}
+
+/// One line per choice, with a tick on the saved one.
+pub fn Selector.labels(s: Selector) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.options { out.push("${if is_saved(c, s.saved) { "✓ " } else { "  " }}${c.label}") }
+    out
+}
+
+pub fn Selector.render(s: Selector) -> Vec<str> {
+    let was = if s.saved is .Some(e) {
+        let from = if e.0 == s.cwd { e.0.clone() } else { "inherited from ${e.0}" }
+        "${if e.1 { "trusted" } else { "untrusted" }} ($from)"
+    } else { "none" }
+    let out: Vec<str> = ["Project trust", s.cwd.clone(), "Saved decision: $was", "Current session: ${if s.current { "trusted" } else { "untrusted" }}"]
+    let labels = s.labels()
+    for i in 0..labels.len() { out.push("${if i == s.at { "→ " } else { "  " }}${labels[i]}") }
+    out
+}
+
+/// Arrow keys move; enter returns the choice.
+pub fn Selector.input(mut s: Selector, data: str) -> Option<Choice> {
+    if data == "\x1b[A" { if s.at > 0 { s.at -= 1 } }
+    else if data == "\x1b[B" { if s.at + 1 < s.options.len() { s.at += 1 } }
+    else if data == "\n" || data == "\r" { return .Some(s.options[s.at].clone()) }
+    .None
+}

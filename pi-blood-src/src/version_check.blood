@@ -1,0 +1,76 @@
+namespace pi.release
+
+// Fetching with retries, and the newest released version. As upstream's utils/management-http.ts and
+// utils/version-check.ts (MIT). Only `update` asks by itself; the check at start needs `PI_BLOOD_VERSION_URL`.
+
+const RETRIABLE: str = "408 425 429 500 502 503 504";
+
+pub struct Reply { status: u64 = 0, body: str = "" }
+
+fn get(url: str, agent: str, budget_ms: u64) -> Result<Reply, str> needs { pi.World, std.tasks.Tasks } {
+    let req = try {
+        http.ClientRequest.get(url).with_header("user-agent", agent)?.with_header("accept", "application/json")?
+    } catch { _ => return .Err("invalid request") }
+    let timed = req.with_timeout(http.ClientTimeout { headers_ms: budget_ms, total_ms: budget_ms, idle_ms: budget_ms })
+    let s = try { http.HttpStream.open(timed, pi.mcp.policy(url))? } catch { e => return .Err(e.describe()) }
+    defer http.HttpStream.close(move s)
+    let status = s.status().to_u64()
+    let body = try { s.read_all_text()? } catch { e => return .Err(e.describe()) }
+    .Ok(Reply { status, body })
+}
+
+/// Up to `retries` more attempts after a failed connection or a passing server error, all within `budget_ms`;
+/// an attempt that takes `attempt_ms` counts as failed. Nothing is sent once `stop` is cancelled.
+pub fn fetch(url: str, agent: str, retries: u64, budget_ms: u64, attempt_ms: u64 = 4000, stop: Option<std.tasks.CancelToken> = .None) -> Result<Reply, str> needs { pi.World, std.tasks.Tasks } {
+    let end = pi.now_ms() + budget_ms
+    let attempt: u64 = 0
+    loop {
+        if stop is .Some(t) && t.is_cancelled() { return .Err("Request cancelled") }
+        let now = pi.now_ms()
+        if now >= end { return .Err("Request timed out after ${budget_ms}ms") }
+        match get(url, agent, std.num.min<u64>(end - now, attempt_ms)) {
+            .Ok(r) => if attempt >= retries || !RETRIABLE.split(" ").contains("${r.status}") { return .Ok(r) },
+            .Err(e) => if attempt >= retries { return .Err(e) },
+        }
+        attempt += 1
+    }
+}
+
+pub struct Release { version: str = "", package: str = "", note: str = "" }
+
+pub const INSTALLER: str = "https://raw.githubusercontent.com/justdoswift/sweet-blood/main/scripts/install.sh";
+pub const LATEST: str = "https://api.github.com/repos/justdoswift/sweet-blood/releases/latest";
+
+pub fn address() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PI_OFFLINE") is .Some(v) { if !v.is_empty() { return "" } }
+    std.sys.Env.var("PI_BLOOD_VERSION_URL") ?? ""
+}
+
+/// The newest release `url` names. `.Ok(.None)` when the answer names none.
+pub fn latest(url: str, current: str, retries: u64) -> Result<Option<Release>, str> needs { pi.World, std.tasks.Tasks } {
+    if url.is_empty() { return .Ok(.None) }
+    let r = match fetch(url, pi.user_agent.detailed(current), retries, 10000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if r.status < 200 || r.status >= 300 { return .Ok(.None) }
+    let v = std.json.Value.parse(r.body) ?? return .Err("The version check answer is not JSON")
+    let version = pi.tool.text_at(v, "version").trim().clone()
+    // GitHub names a release by its tag.
+    if version.is_empty() { let tag = pi.tool.text_at(v, "tag_name").trim().clone(); version = if tag.starts_with("v") { tag[1..].clone() } else { tag } }
+    if version.is_empty() { return .Ok(.None) }
+    .Ok(.Some(Release { version, package: pi.tool.text_at(v, "packageName").trim(), note: pi.tool.text_at(v, "note").trim() }))
+}
+
+/// How `a` and `b` compare, when both are versions.
+pub fn compare(a: str, b: str) -> Option<i64> {
+    let x = pi.semver.parse(a.trim()) ?? return .None
+    let y = pi.semver.parse(b.trim()) ?? return .None
+    .Some(pi.semver.compare(x, y))
+}
+
+/// What the start of a session asks: one request, only a newer release, and never an error.
+pub fn check(url: str, current: str, skip: bool) -> Option<Release> needs { pi.World, std.tasks.Tasks } {
+    if skip { return .None }
+    let found = latest(url, current, 0)
+    let release = match found { .Ok(r) => r, .Err(_) => return .None }
+    let .Some(x) = release else { return .None }
+    if pi.semver.newer(x.version, current) { .Some(x.clone()) } else { .None }
+}

@@ -1,0 +1,301 @@
+namespace pi.proxy
+
+// HTTP_PROXY, HTTPS_PROXY and NO_PROXY for every connection. Blood's http has no proxy option, so two
+// layers do it: the lookup answers a proxied host with a stand-in address, and the Net layer connects
+// that address through a CONNECT tunnel to the host behind it.
+
+pub shareable extern service Setter {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
+}
+
+/// Child processes see that an agent runs them.
+pub fn mark_agent() needs { Setter } {
+    let _ = Setter.setenv(c"PI_CODING_AGENT", c"true", 1)
+}
+
+/// `--agent-dir` holds for everything that reads the variable, children included.
+pub fn set_agent_dir(dir: str) needs { Setter } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(dir) ?? return
+        let _ = Setter.setenv(c"PI_BLOOD_DIR", c, 1)
+    }
+}
+
+/// The `httpProxy` setting: it fills `HTTP_PROXY` and `HTTPS_PROXY` where they are not set, so that
+/// child processes see it too.
+pub fn apply_setting(value: str) needs { Setter } {
+    let proxy = value.trim()
+    if proxy.is_empty() || proxy.contains("\0") { return }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(proxy) ?? return
+        let _ = Setter.setenv(c"HTTP_PROXY", c, 0)
+        let _ = Setter.setenv(c"HTTPS_PROXY", c, 0)
+    }
+}
+
+/// What the environment and the `httpProxy` setting say about proxies.
+pub struct Config { pub http: str = "", pub https: str = "", pub no: str = "" }
+
+fn first(lower: str, upper: str) -> str needs { std.sys.Env } {
+    let found = (std.sys.Env.var(lower) ?? "").trim().clone()
+    if !found.is_empty() { return found }
+    (std.sys.Env.var(upper) ?? "").trim().clone()
+}
+
+pub fn read(setting: str) -> Config needs { std.sys.Env } {
+    let http = first("http_proxy", "HTTP_PROXY")
+    let https = first("https_proxy", "HTTPS_PROXY")
+    let set = setting.trim().clone()
+    Config { http: if http.is_empty() { set.clone() } else { http }, https: if https.is_empty() { set.clone() } else { https }, no: first("no_proxy", "NO_PROXY") }
+}
+
+/// Whether `NO_PROXY` keeps `host` off the proxy: `*`, a host, or a domain with its subdomains, each with
+/// an optional port.
+pub fn excluded(list: str, host: str, port: u16) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    for raw in list.replace(" ", ",").split(",") {
+        let item = std.text.ascii_lower_str(raw.trim())
+        if item == "*" { return true }
+        if item.is_empty() { continue }
+        let (domain, only) = split_port(item)
+        if only != 0 && only != port { continue }
+        let named = if domain.starts_with("[") && domain.ends_with("]") { domain[1..domain.len() - 1].clone() } else { domain.clone() }
+        let bare = if named.starts_with("*.") { named[2..named.len()] } else if named.starts_with(".") || named.starts_with("*") { named[1..named.len()] } else { named[0..named.len()] }
+        if name == bare || name.ends_with(".$bare") { return true }
+    }
+    false
+}
+
+fn split_port(item: str) -> (str, u16) {
+    let at = item.rfind(":") ?? item.len()
+    if at >= item.len() { return (item.clone(), 0) }
+    if item[0..at].contains(":") && !item[0..at].ends_with("]") { return (item.clone(), 0) }
+    let port = std.num.parse_u64(item[at + 1..item.len()]) ?? return (item.clone(), 0)
+    (item[0..at].clone(), std.num.min<u64>(port, 65535).to_u16())
+}
+
+pub struct Proxy {
+    pub host: str,
+    pub port: u16,
+    /// `user:password` of the URL, or "".
+    pub login: str,
+}
+
+/// A proxy URL, with or without `http://`. A proxy that speaks TLS itself is not supported.
+pub fn parse(url: str) -> Result<Proxy, str> {
+    let given = url.trim().clone()
+    let rest = given.clone()
+    let at = rest.find("://") ?? rest.len()
+    if at < rest.len() {
+        let i = at
+        let scheme = given[0..i].clone()
+        if std.text.ascii_lower_str(scheme) != "http" { return .Err("unsupported proxy protocol in $url: only http:// proxies work") }
+        rest = rest[i + 3..rest.len()].clone()
+    }
+    let slash = rest.find("/") ?? rest.len()
+    rest = rest[0..slash].clone()
+    let login = ""
+    let sign = rest.rfind("@") ?? rest.len()
+    if sign < rest.len() {
+        let i = sign
+        login = pi.paths.decoded(rest[0..i]) ?? rest[0..i].clone()
+        rest = rest[i + 1..rest.len()].clone()
+    }
+    let (host, port) = split_port(rest)
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if bare.is_empty() { return .Err("invalid proxy URL: $url") }
+    .Ok(Proxy { host: bare.clone(), port: if port == 0 { 80 } else { port }, login: login.clone() })
+}
+
+/// The proxy URL for a connection to `host:port`, or "" for none. A connection does not carry its scheme:
+/// ports 443 and 8443 are HTTPS, and so is what [[secure]] was told.
+pub fn chosen(c: Config, host: str, port: u16, https: bool = false) -> str {
+    if excluded(c.no, host, port) { return "" }
+    if !https && port != 443 && port != 8443 { return c.http.clone() }
+    if c.https.is_empty() { c.http.clone() } else { c.https.clone() }
+}
+
+fn scoped_value(env: Vec<(str, str)>, name: str) -> str {
+    for (key, v) in env { if key == name && !v.is_empty() { return v.trim().clone() } }
+    for (key, v) in env { if key == std.text.upper(name) { return v.trim().clone() } }
+    ""
+}
+
+/// Has the host of `url` use the proxy variables a credential sets for it, over those of the environment.
+pub fn scope(env: Vec<(str, str)>, url: str) needs { Names } {
+    let at = url.find("://") ?? return
+    let rest = url[at + 3..url.len()].clone()
+    let (host, _) = split_port(rest[0..rest.find("/") ?? rest.len()].clone())
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    Names.scoped(bare, Config { http: scoped_value(env, "http_proxy"), https: scoped_value(env, "https_proxy"), no: scoped_value(env, "no_proxy") })
+}
+
+/// Tells the choice of proxy that the HTTPS `url` is one, whatever its port. Call it before the request.
+pub fn secure(url: str) needs { Names } {
+    if !std.text.ascii_lower_str(url).starts_with("https://") { return }
+    let rest = url[8..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let (host, port) = split_port(rest[0..end].clone())
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    Names.https(bare, if port == 0 { 443 } else { port })
+}
+
+/// The proxy settings, and the host names that stand-in addresses stand for.
+pub shareable service Names {
+    fn set(c: Config);
+    fn scoped(host: str, c: Config);
+    fn https(host: str, port: u16);
+    fn url(host: str, port: u16) -> str;
+    fn number(host: str) -> u32;
+    fn name(address: u32) -> Option<str>;
+}
+
+// 192.0.1.0/24 is unassigned, and http's private-address guard lets it pass.
+const FIRST: u32 = 3221225728
+
+struct State { config: Config, hosts: Vec<str>, own: Vec<(str, Config)>, secured: Vec<str> }
+
+pub layer Table: Names {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State { config: Config {}, hosts: [], own: [], secured: [] })
+
+    fn set(c: Config) {
+        std.sync.Shared.with_mutex(state, { mut s => s.config = Config { http: c.http.clone(), https: c.https.clone(), no: c.no.clone() } })
+    }
+
+    fn scoped(host: str, c: Config) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.own.retain({ o => o.0 != host })
+            if !c.http.is_empty() || !c.https.is_empty() || !c.no.is_empty() { s.own.push((host.clone(), Config { http: c.http.clone(), https: c.https.clone(), no: c.no.clone() })) }
+        })
+    }
+
+    fn https(host: str, port: u16) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let at = "$host:$port"
+            if !s.secured.contains(at) { s.secured.push(at) }
+        })
+    }
+
+    fn url(host: str, port: u16) -> str {
+        std.sync.Shared.with_mutex(state, { mut s => picked(over(s.config, s.own, host), host, port, s.secured.contains("$host:$port")) })
+    }
+
+    fn number(host: str) -> u32 {
+        std.sync.Shared.with_mutex(state, { mut s => stand_in(mut s.hosts, host) })
+    }
+
+    fn name(address: u32) -> Option<str> {
+        if address < FIRST { return .None }
+        let i = (address - FIRST).to_u64()
+        std.sync.Shared.with_mutex(state, { mut s => if i < s.hosts.len() { .Some(s.hosts[i].clone()) } else { .None } })
+    }
+}
+
+fn over(c: Config, own: Vec<(str, Config)>, host: str) -> Config {
+    let out = Config { http: c.http.clone(), https: c.https.clone(), no: c.no.clone() }
+    for (name, o) in own {
+        if name != host { continue }
+        if !o.http.is_empty() { out.http = o.http.clone() }
+        if !o.https.is_empty() { out.https = o.https.clone() }
+        if !o.no.is_empty() { out.no = o.no.clone() }
+    }
+    out
+}
+
+// A lookup does not know the port yet (0), and asks whether either proxy serves the host.
+fn picked(c: Config, host: str, port: u16, https: bool) -> str {
+    if port != 0 { return chosen(c, host, port, https) }
+    if excluded(c.no, host, 0) { return "" }
+    if c.http.is_empty() { c.https.clone() } else { c.http.clone() }
+}
+
+fn stand_in(mut hosts: Vec<str>, host: str) -> u32 {
+    for i in 0..hosts.len() { if hosts[i] == host { return FIRST + i.to_u32() } }
+    if hosts.len() >= 255 { return 0 }
+    hosts.push(host.clone())
+    FIRST + (hosts.len() - 1).to_u32()
+}
+
+fn dotted(a: u32) -> str { "${a >> 24}.${(a >> 16) & 255}.${(a >> 8) & 255}.${a & 255}" }
+
+pub layer Lookup: http.HostLookup needs { Names, std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare = if host.len > 2 && host.starts_with("[") && host.ends_with("]") { host[1..host.len - 1].clone() } else { host.clone() }
+        if !Names.url(bare, 0).is_empty() {
+            let n = Names.number(bare)
+            if n != 0 { return [dotted(n)] }
+        }
+        if http.parse_ip(bare) is .Some(_) { return [bare] }
+        try { std.sys.Dns.resolve(host)? } catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+    }
+}
+
+fn dial(host: str, port: u16, timeout: Option<std.os.Timespec>) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let found: Vec<str> = if http.parse_ip(host) is .Some(_) { [host.clone()] } else {
+        try { std.sys.Dns.resolve(host)? } catch { _ => fail std.sys.io(std.sys.IoKind.NotFound, "cannot resolve $host") }
+    }
+    for a in found {
+        if http.parse_ip(a) is .Some(.V4 { addr }) {
+            return std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), timeout)?
+        }
+    }
+    fail std.sys.io(std.sys.IoKind.NotFound, "no IPv4 address for $host")
+}
+
+/// Sends CONNECT on `fd` and reads the reply's head, one byte at a time so that nothing after it is taken.
+fn handshake(fd: std.os.Fd, p: Proxy, target: str, limit_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let login_bytes: [u8] = p.login
+    let auth = if p.login.is_empty() { "" } else { "Proxy-Authorization: Basic ${std.enc.base64_str(login_bytes, std.enc.Base64.Standard)}\r\n" }
+    let ask = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n$auth\r\n"
+    std.sys.Net.send(fd, ask)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let end = std.sys.Clock.now() + limit_ns
+    let head = std.bytes.Bytes.new()
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut head, 1)?) } catch {
+            e => if e.kind is std.sys.IoKind.WouldBlock { .None } else { fail e }
+        }
+        match got {
+            .Some(n) => {
+                if n == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "the proxy closed the connection") }
+                if head.view_of().ends_with(b"\r\n\r\n") { break }
+                if head.len() > 16384 { fail std.sys.io(std.sys.IoKind.Invalid, "the proxy's reply is too long") }
+            }
+            .None => {
+                if std.sys.Clock.now() >= end { fail std.sys.io_of(std.os.ETIMEDOUT, "the proxy did not answer") }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    let text = std.text.from_utf8_lossy(head)
+    let line = text[0..text.find("\r\n") ?? text.len()].clone()
+    let status = line[(line.find(" ") ?? line.len())..line.len()].trim().clone()
+    if !status.starts_with("2") { fail std.sys.io(std.sys.IoKind.Denied, "the proxy refused the tunnel to $target: $line") }
+}
+
+/// Connects to `host:port` through the proxy the environment names for it, or directly.
+fn reach(host: str, port: u16, timeout: Option<std.os.Timespec>) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Names } fails { std.sys.IoError } {
+    let url = Names.url(host, port)
+    if url.is_empty() { return dial(host, port, timeout)? }
+    let p = match parse(url) {
+        .Ok(p) => p
+        .Err(why) => fail std.sys.io(std.sys.IoKind.Invalid, why)
+    }
+    let fd = dial(p.host, p.port, timeout)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let limit = if timeout is .Some(t) { t.sec.to_u64() * 1000000000 + t.nsec.to_u64() } else { 30000000000 }
+    handshake(fd, p, if host.contains(":") { "[$host]:$port" } else { "$host:$port" }, limit)?
+    fd
+}
+
+pub layer Net: std.sys.Net needs { std.sys.Net, Names, std.sys.Dns, std.sys.Clock } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        if addr is .V4 { ip, port } {
+            if Names.name(ip.bits()) is .Some(host) { return reach(host, port, timeout)? }
+        }
+        std.sys.Net.connect(addr, timeout)?
+    }
+    ..
+}

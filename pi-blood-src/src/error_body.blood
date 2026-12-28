@@ -1,0 +1,45 @@
+namespace pi.error_body
+
+// What a refused OpenAI-shaped request says, after upstream's `utils/error-body.ts`: the status and the
+// whole error object, since gateways put the reason outside `message`.
+
+pub const MAX_CHARS: u64 = 4000;
+
+pub fn truncated(text: str) -> str {
+    if text.len() <= MAX_CHARS { return text.clone() }
+    let end = text.floor_char_boundary(MAX_CHARS)
+    "${text[0..end]}... [truncated ${text.len() - end} chars]"
+}
+
+/// The reason in a response body: its `error` member as the OpenAI SDK keeps it, else the text; "" for none.
+pub fn reason(raw: str) -> str {
+    let text = raw.trim()
+    if (try std.json.Value.parse(text)) is .Ok(v) {
+        if v.get_view("error") is .Some(e) {
+            if e.as_str() is .Some(s) { return truncated(s.trim()) }
+            if e.is_object() { return if e.encode() == "{}" { "" } else { truncated(e.encode()) } }
+        }
+        if v.is_object() && v.encode() == "{}" { return "" }
+    }
+    truncated(text)
+}
+
+/// `message` alone when it already holds `body`, else the status and the body, under `prefix` when given.
+pub fn format(prefix: str, status: u16, message: str, body: str) -> str {
+    let said = if body.is_empty() || message.contains(body) { message.clone() } else { body.clone() }
+    if prefix.is_empty() { if body.is_empty() || message.contains(body) { said } else { "$status: $said" } }
+    else { "$prefix ($status): $said" }
+}
+
+/// The error of a refused request to `m`.
+pub fn refused(m: pi.model.Model, status: u16, raw: str) -> str {
+    let body = reason(raw)
+    let empty = "$status status code (no body)"
+    let text = if body.is_empty() { empty } else { body.clone() }
+    if m.api == pi.azure.RESPONSES { return "Azure OpenAI API error ($status): $text" }
+    if m.api == "openai-responses" {
+        let name = if m.provider == "openai" { "OpenAI" } else { m.provider.clone() }
+        return pi.responses.usage_hint("$name API error ($status): $text")
+    }
+    if body.is_empty() { text } else { "$status: $text" }
+}

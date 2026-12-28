@@ -1,0 +1,157 @@
+namespace pi.truncate
+
+pub const MAX_LINES: u64 = 2000;
+pub const MAX_BYTES: u64 = 51200;
+
+@derive(Copy, Eq)
+pub enum Limit { None, Lines, Bytes }
+
+/// `start..end` is the kept range of the source text, so truncating never copies.
+@derive(Copy)
+pub struct Cut {
+    start: u64,
+    end: u64,
+    by: Limit = Limit.None,
+    total_lines: u64,
+    total_bytes: u64,
+    lines: u64,
+    partial: bool = false,
+    first_too_long: bool = false,
+}
+
+pub fn Cut.truncated(c: Cut) -> bool { c.by != Limit.None }
+
+/// Upstream's `TruncationResult` as JSON; `kept` is the content `c` describes.
+pub fn Cut.json(c: Cut, kept: str, max_lines: u64 = MAX_LINES, max_bytes: u64 = MAX_BYTES) -> str {
+    let by = match c.by { .None => "null", .Lines => "\"lines\"", .Bytes => "\"bytes\"" }
+    "{\"content\":${pi.tool.quoted(kept)},\"truncated\":${c.truncated()},\"truncatedBy\":$by,\"totalLines\":${c.total_lines},\"totalBytes\":${c.total_bytes},\"outputLines\":${c.lines},\"outputBytes\":${c.end - c.start},\"lastLinePartial\":${c.partial},\"firstLineExceedsLimit\":${c.first_too_long},\"maxLines\":$max_lines,\"maxBytes\":$max_bytes}"
+}
+
+/// Lines JavaScript's `trim` leaves empty.
+fn blank(line: [u8]) -> bool {
+    for c in std.text.from_utf8_lossy(line).chars() { if !pi.edit.js_space(c) { return false } }
+    true
+}
+
+/// A trailing newline ends the last line; it does not start another.
+pub fn count_lines(d: [u8]) -> u64 {
+    if d.len() == 0 { return 0 }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+        n += 1
+    }
+    n
+}
+
+pub fn head(d: [u8], max_lines: u64 = MAX_LINES, max_bytes: u64 = MAX_BYTES) -> Cut {
+    let total = count_lines(d)
+    if total <= max_lines && d.len() <= max_bytes {
+        return Cut { start: 0, end: d.len(), total_lines: total, total_bytes: d.len(), lines: total }
+    }
+    let kept: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let by = Limit.Lines
+    while at < d.len() && kept < max_lines {
+        let stop = std.bytes.find_byte(d, at, d.len(), '\n')
+        if stop > max_bytes { by = Limit.Bytes; break }
+        end = stop
+        kept += 1
+        at = stop + 1
+    }
+    // A first line over the byte limit is reported as that, whatever the line limit.
+    let first_too_long = std.bytes.find_byte(d, 0, d.len(), '\n') > max_bytes
+    if first_too_long { by = Limit.Bytes }
+    Cut { start: 0, end, by, total_lines: total, total_bytes: d.len(), lines: kept, first_too_long }
+}
+
+pub fn tail(d: [u8], max_lines: u64 = MAX_LINES, max_bytes: u64 = MAX_BYTES) -> Cut {
+    let total = count_lines(d)
+    if total <= max_lines && d.len() <= max_bytes {
+        return Cut { start: 0, end: d.len(), total_lines: total, total_bytes: d.len(), lines: total }
+    }
+    let end = if d[d.len() - 1] == '\n' { d.len() - 1 } else { d.len() }
+    let start = end
+    let kept: u64 = 0
+    let by = Limit.Lines
+    let only_blank = true
+    let stop = end
+    loop {
+        if kept >= max_lines { break }
+        let from = stop
+        while from > 0 && d[from - 1] != '\n' { from -= 1 }
+        if end - from > max_bytes {
+            by = Limit.Bytes
+            if kept == 0 || (only_blank && !blank(d[from..stop]) && end - stop < max_bytes) {
+                let cut = end - max_bytes
+                while cut < stop && (d[cut] & 0xc0) == 0x80 { cut += 1 }
+                if kept + 1 >= max_lines && end - cut <= max_bytes { by = Limit.Lines }
+                return Cut {
+                    start: cut, end, by, total_lines: total, total_bytes: d.len(),
+                    lines: kept + 1, partial: true,
+                }
+            }
+            break
+        }
+        if only_blank && !blank(d[from..stop]) { only_blank = false }
+        start = from
+        kept += 1
+        if from == 0 { break }
+        stop = from - 1
+    }
+    if kept >= max_lines && end - start <= max_bytes { by = Limit.Lines }
+    Cut { start, end, by, total_lines: total, total_bytes: d.len(), lines: kept }
+}
+
+/// One decimal, rounded half up: 1536 -> "1.5KB".
+pub fn size(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let unit: u64 = if n < 1048576 { 1024 } else { 1048576 }
+    let tenths = (n * 10 + unit / 2) / unit
+    let name = if unit == 1024 { "KB" } else { "MB" }
+    "${tenths / 10}.${tenths % 10}${name}"
+}
+
+fn units(c: std.text.Char) -> u64 { if c > 0xffff { 2 } else { 1 } }
+
+/// At most the first `max` UTF-16 units, without splitting a character.
+pub fn slice_head(s: str, max: u64) -> str {
+    let n: u64 = 0
+    let end: u64 = 0
+    for c in s.chars() {
+        n += units(c)
+        if n > max { break }
+        end += std.text.from_scalar(c).len()
+    }
+    s[..end].clone()
+}
+
+/// At most the last `max` UTF-16 units, without splitting a character.
+pub fn slice_tail(s: str, max: u64) -> str {
+    let total: u64 = 0
+    for c in s.chars() { total += units(c) }
+    let at: u64 = 0
+    for c in s.chars() {
+        if total <= max { break }
+        total -= units(c)
+        at += std.text.from_scalar(c).len()
+    }
+    s[at..].clone()
+}
+
+/// A search result line cut to `max` UTF-16 units, and whether it was cut.
+pub fn line(s: str, max: u64 = 500) -> (str, bool) {
+    let kept = slice_head(s, max)
+    if kept.len() == s.len() { return (kept, false) }
+    ("$kept... [truncated]", true)
+}
+
+/// Keeps the start and end of text over `max` bytes and says what was cut out between them.
+pub fn middle(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let a = s.floor_char_boundary(max / 2)
+    let b = s.floor_char_boundary(s.len() - max / 2)
+    "${s[0..a]}\n\n[... ${b - a} bytes cut ...]\n\n${s[b..]}"
+}

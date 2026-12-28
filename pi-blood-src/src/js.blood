@@ -1,0 +1,62 @@
+namespace pi.js
+
+pub shareable extern service Sys {
+    priv fn vm_new(memory: u64, max_queued: u64) -> u64 = "pi_js_new";
+    priv fn vm_free(h: u64) -> () = "pi_js_free";
+    priv fn vm_deadline(h: u64, ms: u64) -> () = "pi_js_deadline";
+    priv fn vm_eval(h: u64, code: [u8], name: [u8]) -> i32 = "pi_js_eval";
+    priv fn vm_recv(h: u64, text: [u8]) -> i32 = "pi_js_recv";
+    priv fn vm_next(h: u64) -> i64 = "pi_js_next";
+    priv fn vm_take(h: u64, mut out: [u8]) -> i32 = "pi_js_take";
+    priv fn vm_abort(h: u64) -> () = "pi_js_abort";
+    priv fn vm_failure(h: u64) -> () = "pi_js_failure";
+}
+
+/// The exception text of a script that threw, and its stack.
+@derive(Show, Eq)
+pub struct Threw { text: str, stack: str = "" }
+
+/// One isolated JavaScript VM. JS talks to the host only through `__send(text)` and
+/// `globalThis.__recv(text)`. Single-threaded, and `free` must be called exactly once.
+@derive(Copy)
+pub struct Vm { priv h: u64 }
+
+pub fn Vm.new(memory: u64, max_queued: u64) -> Option<Vm> needs { Sys } {
+    let h = Sys.vm_new(memory, max_queued)
+    if h == 0 { return .None }
+    .Some(Vm { h })
+}
+
+pub fn Vm.free(vm: Vm) needs { Sys } { Sys.vm_free(vm.h) }
+
+/// Interrupts JS that runs past `ms` from now; 0 removes the limit.
+pub fn Vm.deadline(vm: Vm, ms: u64) needs { Sys } { Sys.vm_deadline(vm.h, ms) }
+
+/// The oldest string JS sent, removed from the queue.
+pub fn Vm.next(vm: Vm) -> Option<str> needs { Sys } {
+    let n = Sys.vm_next(vm.h)
+    if n < 0 { return .None }
+    let out = std.bytes.Bytes.zeroed(n.to_u64())
+    let _ = Sys.vm_take(vm.h, mut out.slice_mut(0, n.to_u64()))
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Ends the running script for good; safe from another task.
+pub fn Vm.abort(vm: Vm) needs { Sys } { Sys.vm_abort(vm.h) }
+
+fn thrown(vm: Vm) -> Threw needs { Sys } {
+    Sys.vm_failure(vm.h)
+    let raw = vm.next() ?? return Threw { text: "JavaScript failed" }
+    let at = raw.find("\x01") ?? return Threw { text: raw.clone() }
+    let text = raw[0..at].clone()
+    let stack = raw[at + 1..].clone()
+    Threw { text, stack }
+}
+
+pub fn Vm.eval(vm: Vm, code: str, name: str) needs { Sys } fails { Threw } {
+    if Sys.vm_eval(vm.h, code, name) < 0 { fail thrown(vm) }
+}
+
+pub fn Vm.recv(vm: Vm, text: str) needs { Sys } fails { Threw } {
+    if Sys.vm_recv(vm.h, text) < 0 { fail thrown(vm) }
+}

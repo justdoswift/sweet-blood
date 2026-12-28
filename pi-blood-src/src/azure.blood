@@ -1,0 +1,52 @@
+/// Azure OpenAI's endpoint and deployments, upstream's `api/azure-openai-config.ts`. Each user has a resource of
+/// their own, so the catalog names no address.
+namespace pi.azure
+
+pub const RESPONSES: str = "azure-openai-responses";
+
+const HOSTS: str = ".openai.azure.com .cognitiveservices.azure.com .ai.azure.com";
+
+const MISSING: str = "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.";
+
+/// `url` on an Azure host with a root or half a path is completed to `/openai/v1`; a proxy's stays as given.
+pub fn normalize(url: str) -> Result<str, str> {
+    let trimmed = url.trim().clone()
+    while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    let from = (trimmed.find("://") ?? return .Err("Invalid Azure OpenAI base URL: $url")) + 3
+    let query = trimmed.find("?") ?? trimmed.len()
+    let slash = std.num.min<u64>(trimmed.find_from("/", from) ?? trimmed.len(), query)
+    let authority = std.text.lower(trimmed[from..slash])
+    let host = authority[0..authority.find(":") ?? authority.len()].clone()
+    if host.is_empty() || host.contains(" ") { return .Err("Invalid Azure OpenAI base URL: $url") }
+    let path = trimmed[slash..query].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if HOSTS.split(" ").any({ h => host.ends_with(h) }) && (path.is_empty() || path == "/openai" || path == "/openai/v1/responses") {
+        return .Ok("${trimmed[0..slash]}/openai/v1")
+    }
+    .Ok(trimmed)
+}
+
+/// The address of `m`'s resource: the environment's, else the model's own.
+pub fn base(m: pi.model.Model) -> Result<str, str> needs { std.sys.Env } {
+    let set = (std.sys.Env.var("AZURE_OPENAI_BASE_URL") ?? "").trim().clone()
+    if !set.is_empty() { return normalize(set) }
+    if std.sys.Env.var_non_empty("AZURE_OPENAI_RESOURCE_NAME") is .Some(name) { return normalize("https://$name.openai.azure.com/openai/v1") }
+    if m.base.is_empty() { .Err(MISSING) } else { normalize(m.base) }
+}
+
+/// The deployment `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` (`model=deployment,…`) names for `id`, else `id`.
+pub fn deployment(id: str) -> str needs { std.sys.Env } {
+    for entry in (std.sys.Env.var("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") ?? "").split(",") {
+        let parts = entry.trim().split("=")
+        if parts.len() > 1 && parts[0].trim() == id && !parts[1].trim().is_empty() { return parts[1].trim().clone() }
+    }
+    id.clone()
+}
+
+/// The Responses address under `base`, with the API version Azure asks for.
+pub fn responses_url(base: str) -> str needs { std.sys.Env } {
+    let version = std.sys.Env.var_non_empty("AZURE_OPENAI_API_VERSION") ?? "v1"
+    let at = base.find("?") ?? base.len()
+    let more = if at < base.len() { "&${base[at + 1..]}" } else { "" }
+    "${base[0..at]}/responses?api-version=$version$more"
+}

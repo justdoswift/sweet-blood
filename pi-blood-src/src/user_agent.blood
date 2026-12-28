@@ -1,0 +1,84 @@
+namespace pi.user_agent
+
+// Blood's http writes `User-Agent: blood` into every request and takes no other. These two layers change
+// that line in the head on its way out: ours, or nothing when the caller gave its own.
+
+const THEIRS: str = "\r\nUser-Agent: blood\r\n"
+
+/// The `User-Agent` of pi-blood's own requests to pi.dev, in the shape upstream's sends.
+pub fn detailed(version: str) -> str {
+    let platform = if std.os.macos() { "darwin" } else { "linux" }
+    let arch = match std.os.host_cpu() { .Aarch64 => "arm64", .X86_64 => "x64" }
+    "pi-blood/$version ($platform; blood; $arch)"
+}
+
+/// The head of the request at the start of `data` with the line changed, and how long the old head was.
+pub fn rewritten(data: [u8]) -> Option<(str, u64)> {
+    // A head is small; what follows it may be a large body.
+    let start = std.text.from_utf8_lossy(data[0..std.num.min<u64>(data.len(), 65536)])
+    let end = start.find("\r\n\r\n") ?? return .None
+    let head = start[0..end + 4].clone()
+    let at = head.find(THEIRS) ?? return .None
+    let line = head.find("\r\n") ?? return .None
+    if !head[0..line].ends_with(" HTTP/1.1") { return .None }
+    let rest = "${head[0..at]}\r\n${head[at + THEIRS.len..head.len()]}"
+    if std.text.ascii_lower_str(rest).contains("\r\nuser-agent:") { return .Some((rest, end + 4)) }
+    .Some(("${head[0..at]}\r\nUser-Agent: pi-blood/${pi.VERSION}\r\n${head[at + THEIRS.len..head.len()]}", end + 4))
+}
+
+pub layer Tls: http.Tls needs { http.Tls } {
+    // The whole new head goes out here; the caller sends the body as after any short write.
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let (head, old) = rewritten(data) ?? return http.Tls.write_some_within(s, data, timeout_ns)?
+        let out: [u8] = head
+        let sent: u64 = 0
+        while sent < out.len() {
+            match http.Tls.write_some_within(s, out[sent..out.len()], timeout_ns)? {
+                .Some(n) => sent += n
+                .None => if sent == 0 { return .None }
+            }
+        }
+        .Some(old)
+    }
+    ..
+}
+
+pub layer Net: std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let (head, old) = rewritten(bytes) ?? { std.sys.Net.send(fd, bytes)?; return }
+        push(fd, head)?
+        if old < bytes.len() { std.sys.Net.send(fd, bytes[old..bytes.len()])? }
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from == 0 {
+            if rewritten(tx.view_of()) is .Some(found) {
+                push(fd, found.0)?
+                return found.1
+            }
+        }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if rewritten(a) is .Some(found) {
+            push(fd, found.0)?
+            return found.1
+        }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    ..
+}
+
+/// Writes all of `head`, waiting while a socket that does not block is full.
+fn push(fd: std.os.Fd, head: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(head)
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let n: u64 = try { std.sys.Net.send_from(fd, bytes, sent)? } catch {
+            e => if e.kind is std.sys.IoKind.WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); 0 } else { fail e }
+        }
+        sent += n
+    }
+}

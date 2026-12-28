@@ -1,0 +1,424 @@
+namespace pi.resolve
+
+/// What a model reference, a scope pattern or a start-up means. Candidates are collected before a provider is
+/// chosen, so catalog order never decides the provider, and an ambiguous match is reported.
+pub struct Request {
+    text: str,
+    provider: str = "",
+    /// "none": `:x` stays in the id. "strict": a thinking level is split off. "lenient": a bad suffix is dropped too.
+    suffix: str = "strict",
+    fuzzy: bool = true,
+}
+
+/// What a named provider could still build a model id from.
+pub struct Target { provider: str, models: Vec<pi.model.Model>, text: str, id: str, level: str }
+
+pub enum Found {
+    Resolved { model: pi.model.Model, level: str, warning: str },
+    Ambiguous { candidates: Vec<pi.model.Model>, usable: u64, level: str, warning: str },
+    Missing { target: Option<Target> },
+}
+
+pub fn level_suffix(text: str) -> Option<(str, str)> {
+    let at = text.rfind(":") ?? return .None
+    let level = text[at + 1..].clone()
+    if !pi.model.known_level(level) { return .None }
+    .Some((text[0..at].clone(), level))
+}
+
+/// Provider ids may hold "/" themselves, so known ids are matched, the longest first.
+fn prefix_of(text: str, pool: Vec<pi.model.Model>) -> Option<(str, str)> {
+    let lower = std.text.lower(text)
+    let best: Option<(str, str)> = .None
+    let longest: u64 = 0
+    for m in pool {
+        let prefix = std.text.lower(m.provider.trim())
+        if prefix.is_empty() || m.provider.len() <= longest || prefix.len() >= lower.len() { continue }
+        let slash = lower.find_from("/", prefix.len()) ?? continue
+        if lower[0..slash].trim() != prefix { continue }
+        let rest = text[slash + 1..].trim()
+        if rest.is_empty() { continue }
+        longest = m.provider.len()
+        best = .Some((m.provider.clone(), rest))
+    }
+    best
+}
+
+fn is_alias(id: str) -> bool {
+    if id.ends_with("-latest") || id.len() < 9 || id.byte(id.len() - 9) != '-' { return true }
+    for i in id.len() - 8..id.len() { if id.byte(i) < '0' || id.byte(i) > '9' { return true } }
+    false
+}
+
+/// The lowest rank, then aliases over dated ids, then the latest.
+fn best_of(matches: Vec<pi.model.Model>) -> Option<pi.model.Model> {
+    let best: Option<pi.model.Model> = .None
+    for m in matches {
+        let wins = if best is .Some(b) {
+            if m.rank != b.rank { m.rank < b.rank }
+            else if is_alias(m.id) != is_alias(b.id) { is_alias(m.id) }
+            else { m.id > b.id }
+        } else { true }
+        if wins { best = .Some(m.clone()) }
+    }
+    best
+}
+
+fn containing(text: str, pool: Vec<pi.model.Model>) -> Vec<pi.model.Model> {
+    let lower = std.text.lower(text)
+    let out: Vec<pi.model.Model> = []
+    for m in pool { if std.text.lower(m.id).contains(lower) || std.text.lower(m.name).contains(lower) { out.push(m.clone()) } }
+    out
+}
+
+fn one_provider(models: Vec<pi.model.Model>) -> bool {
+    for m in models { if m.provider != models[0].provider { return false } }
+    true
+}
+
+fn resolved(model: pi.model.Model) -> Found { Found.Resolved { model: model.clone(), level: "", warning: "" } }
+
+/// `provider/rest` is only a hint: the whole text may also be a model id on a gateway. The named provider wins
+/// when usable; else a sole usable raw match; an unusable named match still beats unusable raw ones.
+fn reference(text: str, pool: Vec<pi.model.Model>, fuzzy: bool, usable: Set<str>) -> Option<Found> {
+    let lower = std.text.lower(text)
+    let raw: Vec<pi.model.Model> = []
+    for m in pool { if std.text.lower(m.id) == lower { raw.push(m.clone()) } }
+    let named: Option<pi.model.Model> = .None
+    if prefix_of(text, pool) is .Some(split) {
+        let (provider, rest) = split
+        let own: Vec<pi.model.Model> = []
+        for m in pool { if m.provider == provider { own.push(m.clone()) } }
+        let want = std.text.lower(rest)
+        for m in own { if named is .None && std.text.lower(m.id) == want { named = .Some(m.clone()) } }
+        for m in raw { if named is .None && m.provider == provider { named = .Some(m.clone()) } }
+        if named is .None && fuzzy { named = best_of(containing(rest, own)) }
+    }
+    let others: Vec<pi.model.Model> = []
+    for m in raw { if !(if named is .Some(n) { same(n, m) } else { false }) { others.push(m.clone()) } }
+    let candidates: Vec<pi.model.Model> = []
+    if named is .Some(n) { candidates.push(n.clone()) }
+    for m in others { candidates.push(m.clone()) }
+    if candidates.len() == 0 { return .None }
+    if one_provider(candidates) { return .Some(resolved(candidates[0])) }
+    let named_usable = if named is .Some(n) { usable.contains(n.provider) } else { false }
+    if named is .Some(n) { if named_usable { return .Some(resolved(n)) } }
+    let ready: Vec<pi.model.Model> = []
+    for m in others { if usable.contains(m.provider) { ready.push(m.clone()) } }
+    if ready.len() == 1 { return .Some(resolved(ready[0])) }
+    if ready.len() == 0 { if named is .Some(n) { return .Some(resolved(n)) } }
+    .Some(Found.Ambiguous { candidates, usable: ready.len(), level: "", warning: "" })
+}
+
+fn fuzzy_pick(matches: Vec<pi.model.Model>, usable: Set<str>) -> Option<Found> {
+    if matches.len() == 0 { return .None }
+    let ready: Vec<pi.model.Model> = []
+    if !one_provider(matches) { for m in matches { if usable.contains(m.provider) { ready.push(m.clone()) } } }
+    let pool = if ready.len() > 0 { ready.clone() } else { matches.clone() }
+    let best = best_of(pool) ?? return .None
+    // The same id on several providers would otherwise be decided by catalog order.
+    let tied: Vec<pi.model.Model> = []
+    for m in pool { if m.id == best.id { tied.push(m.clone()) } }
+    if one_provider(tied) { return .Some(resolved(best)) }
+    let count = if ready.len() > 0 { tied.len() } else { 0 }
+    .Some(Found.Ambiguous { candidates: tied, usable: count, level: "", warning: "" })
+}
+
+fn with_level(f: Found, level: str, warning: str) -> Found {
+    match f {
+        .Resolved { model, warning: had, .. } => Found.Resolved { model: model.clone(), level: if had.is_empty() { level.clone() } else { "" }, warning: if warning.is_empty() { had.clone() } else { warning.clone() } }
+        .Ambiguous { candidates, usable, warning: had, .. } => Found.Ambiguous { candidates: candidates.clone(), usable, level: if had.is_empty() { level.clone() } else { "" }, warning: if warning.is_empty() { had.clone() } else { warning.clone() } }
+        .Missing { .. } => f.clone()
+    }
+}
+
+fn in_pool(text: str, r: Request, pool: Vec<pi.model.Model>, usable: Set<str>) -> Found {
+    if reference(text, pool, r.fuzzy, usable) is .Some(f) { return f.clone() }
+    if r.fuzzy { if fuzzy_pick(containing(text, pool), usable) is .Some(f) { return f.clone() } }
+    let missing = Found.Missing { target: .None }
+    if r.suffix == "none" { return missing }
+    if level_suffix(text) is .Some(split) {
+        let inner = in_pool(split.0, r, pool, usable)
+        return with_level(inner, split.1, "")
+    }
+    // An invalid suffix stays part of the id, rather than resolve a different model.
+    if r.suffix == "strict" { return missing }
+    let at = text.rfind(":") ?? return missing
+    let inner = in_pool(text[0..at].clone(), r, pool, usable)
+    let warning = "Invalid thinking level \"${text[at + 1..]}\" in pattern \"$text\". Using default instead."
+    match inner {
+        .Resolved { model, .. } => Found.Resolved { model: model.clone(), level: "", warning }
+        .Ambiguous { candidates, usable: n, .. } => Found.Ambiguous { candidates: candidates.clone(), usable: n, level: "", warning }
+        .Missing { .. } => missing
+    }
+}
+
+/// `usable` (providers with credentials) only breaks ties between providers, so a unique match resolves without
+/// them, for a first `--api-key`.
+pub fn reference_of(r: Request, models: Vec<pi.model.Model>, usable: Set<str>) -> Found {
+    let text = r.text.trim()
+    if text.is_empty() { return Found.Missing { target: .None } }
+    let want = std.text.lower(r.provider)
+    let pool: Vec<pi.model.Model> = []
+    for m in models { if want.is_empty() || std.text.lower(m.provider) == want { pool.push(m.clone()) } }
+    // A bare name such as "sonnet" must not move a request from the API to the user's subscription.
+    if want.is_empty() && !std.text.lower(text).starts_with("${pi.claude_cli.ID}/") {
+        let others = pool.clone()
+        others.retain({ m => m.provider != pi.claude_cli.ID })
+        if others.len() < pool.len() && !(in_pool(text, r, others, usable) is .Missing { .. }) { pool = others }
+    }
+    let found = in_pool(text, r, pool, usable)
+    if !(found is .Missing { .. }) { return found }
+    let split = prefix_of(text, pool)
+    // `claude --model` takes a full model name too, which the catalog cannot list.
+    let provider = if split is .Some(s) { s.0.clone() } else { want.clone() }
+    let name = if split is .Some(s) { s.1.clone() } else { text.clone() }
+    let suffix = if r.suffix == "none" { Option<(str, str)>.None } else { level_suffix(name) }
+    let (full, asked) = if suffix is .Some(c) { (c.0.clone(), c.1.clone()) } else { (name.clone(), "") }
+    if pi.claude_cli.find(pool, provider, full) is .Some(m) { return with_level(resolved(m), asked, "") }
+    let anchor = if want.is_empty() {
+        if split is .Some(s) { s.0.clone() } else { return found }
+    } else { if pool.len() == 0 { return found } else { pool[0].provider.clone() } }
+    let own: Vec<pi.model.Model> = []
+    for m in pool { if m.provider == anchor { own.push(m.clone()) } }
+    let typed = if split is .Some(s) { s.1.clone() } else { text.clone() }
+    let cut = if r.suffix == "none" { Option<(str, str)>.None } else { level_suffix(typed) }
+    let (id, level) = if cut is .Some(c) { (c.0.clone(), c.1.clone()) } else { (typed.clone(), "") }
+    Found.Missing { target: .Some(Target { provider: anchor, models: own, text: typed, id, level }) }
+}
+
+pub fn same(a: pi.model.Model, b: pi.model.Model) -> bool { a.provider == b.provider && a.id == b.id }
+
+// ---- globs ----
+
+/// minimatch as model patterns use it: `*` and `?` stop at "/", `**` does not, `[...]` is a class.
+fn glob_at(p: str, from: u64, s: str, at: u64) -> bool {
+    let i = from
+    let j = at
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '*' {
+            let deep = i + 1 < p.len() && p.byte(i + 1) == '*'
+            while i < p.len() && p.byte(i) == '*' { i += 1 }
+            loop {
+                if glob_at(p, i, s, j) { return true }
+                if j >= s.len() || (!deep && s.byte(j) == '/') { return false }
+                j += 1
+            }
+        }
+        if j >= s.len() { return false }
+        if c == '?' {
+            if s.byte(j) == '/' { return false }
+        } else if c == '[' && (p.find_from("]", i + 2) ?? 0) > 0 {
+            let end = p.find_from("]", i + 2) ?? 0
+            let k = i + 1
+            let negated = p.byte(k) == '!' || p.byte(k) == '^'
+            if negated { k += 1 }
+            let hit = false
+            while k < end {
+                if k + 2 < end && p.byte(k + 1) == '-' {
+                    if s.byte(j) >= p.byte(k) && s.byte(j) <= p.byte(k + 2) { hit = true }
+                    k += 3
+                } else {
+                    if s.byte(j) == p.byte(k) { hit = true }
+                    k += 1
+                }
+            }
+            if hit == negated || s.byte(j) == '/' { return false }
+            i = end
+        } else if c != s.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+    j == s.len()
+}
+
+pub fn glob(pattern: str, text: str) -> bool { glob_at(std.text.lower(pattern), 0, std.text.lower(text), 0) }
+
+// ---- scopes (`--models`, `enabledModels`) ----
+
+/// A model in the cycling scope; `level` is set when the pattern named one.
+pub struct Scoped { model: pi.model.Model, level: str }
+
+pub struct Warning { code: str, message: str, pattern: str }
+
+pub struct Scope { models: Vec<Scoped>, warnings: Vec<Warning> }
+
+fn add(mut scope: Scope, m: pi.model.Model, level: str) {
+    for s in scope.models { if same(s.model, m) { return } }
+    scope.models.push(Scoped { model: m.clone(), level: level.clone() })
+}
+
+fn warn(mut scope: Scope, code: str, message: str, pattern: str) { scope.warnings.push(Warning { code: code.clone(), message: message.clone(), pattern: pattern.clone() }) }
+
+fn ambiguous(mut scope: Scope, pattern: str, candidates: Vec<pi.model.Model>) {
+    let names: Vec<str> = []
+    for m in candidates { if !names.contains(m.provider) { names.push(m.provider.clone()) } }
+    names.sort()
+    warn(mut scope, "ambiguous", "Pattern \"$pattern\" matches several providers: ${std.text.join(names, ", ")}. Use provider/id to choose one.", pattern)
+}
+
+/// Every model in `models` is usable, so credentials cannot choose between providers: all matches are added.
+pub fn scope(patterns: Vec<str>, models: Vec<pi.model.Model>) -> Scope {
+    let out = Scope { models: [], warnings: [] }
+    let all: Set<str> = Set.new<str>()
+    for m in models { let _ = all.insert(m.provider.clone()) }
+    for pattern in patterns {
+        if pattern.contains("*") || pattern.contains("?") || pattern.contains("[") {
+            let (text, level) = if level_suffix(pattern) is .Some(c) { (c.0.clone(), c.1.clone()) } else { (pattern.clone(), "") }
+            // Ids such as `bracketed-model[1m]` are not globs.
+            let matches: Vec<pi.model.Model> = []
+            match reference_of(Request { text: text.clone(), suffix: "none", fuzzy: false }, models, all) {
+                .Resolved { model, .. } => matches.push(model.clone())
+                .Ambiguous { candidates, .. } => { matches = candidates.clone(); ambiguous(mut out, pattern, matches) }
+                .Missing { .. } => for m in models { if glob(text, "${m.provider}/${m.id}") || glob(text, m.id) { matches.push(m.clone()) } }
+            }
+            if matches.len() == 0 { warn(mut out, "no-match", "No models match pattern \"$pattern\"", pattern) }
+            for m in matches { add(mut out, m, level) }
+            continue
+        }
+        match reference_of(Request { text: pattern.clone(), suffix: "lenient" }, models, all) {
+            .Missing { .. } => warn(mut out, "no-match", "No models match pattern \"$pattern\"", pattern)
+            .Resolved { model, level, warning } => {
+                if !warning.is_empty() { warn(mut out, "invalid-thinking-level", warning, pattern) }
+                add(mut out, model, level)
+            }
+            .Ambiguous { candidates, level, warning, .. } => {
+                if !warning.is_empty() { warn(mut out, "invalid-thinking-level", warning, pattern) }
+                ambiguous(mut out, pattern, candidates)
+                for m in candidates { add(mut out, m, level) }
+            }
+        }
+    }
+    out
+}
+
+// ---- `--model` ----
+
+pub struct Cli { model: Option<pi.model.Model>, level: str, warning: str, error: str }
+
+fn refused(error: str) -> Cli { Cli { model: .None, level: "", warning: "", error: error.clone() } }
+
+fn custom(t: Target, id: str) -> Option<pi.model.Model> {
+    if t.models.len() == 0 { return .None }
+    let preferred = pi.model.default_of(t.provider)
+    let base = t.models[0].clone()
+    for m in t.models { if m.id == preferred { base = m.clone() } }
+    base.id = id.clone()
+    base.name = id.clone()
+    .Some(move base)
+}
+
+/// `--provider`, `--model` and `--thinking`, against every model: `--api-key` can set up a provider for the first
+/// time, and then stored credentials must not choose it.
+pub fn cli(provider: str, model: str, thinking: str, inline_key: bool, models: Vec<pi.model.Model>, usable: Set<str>) -> Cli {
+    if model.is_empty() { return refused("") }
+    if models.len() == 0 { return refused("No models available. Check your installation or add models to models.json.") }
+    let named = ""
+    if !provider.is_empty() {
+        let want = std.text.lower(provider)
+        for m in models { if std.text.lower(m.provider) == want { named = m.provider.clone() } }
+        if named.is_empty() { return refused("Unknown provider \"$provider\". Use --list-models to see available providers/models.") }
+    }
+    let ready: Set<str> = if inline_key { Set.new<str>() } else { usable.clone() }
+    match reference_of(Request { text: model.clone(), provider: named }, models, ready) {
+        .Resolved { model: m, level, warning } => Cli { model: .Some(m.clone()), level: level.clone(), warning: warning.clone(), error: "" }
+        .Ambiguous { candidates, usable: n, .. } => {
+            let names: Vec<str> = []
+            for m in candidates { names.push("${m.provider}/${m.id}") }
+            names.sort()
+            let hint = if inline_key { "--api-key does not choose a provider." }
+                else if n == 0 { "No matching provider is authenticated." }
+                else { "More than one matching provider is authenticated." }
+            refused("Model \"$model\" is ambiguous across providers: ${std.text.join(names, ", ")}. $hint Use --provider or provider/model.")
+        }
+        .Missing { target } => {
+            let missing = "Model \"$model\" not found. Use --list-models to see available models."
+            let .Some(t) = target else { return refused(missing) }
+            // `:level` counts only without `--thinking`; else it stays part of the custom id.
+            let id = if thinking.is_empty() { t.id.clone() } else { t.text.clone() }
+            let fallback = if thinking.is_empty() { t.level.clone() } else { "" }
+            let m = custom(t, id) ?? return refused(missing)
+            let wanted = if thinking.is_empty() { fallback.clone() } else { thinking.clone() }
+            if !wanted.is_empty() && wanted != "off" && !m.has("r") { m.flags.push("r") }
+            Cli { model: .Some(move m), level: fallback, warning: "Model \"$id\" not found for provider \"${t.provider}\". Using custom model id.", error: "" }
+        }
+    }
+}
+
+// ---- the model a session starts with ----
+
+pub struct Start {
+    scoped: Vec<Scoped> = [],
+    continuing: bool = false,
+    /// The resumed session's model, as (provider, id).
+    session_provider: str = "",
+    session_id: str = "",
+    saved_provider: str = "",
+    saved_id: str = "",
+    thinking: str = "",
+    /// `provider/id` -> thinking level.
+    per_model: Vec<(str, str)> = [],
+    /// What a provider recommends, as (provider, id).
+    recommended: Vec<(str, str)> = [],
+}
+
+/// `defaulted`: nothing scoped, resumed or saved chose the model.
+pub struct Initial { model: Option<pi.model.Model>, level: str, message: str, defaulted: bool = false }
+
+fn per_model(s: Start, m: pi.model.Model) -> str {
+    let key = "${m.provider}/${m.id}"
+    for (name, level) in s.per_model { if name == key { return level.clone() } }
+    ""
+}
+
+fn first_of(a: str, b: str, c: str) -> str {
+    if !a.is_empty() { a.clone() } else if !b.is_empty() { b.clone() } else if !c.is_empty() { c.clone() } else { "medium" }
+}
+
+/// The recommended model when the account has it, else the built-in default.
+pub fn provider_default(provider: str, models: Vec<pi.model.Model>, recommended: Vec<(str, str)>) -> Option<pi.model.Model> {
+    for (p, id) in recommended { if p == provider { for m in models { if m.id == id { return .Some(m.clone()) } } } }
+    let want = pi.model.default_of(provider)
+    for m in models { if m.id == want { return .Some(m.clone()) } }
+    .None
+}
+
+fn restore(models: Vec<pi.model.Model>, ready: Set<str>, provider: str, id: str) -> Option<pi.model.Model> {
+    if !ready.contains(provider) { return .None }
+    pi.claude_cli.find(models, provider, id)
+}
+
+/// The first scoped model of a new session; else the resumed one, the saved default, a provider's default, and
+/// then the first available. `models` are all of them, `available` the ones with credentials.
+pub fn initial(s: Start, models: Vec<pi.model.Model>, available: Vec<pi.model.Model>) -> Initial {
+    if s.scoped.len() > 0 && !s.continuing {
+        let pick = s.scoped[0].clone()
+        return Initial { model: .Some(pick.model.clone()), level: first_of(pick.level, per_model(s, pick.model), s.thinking), message: "" }
+    }
+    let ready: Set<str> = Set.new<str>()
+    for m in available { let _ = ready.insert(m.provider.clone()) }
+    let model: Option<pi.model.Model> = .None
+    let message = ""
+    if !s.session_id.is_empty() {
+        model = restore(models, ready, s.session_provider, s.session_id)
+        if model is .None { message = "Could not restore model ${s.session_provider}/${s.session_id}." }
+    }
+    if model is .None && !s.saved_provider.is_empty() && !s.saved_id.is_empty() { model = restore(models, ready, s.saved_provider, s.saved_id) }
+    let defaulted = model is .None
+    if defaulted {
+        // The subscription is used only when the user chooses it.
+        let chosen = available.clone()
+        chosen.retain({ m => m.provider != pi.claude_cli.ID })
+        for provider in pi.model.providers_in_order(chosen) {
+            let own: Vec<pi.model.Model> = []
+            for m in chosen { if m.provider == provider { own.push(m.clone()) } }
+            if own.len() == 0 { continue }
+            model = provider_default(provider, own, s.recommended)
+            if !(model is .None) { break }
+        }
+        if model is .None && chosen.len() > 0 { model = .Some(chosen[0].clone()) }
+    }
+    let own = if model is .Some(m) { per_model(s, m) } else { "" }
+    Initial { model, level: first_of(own, s.thinking, ""), message, defaulted }
+}

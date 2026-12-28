@@ -1,0 +1,19 @@
+# Build output
+/pi-blood
+/pi
+.blood/
+*.o
+
+# Local
+.DS_Store
+node_modules/
+
+# The maintainer's own tools and notes
+/parity/audit/
+/parity/audit.md
+/parity/GUIDE.md
+/parity/*.sh
+/parity/merge-tsv.mjs
+/parity/bin/blood
+/bench/ledger-fill.mjs
+/bench/senja/

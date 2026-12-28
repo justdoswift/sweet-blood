@@ -1,0 +1,552 @@
+/// The tools: the nine of the leader in the codemode namespace `subagents`, the four talk tools of a child, and
+/// what the leader's own loop does for them.
+namespace pi.subagent
+
+/// What the agent knows and a tool call needs.
+pub struct Leader {
+    model: pi.model.Model = pi.model.Model { provider: "unknown", id: "unknown", name: "unknown", api: "unknown", base: "" },
+    thinking: str = "",
+    models: Vec<pi.model.Registry> = [],
+    scoped: Vec<str> = [],
+    session: str = "",
+}
+
+pub const NAMESPACE: str = "subagents";
+
+/// The one rule in the leader's system prompt while codemode is on and `subagent` is not turned off; the reference
+/// that `describeNamespace("subagents")` shows has the rest.
+pub const NOTE: str = "Delegate independent review, testing, research or parallel work with tools.subagent({ tasks: [...] }) in a codemode script; read describeNamespace(\"subagents\") before the first use.";
+
+pub const ABOUT: str = "Isolated background subagents with a dependency-graph scheduler, git-worktree isolation and intercom.";
+
+const REFERENCE: str = r#"Isolated subagents with their own context, session and optional git worktree. Delegate independent review, testing, research or parallel analysis.
+
+## Operations
+Object arguments, exactly as validated:
+- `subagent({ agent, task, prompt?, write?, tools?, model?, thinking?, cwd?, maxRuntimeMs?, autoAwait?, notifyPerTask? })` runs one agent; `tasks: [...]`, `chain: [...]` with `{previous}` and `needs` edges gate tasks and prepend upstream output. At most 16 tasks a call; `concurrency` 3 by default, 8 at most.
+- `subagent_models()` lists the models a task may name: the exact `model` value to pass, thinking levels, context window and catalog price.
+- `subagent_status({ runId })` returns live per-task status and session file paths; call once right after spawning.
+- `subagent_result({ runId, taskId? })` returns final text, usage and the worktree branch/diff summary.
+- `await_subagent({ runId, timeoutMs? })` blocks only when this turn must consume the result.
+- `reply_subagent({ runId, taskId, message })` answers a child `ask_parent` question and resumes it.
+- `steer_subagent({ runId, taskId?, message })` injects a message into running tasks.
+- `resume_subagent({ runId, taskId, message?, model?, thinking? })` revives a failed/aborted task with its context and branch.
+- `subagent_cancel({ runId })` aborts the run and kills its children.
+
+## Agents
+- Define each agent inline: invented name, focused system prompt. Agent files (`.agents/agents`, `.claude/agents`, `.pi-blood/agents`; project dirs, then home) are matched by `description` against the goal, never by name. A match is authoritative: its body is the system prompt, its `model` frontmatter wins over the inline value, and its `tools` apply — only the per-call `tools` and `write` override them.
+- Agents are read-only by default; `write: true` gives an isolated git worktree branch. Review the diff and merge with `git merge --no-ff <branch>`.
+- `model` is optional: omit it to inherit the session model, or name one from `subagent_models` to pin the run.
+
+## Rules
+- Batch every sub-task in ONE call with `tasks`; do not split parallel work into separate calls. Add `needs` only where the order matters: dependents get upstream outputs by themselves, so do not restate them.
+- After spawning, call `subagent_status({ runId })` once to confirm the tasks started; fix or respawn a task that died on spawn.
+- A task that failed mid-work keeps its session file and branch: `resume_subagent({ runId, taskId })`, model swap included, revives it; respawn only a task that never started.
+- Completion and failures notify you: end your turn when you have no work left; use `autoAwait` only when the same turn must consume the result.
+- A child can ask you (`reply_subagent` answers) and report while it works.
+- A task is stopped after 6 hours, or 1 hour with `/subagents auto-limit on` (saved in `subagents-config.json`).
+- End each task with a runnable check, e.g. 'Verify: bun test'. A subagent's claim of success is not evidence.
+
+Call a tool as `tools.<name>(args)`; if a signature is unknown, inspect only `describeTool("subagent")` once and reuse it."#;
+
+const RUN_ID: str = r#""runId":{"type":"string","description":"Run id from subagent()"}"#;
+
+const THINKING: str = r#"{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"],"description":"Thinking level override"}"#;
+
+fn object(properties: str, required: str) -> str { "{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required]}" }
+
+fn item_fields() -> str {
+    "\"prompt\":{\"type\":\"string\",\"description\":\"System prompt that defines the agent\"},\"write\":{\"type\":\"boolean\",\"description\":\"true adds bash, edit and write; default false is read-only\"},\"model\":{\"type\":\"string\",\"description\":\"provider/model-id; omit to inherit yours\"},\"thinking\":$THINKING,\"cwd\":{\"type\":\"string\",\"description\":\"Working directory, default the current project\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Tool allowlist that overrides the toolset\"},\"maxRuntimeMs\":{\"type\":\"number\",\"description\":\"Time limit of a task in ms; omit unless a hard bound is required\"}"
+}
+
+fn subagent_schema() -> str {
+    let item = object("\"id\":{\"type\":\"string\",\"description\":\"Stable task id\"},\"agent\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Agent name you invent\"},\"task\":{\"type\":\"string\",\"minLength\":1},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Ids this task waits for; their outputs are put in front of its prompt\"},${item_fields()}", "\"agent\",\"task\"")
+    object("\"agent\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Name you invent (single mode)\"},\"task\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Task (single mode)\"},${item_fields()},\"tasks\":{\"type\":\"array\",\"items\":$item,\"description\":\"Parallel tasks\"},\"chain\":{\"type\":\"array\",\"items\":$item,\"description\":\"Sequential tasks; {previous} is the prior output\"},\"concurrency\":{\"type\":\"number\",\"description\":\"Default 3, max 8\"},\"autoAwait\":{\"type\":\"boolean\",\"description\":\"Wait for the run and return its result\"},\"notifyPerTask\":{\"type\":\"boolean\",\"description\":\"Tell you as each task completes; default true\"}", "")
+}
+
+fn def(name: str, about: str, schema: str) -> pi.tool.Def {
+    pi.tool.Def { name: name.clone(), about: about.clone(), schema: schema.clone(), runner: pi.tool.Runner.Meta, reach: pi.tool.Reach.Deferred, space: NAMESPACE, space_about: REFERENCE }
+}
+
+/// The leader's tools.
+pub fn leader_tools() -> Vec<pi.tool.Def> {
+    let run = object(RUN_ID, "\"runId\"")
+    let all: Vec<pi.tool.Def> = [
+        def("subagent_core", "Run isolated subagents in the background; returns a runId, and completion notifies you. One call is one agent (`agent` + `task`) or many (`tasks`, `chain`, or `needs` edges).", subagent_schema()),
+        def("subagent_models", "The models a subagent task may name: the exact `model` value, thinking levels, context window and catalog price.", object("", "")),
+        def("subagent_pending", "Internal: pending child questions.", object("", "")),
+        def("subagent_runs", "Internal: subagent runs and task statuses.", object("", "")),
+        def("subagent_status", "Status of a run without waiting, with each child's session file. Call it once after spawning.", run),
+        def("subagent_result", "The full output of a run or of one task, without waiting.", object("$RUN_ID,\"taskId\":{\"type\":\"string\",\"description\":\"One task; default all\"}", "\"runId\"")),
+        def("await_subagent", "Wait until a run finishes, or `timeoutMs` passes. Child messages that arrive meanwhile end the wait and are returned.", object("$RUN_ID,\"timeoutMs\":{\"type\":\"number\",\"description\":\"Longest wait in ms\"}", "\"runId\"")),
+        def("reply_subagent", "Answer a child's `ask_parent` question.", object("$RUN_ID,\"taskId\":{\"type\":\"string\"},\"message\":{\"type\":\"string\",\"description\":\"Answer for the child\"}", "\"runId\",\"taskId\",\"message\"")),
+        def("steer_subagent", "Put a message into a running child's session; it lands at its next model request. Without `taskId`, into every running task.", object("$RUN_ID,\"taskId\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}", "\"runId\",\"message\"")),
+        def("resume_subagent", "Revive a failed or aborted task in its session, with its context and branch. `model` swaps the model, `message` replaces the default recap prompt. A task that never started cannot be resumed.", object("$RUN_ID,\"taskId\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":$THINKING", "\"runId\",\"taskId\"")),
+        def("subagent_cancel", "Abort a running or queued run. Its children are stopped.", run),
+    ]
+    all[0].guidelines = [NOTE]
+    all
+}
+
+/// The talk tools a child is given.
+pub fn child_tools() -> Vec<pi.tool.Def> {
+    let out: Vec<pi.tool.Def> = [
+        pi.tool.Def { name: "ask_parent", runner: pi.tool.Runner.Meta, about: "Ask the parent agent a clarifying question and BLOCK until it replies (10 min cap — then proceed with best judgment). Use sparingly — only when you truly cannot proceed without information only the parent has. Prefer figuring it out yourself. The parent sees the question mid-turn: set urgent when you cannot continue until it answers, leave it unset when the parent may finish its current step first.", snippet: "Ask the parent agent a question when truly blocked.", guidelines: ["Use ask_parent only as a last resort when blocked on information only the parent has.", "Ask one focused question at a time. The parent's reply resumes your work.", "Set urgent: true only when you cannot keep working while waiting; otherwise the parent is told it may answer after its current step."], schema: object("\"question\":{\"type\":\"string\",\"description\":\"A single, focused question for the parent agent\"},\"urgent\":{\"type\":\"boolean\",\"description\":\"True when nothing else can proceed until the parent answers\",\"default\":false}", "\"question\"") },
+        pi.tool.Def { name: "notify_parent", runner: pi.tool.Runner.Meta, about: "Send a non-blocking update to the parent. Identical updates send once per task attempt. Set final:true only for your complete final report, as your last tool call; repeat that exact report as your final answer. A received final report suppresses redundant success follow-ups, not new results or failures.", snippet: "Send the parent a non-blocking update or finding.", schema: object("\"message\":{\"type\":\"string\"},\"level\":{\"type\":\"string\",\"enum\":[\"info\",\"warning\",\"error\"],\"default\":\"info\"},\"final\":{\"type\":\"boolean\",\"description\":\"Complete final report; no further tool work. Repeat this exact message as your final answer.\",\"default\":false}", "\"message\"") },
+        pi.tool.Def { name: "send_agent_message", runner: pi.tool.Runner.Meta, about: "Send a non-blocking message to another subagent in this run (delivered to its mailbox; it will see it via poll_agent_messages). Use 'leader' to message the parent instead. Messages are small and bounded — no long transcripts.", snippet: "Send a short message to a sibling subagent or the leader.", schema: object("\"to\":{\"type\":\"string\",\"description\":\"Task id of a sibling (e.g. task_2), or 'leader'\"},\"message\":{\"type\":\"string\",\"description\":\"Short message (keep under ~500 chars)\"},\"final\":{\"type\":\"boolean\",\"description\":\"For to:leader only: complete final report, same contract as notify_parent final:true.\",\"default\":false}", "\"to\",\"message\"") },
+        pi.tool.Def { name: "poll_agent_messages", runner: pi.tool.Runner.Meta, about: "Check your mailbox for messages from sibling subagents. Returns and clears all pending messages. Call it before acting on assumptions about other agents' results.", snippet: "Check for messages from other subagents.", schema: object("", "") },
+    ]
+    out
+}
+
+/// Whether this process is a subagent.
+pub fn is_child() -> bool needs { std.sys.Env } { std.sys.Env.var("PI_BLOOD_SUBAGENT").is_some() }
+
+pub fn is_tool(name: str) -> bool { leader_tools().any({ d => d.name == name }) || TALK.split(",").contains(name) }
+
+/// Whether this host can run subagents: a supervisor serves it and it is no child itself.
+pub fn available(h: pi.host.Host) -> bool { h.agents.len_linear() > 0 }
+
+/// Tells the supervisor that the board has work for it. A full bell has rung already.
+pub fn ring(bells: Vec<std.sync.Sink<u8>>) { if bells.len_linear() > 0 { let _ = bells[0].try_send(1) } }
+
+/// Runs one of the tools of this module.
+pub fn call(mut h: pi.host.Host, name: str, args: std.json.Value) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    if TALK.split(",").contains(name) { return talk(mut h, name, args) }
+    if !available(h) { return pi.tool.bad("Subagents are not available here.") }
+    let run = pi.tool.text_at(args, "runId")
+    let task = pi.tool.text_at(args, "taskId")
+    let now = pi.now_ms()
+    if name == "subagent_core" { return spawn(mut h, args) }
+    if name == "subagent_models" { return catalog_outcome(h) }
+    if name == "subagent_pending" {
+        let items: Vec<str> = std.sync.Shared.with_mutex(h.agents[0], { mut b =>
+            let out: Vec<str> = []
+            for a in b.asks {
+                let agent = ""
+                if b.find(a.run, a.task) is .Some((i, j)) { agent = b.runs[i].tasks[j].agent.clone() }
+                out.push("{\"id\":${pi.tool.quoted(a.id)},\"runId\":${pi.tool.quoted(a.run)},\"taskId\":${pi.tool.quoted(a.task)},\"agent\":${pi.tool.quoted(agent)}}")
+            }
+            out
+        })
+        return pi.tool.ok("[${std.text.join(items, ",")}]")
+    }
+    if name == "subagent_runs" {
+        let items: Vec<str> = std.sync.Shared.with_mutex(h.agents[0], { mut b =>
+            let out: Vec<str> = []
+            for r in b.runs {
+                let tasks: Vec<str> = []
+                for t in r.tasks { tasks.push("{\"id\":${pi.tool.quoted(t.id)},\"agent\":${pi.tool.quoted(t.agent)},\"status\":${pi.tool.quoted(t.status)}}") }
+                out.push("{\"id\":${pi.tool.quoted(r.id)},\"status\":${pi.tool.quoted(r.status)},\"tasks\":[${std.text.join(tasks, ",")}]}")
+            }
+            out
+        })
+        return pi.tool.ok("[${std.text.join(items, ",")}]")
+    }
+    if name == "subagent_cancel" {
+        let stopped: (u64, bool) = std.sync.Shared.with_mutex(h.agents[0], { mut b => (b.cancel_run(run, now), b.run_at(run).is_some()) })
+        if !stopped.1 { return unknown(run) }
+        return pi.tool.ok("Canceled ${stopped.0} task${if stopped.0 == 1 { "" } else { "s" }} in run $run.")
+    }
+    if name == "reply_subagent" {
+        let message = pi.tool.text_at(args, "message")
+        if !std.sync.Shared.with_mutex(h.agents[0], { mut b => b.reply(run, task, message) }) { return pi.tool.bad("No pending question for $run/$task.") }
+        return pi.tool.ok("Reply delivered to $run/$task. The child will resume.")
+    }
+    if name == "steer_subagent" {
+        let message = pi.tool.text_at(args, "message")
+        // A named task of a known run is taken as said, as upstream does, whether or not a child is there to hear it.
+        if !std.sync.Shared.with_mutex(h.agents[0], { mut b => b.steer(run, task, message) || (!task.is_empty() && b.run_at(run).is_some()) }) { return pi.tool.bad("No running task(s) for $run${if task.is_empty() { "" } else { "/$task" }}.") }
+        return pi.tool.ok("Steering message queued for $run${if task.is_empty() { " (all running tasks)" } else { "/$task" }}.")
+    }
+    if name == "resume_subagent" { return resume_outcome(mut h, run, task, args) }
+    if name == "await_subagent" {
+        let limit = pi.tool.count_at(args, "timeoutMs", 0)
+        let .Some(got) = wait(h, run, limit) else { return unknown(run) }
+        let shown = summary(got.run)
+        std.sync.Shared.with_mutex(h.agents[0], { mut b => b.cover(run, shown.covered) })
+        let heard = unreported(got.run, got.intercom, shown.covered)
+        let text = shown.text.clone()
+        if !heard.is_empty() { text = "$text\n\nIntercom while waiting:\n${std.text.join(intercom_lines(heard), "\n")}" }
+        if got.interrupted { text = "$text${interrupt_notice(got.run)}" }
+        return pi.tool.ok(text)
+    }
+    let found: Option<Run> = std.sync.Shared.with_mutex(h.agents[0], { mut b => if b.run_at(run) is .Some(i) { .Some(b.runs[i].clone()) } else { .None } })
+    let .Some(r) = found else { return unknown(run) }
+    if name == "subagent_status" {
+        let lines = compact_lines(r, now)
+        let files: Vec<str> = []
+        for t in r.tasks { if !t.session_file.is_empty() { files.push("${t.id} (${t.agent}): ${t.session_file}") } }
+        if !files.is_empty() {
+            lines.push("")
+            lines.push("Live session files (tail -f to watch):")
+            for f in files { lines.push(f.clone()) }
+        }
+        return pi.tool.ok(std.text.join(lines, "\n"))
+    }
+    if name == "subagent_result" {
+        let shown = result(r, task)
+        std.sync.Shared.with_mutex(h.agents[0], { mut b => b.cover(run, shown.covered) })
+        return pi.tool.ok(shown.text)
+    }
+    pi.tool.bad("Tool $name not found")
+}
+
+fn unknown(run: str) -> pi.tool.Outcome { pi.tool.bad("Unknown runId: $run") }
+
+/// What a wait saw.
+pub struct Waited { run: Run, intercom: Vec<Parked> = [], interrupted: bool = false }
+
+/// Waits until the run is over and saved, a child of it speaks, `limit_ms` passes (0 for no limit) or the user
+/// stops the leader.
+pub fn wait(h: pi.host.Host, run: str, limit_ms: u64) -> Option<Waited> needs { pi.Crew } { wait_on(h.agents[0], h.stop, run, limit_ms) }
+
+pub fn wait_on(board: std.sync.Shared<std.sync.Mutex<Board>>, stop: std.tasks.CancelSource, run: str, limit_ms: u64) -> Option<Waited> needs { pi.Crew } {
+    let entered: Option<bool> = std.sync.Shared.with_mutex(board, { mut b =>
+        let .Some(i) = b.run_at(run) else { return .None }
+        if b.runs[i].ended { return .Some(false) }
+        b.waiting.push(Waiter { run: run.clone() })
+        .Some(true)
+    })
+    let waiting = entered?
+    let began = std.sys.Clock.now()
+    let interrupted = false
+    while waiting {
+        if std.sync.Shared.with_mutex(board, { mut b => b.wait_over(run) }) { break }
+        if stop.is_cancelled() { interrupted = true; break }
+        if limit_ms > 0 && std.sys.Clock.now() - began >= limit_ms * 1000000 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sync.Shared.with_mutex(board, { mut b => b.leave(run, waiting, interrupted) })
+}
+
+fn Board.wait_over(b: Board, run: str) -> bool {
+    if b.closed || !b.served { return true }
+    let .Some(i) = b.run_at(run) else { return true }
+    b.runs[i].ended || b.waiting.any({ w => w.run == run && !w.msgs.is_empty() })
+}
+
+/// Ends a wait: what it saw, and what was parked for it.
+fn Board.leave(mut b: Board, run: str, waiting: bool, interrupted: bool) -> Option<Waited> {
+    let msgs: Vec<Parked> = []
+    if waiting {
+        if b.waiting.find_index({ w => w.run == run }) is .Some(at) {
+            msgs = b.waiting[at].msgs.clone()
+            let _ = try b.waiting.remove(at)
+        }
+    }
+    let i = b.run_at(run)?
+    .Some(Waited { run: b.runs[i].clone(), intercom: msgs, interrupted })
+}
+
+/// The messages heard while waiting that the summary does not show already.
+pub fn unreported(run: Run, msgs: Vec<Parked>, covered: Vec<str>) -> Vec<Parked> {
+    let out: Vec<Parked> = []
+    for m in msgs {
+        let shown = covered.contains(m.task) && run.tasks.any({ t =>
+            t.id == m.task && t.status == "completed" && (m.kind == "done" || (m.kind == "notify" && m.last && t.final_text.trim() == m.text.trim()))
+        })
+        if !shown { out.push(m.clone()) }
+    }
+    out
+}
+
+fn intercom_lines(msgs: Vec<Parked>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in msgs { out.push("- [${if m.kind == "notify" && m.last { "final" } else { m.kind }}] ${m.agent} (${m.task}): ${cap(m.text)}") }
+    out
+}
+
+/// `steer_subagent`, and typing into a running subagent's view.
+pub fn Board.steer(mut b: Board, run: str, task: str, message: str) -> bool {
+    let .Some(i) = b.run_at(run) else { return false }
+    let found: Vec<str> = []
+    for t in b.runs[i].tasks {
+        if (task.is_empty() || t.id == task) && (t.status == "running" || t.status == "awaiting_parent") { found.push(t.id.clone()) }
+    }
+    for id in found { b.send.push((key(run, id), "{\"type\":\"steer\",\"message\":${pi.tool.quoted(message)}}")) }
+    !found.is_empty()
+}
+
+/// Puts a finished task back in the queue. The reason when it cannot.
+pub fn Board.resume(mut b: Board, run: str, task: str, message: str, completed_too: bool) -> str {
+    let .Some((i, j)) = b.find(run, task) else { return "Unknown $run/$task." }
+    let t = b.runs[i].tasks[j].clone()
+    if !t.done() { return "$task is still ${t.status} — use steer_subagent." }
+    if t.status == "completed" && !completed_too { return "$task completed — spawn a new task instead." }
+    if t.session_file.is_empty() { return "$task has no session file to resume (never started) — respawn it." }
+    if !t.settled { return "$task is already live." }
+    if !b.runs[i].done() { return "Run $run is still ${b.runs[i].status} — wait for it to settle before resuming." }
+    b.forget(run, task)
+    b.runs[i].status = "running"
+    b.runs[i].ended = false
+    b.runs[i].tasks[j] = Task {
+        id: t.id.clone(), agent: t.agent.clone(), task: t.task.clone(), cwd: t.cwd.clone(), needs: t.needs.clone(), wave: t.wave, prompt: t.prompt.clone(),
+        tools: t.tools.clone(), agent_file: t.agent_file.clone(), model: t.model.clone(), provider: t.provider.clone(), thinking: t.thinking.clone(),
+        max_runtime_ms: t.max_runtime_ms, usage: t.usage, turns: t.turns, tool_calls: t.tool_calls, session_file: t.session_file.clone(), branch: t.branch.clone(),
+        stacked_on: t.stacked_on.clone(),
+        resume: if message.trim().is_empty() { "Your previous turn ended with an error (${if t.error.is_empty() { "unknown" } else { t.error }}). Resume where you left off: briefly recap what you already did and what remains, then continue and finish the original task." } else { message.trim().clone() },
+    }
+    b.dirty = true
+    ""
+}
+
+fn resume_outcome(mut h: pi.host.Host, run: str, task: str, args: std.json.Value) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let found: Option<Task> = std.sync.Shared.with_mutex(h.agents[0], { mut b => if b.find(run, task) is .Some((i, j)) { .Some(b.runs[i].tasks[j].clone()) } else { .None } })
+    let .Some(t) = found else { return pi.tool.bad("Unknown $run/$task.") }
+    if !t.session_file.is_empty() && !(std.sys.Fs.exists(t.session_file) ?? false) { return pi.tool.bad("$task has no session file to resume (never started) — respawn it.") }
+    let (asked, given) = pi.mode.resumed(h.task_rule.clone(), pi.tool.text_at(args, "model"), pi.tool.text_at(args, "thinking"))
+    let level: str = if given.is_empty() { t.thinking.clone() } else { given.clone() }
+    // The model the task had is gone: it is revived and fails at once, without a child.
+    let gone = ""
+    // A matching agent file's model wins over the one asked for here, as when the task was spawned.
+    let file = agent_file(t.agent, t.task, t.cwd, h.home)
+    let filed: str = if file is .Some(f) { f.model.clone() } else { "" }
+    let wanted: str = if !filed.is_empty() { filed.clone() } else if !asked.is_empty() { asked.clone() } else if t.model.is_empty() { "" } else { "${t.provider}/${t.model}" }
+    let model: Option<pi.model.Model> = if wanted.is_empty() { .None } else {
+        match resolve_model(h.leader, wanted) {
+            .Ok(m) => .Some(m.clone()),
+            .Err(why) => { if filed.is_empty() && !asked.is_empty() { return pi.tool.bad(why) }; gone = why.clone(); .None }
+        }
+    }
+    let kept = level.clone()
+    let note = ""
+    if model is .Some(m) {
+        if extension_only(h.leader, m) is .Some(why) { return pi.tool.bad("$why Pass `model` with one from subagent_models.") }
+        if !level.is_empty() && m.clamp(level) != level {
+            kept = m.clamp(level)
+            note = " Adjusted thinking $level → $kept (${m.provider}/${m.id} does not accept $level)."
+        }
+    }
+    let why: str = std.sync.Shared.with_mutex(h.agents[0], { mut b =>
+        let why = b.resume(run, task, pi.tool.text_at(args, "message"), false)
+        if why.is_empty() {
+            if b.find(run, task) is .Some((i, j)) {
+                b.runs[i].tasks[j].thinking = kept.clone()
+                if model is .Some(m) {
+                    b.runs[i].tasks[j].model = m.id.clone()
+                    b.runs[i].tasks[j].provider = m.provider.clone()
+                }
+                if !gone.is_empty() {
+                    b.runs[i].tasks[j].status = "failed"
+                    b.runs[i].tasks[j].error = gone.clone()
+                    b.runs[i].tasks[j].resume = ""
+                    b.runs[i].tasks[j].ended_ms = pi.now_ms()
+                    b.task_settled(i, j)
+                    b.end_runs(pi.now_ms())
+                }
+            }
+        }
+        why.clone()
+    })
+    if !why.is_empty() { return pi.tool.bad(why) }
+    ring(h.bells)
+    let on = if asked.is_empty() { "" } else { " on $asked" }
+    let branch = if t.branch.is_empty() { "" } else { ", branch ${t.branch}" }
+    pi.tool.ok("Resumed $run/$task (${t.agent})$on from ${t.session_file}$branch.$note\nNext: subagent_status({ runId: \"$run\" }) to confirm it is running; completion will notify you.")
+}
+
+// ---- spawning ----
+
+/// A new run for `call`, or why none: a bad graph or model stops it before any child starts.
+pub fn make_run(h: pi.host.Host, call: Call) -> Result<Run, str> needs { pi.World, std.tasks.Tasks } {
+    let edges = match resolve_needs(call.specs, call.mode) { .Ok(e) => e.clone(), .Err(why) => return .Err(why.clone()) }
+    let ids: Vec<str> = []
+    for i in 0..call.specs.len() { ids.push(id_of(call.specs[i], i)) }
+    let levels = waves(ids, edges)
+    let tasks: Vec<Task> = []
+    for i in 0..call.specs.len() {
+        let spec = call.specs[i].clone()
+        let cwd = if spec.cwd.is_empty() { h.cwd.clone() } else { pi.tools.resolve(spec.cwd, h.cwd, h.home) }
+        route(h, mut spec)
+        let file = agent_file(spec.agent, spec.task, cwd, h.home)
+        let from_file: str = if file is .Some(f) { f.model.clone() } else { "" }
+        let asked: str = if from_file.is_empty() { spec.model.clone() } else { from_file.clone() }
+        let model = match resolve_model(h.leader, asked) {
+            .Ok(m) => m.clone(),
+            .Err(why) => return .Err(refused(ids[i], spec, why, file, from_file)),
+        }
+        if extension_only(h.leader, model) is .Some(why) { return .Err(refused(ids[i], spec, "$why Name a model from subagent_models.", file, from_file)) }
+        if thinking_problem(model, spec.thinking) is .Some(why) { return .Err(refused(ids[i], spec, why, file, from_file)) }
+        let file_tools: Vec<str> = if file is .Some(f) { f.tools.clone() } else { [] }
+        let (tools, tools_note) = toolset(spec, file_tools)
+        let prompt: str = if file is .Some(f) { f.body.clone() } else { spec.prompt.clone() }
+        tasks.push(Task {
+            id: ids[i].clone(), agent: spec.agent.clone(), task: spec.task.clone(), cwd, needs: edges[i].clone(), wave: levels[i], prompt, tools, tools_note,
+            agent_file: if file is .Some(f) { f.path.clone() } else { "" },
+            model: if model.is_none() { "" } else { model.id.clone() }, provider: if model.is_none() { "" } else { model.provider.clone() },
+            thinking: if spec.thinking.is_empty() { "" } else { model.clamp(spec.thinking) }, max_runtime_ms: spec.max_runtime_ms,
+        })
+    }
+    .Ok(Run {
+        id: "run_${base36(pi.now_ms())}_${pi.random_hex(3)}", mode: call.mode.clone(), status: "queued", notify_per_task: call.notify_per_task,
+        concurrency: if call.mode == "single" { 1 } else { call.concurrency }, created_ms: pi.now_ms(), tasks,
+    })
+}
+
+fn refused(id: str, spec: Spec, why: str, file: Option<AgentFile>, from_file: str) -> str {
+    let where_ = if file is .Some(f) && !from_file.is_empty() { " (from agent file ${f.path}, which overrides the requested model${if spec.model.is_empty() { "" } else { " \"${spec.model}\"" }})" } else { "" }
+    "Task $id (${spec.agent}): $why$where_"
+}
+
+fn base36(n: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let left = n
+    loop {
+        let d = left % 36
+        out = "${digits[d..d + 1]}$out"
+        left = left / 36
+        if left == 0 { return out }
+    }
+}
+
+/// A parent's `--api-key`. Not an argument of the child, which every user of the machine can read with `ps`.
+const RUN_KEY: str = "PI_BLOOD_RUN_KEY";
+
+/// The key a parent handed over, "" without one. It leaves the environment, so that commands and servers
+/// started from here do not get it.
+pub fn take_run_key() -> str needs { std.sys.Env, pi.proxy.Setter } {
+    let key = std.sys.Env.var(RUN_KEY) ?? return ""
+    let _ = pi.proxy.Setter.unsetenv(c"PI_BLOOD_RUN_KEY")
+    key
+}
+
+/// What a child on `provider` gets of the run's `--api-key`: a key goes to no provider but its own.
+pub fn key_vars(env: Env, provider: str) -> Vec<str> {
+    if env.run_key.is_empty() || env.key_provider != provider { [] } else { ["$RUN_KEY=${env.run_key}"] }
+}
+
+fn child_env(dir: str) -> Vec<str> needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    env = std.sys.EnvMap.set(move env, "PI_BLOOD_DIR", dir) ?? std.sys.Env.snapshot()
+    env = std.sys.EnvMap.set(move env, "PI_BLOOD_SUBAGENT", "1") ?? std.sys.Env.snapshot()
+    let out: Vec<str> = []
+    for e in env.entries_bytes() { out.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+    out
+}
+
+/// Puts the run on the board, where the supervisor finds it.
+pub fn begin(h: pi.host.Host, run: Run) needs { std.sys.Process, std.sys.Env } {
+    let (run_key, key_provider) = if h.leader.models.is_empty() { ("", "") } else { (h.leader.models[0].override_key.clone(), h.leader.models[0].override_provider.clone()) }
+    let env = Env {
+        exe: if h.exe.is_empty() { pi.host.own() } else { h.exe.clone() }, dir: h.dir.clone(), session_file: h.leader.session.clone(), trusted: h.trusted, titles: h.titles,
+        vars: child_env(h.dir), run_key, key_provider,
+    }
+    std.sync.Shared.with_mutex(h.agents[0], { mut b =>
+        b.env = env.clone()
+        b.runs.push(run.clone())
+        b.dirty = true
+    })
+    ring(h.bells)
+}
+
+fn spawn(mut h: pi.host.Host, args: std.json.Value) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let call = match read_call(args) { .Ok(c) => c.clone(), .Err(why) => return pi.tool.bad(why) }
+    let run = match make_run(h, call) { .Ok(r) => r.clone(), .Err(why) => return pi.tool.bad(why) }
+    probe_models(h, mut run)
+    begin(h, run)
+    if !call.auto_await {
+        let n = run.tasks.len()
+        return pi.tool.ok("Background run started: ${run.id} (${run.mode}, $n task${if n > 1 { "s" } else { "" }}).\nNext: call subagent_status({ runId: \"${run.id}\" }) now to confirm the tasks actually started before doing anything else.\nAfter that, completion will notify you — if you have no other work, end your turn instead of waiting.\nOther tools: subagent_result / reply_subagent / steer_subagent / resume_subagent / subagent_cancel.")
+    }
+    let heard: Vec<Parked> = []
+    let last: Option<Waited> = .None
+    loop {
+        let .Some(got) = wait(h, run.id, 0) else { break }
+        for m in got.intercom { heard.push(m.clone()) }
+        last = .Some(got.clone())
+        if got.run.ended || got.interrupted || got.intercom.any({ m => m.kind == "ask" }) { break }
+    }
+    let .Some(got) = last else { return unknown(run.id) }
+    let shown = summary(got.run)
+    std.sync.Shared.with_mutex(h.agents[0], { mut b => b.cover(run.id, shown.covered) })
+    let asks: Vec<Parked> = []
+    for m in heard { if m.kind == "ask" { asks.push(m.clone()) } }
+    let parts: Vec<str> = [shown.text.clone()]
+    let others: Vec<Parked> = []
+    for m in unreported(got.run, heard, shown.covered) { if m.kind != "ask" { others.push(m.clone()) } }
+    if !others.is_empty() { parts.push("\nIntercom while waiting:\n${std.text.join(intercom_lines(others), "\n")}") }
+    if !asks.is_empty() {
+        let lines: Vec<str> = []
+        for a in asks { lines.push("- ${a.agent} (${a.task}): ${a.text}\n  reply_subagent({ runId: \"${run.id}\", taskId: \"${a.task}\", message: ... })") }
+        parts.push("\n${asks.len()} child(ren) waiting for your answer:\n${std.text.join(lines, "\n")}\nAnswer each, then await_subagent again for the result.")
+    }
+    if got.interrupted { parts.push(interrupt_notice(got.run)) }
+    pi.tool.ok(std.text.join(parts, "\n"))
+}
+
+// ---- the talk tools of a child ----
+
+/// Sends the call to the leader over the RPC channel and waits for its answer.
+fn talk(mut h: pi.host.Host, name: str, args: std.json.Value) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    if h.screen.len_linear() == 0 { return pi.tool.bad("There is no parent to talk to.") }
+    let id = "sub-${pi.random_hex(6)}"
+    h.screen[0].emit("{\"type\":\"extension_ui_request\",\"id\":\"$id\",\"method\":\"subagent\",\"tool\":\"$name\",\"args\":${args.encode()}}")
+    loop {
+        if h.stop.is_cancelled() { return pi.tool.bad("Operation aborted") }
+        let line = if h.answers.recv_timeout(20000000) is .Ok(l) { l.clone() } else { continue }
+        if line == pi.ext.GONE { return pi.tool.bad("(parent unreachable)") }
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "id") != id { continue }
+        let text = pi.tool.text_at(v, "value")
+        return if pi.tool.flag_at(v, "isError", false) { pi.tool.bad(text) } else { pi.tool.ok(text) }
+    }
+}
+
+// ---- the leader's loop ----
+
+/// Notes what a tool call needs to know about the agent. Call before each of its prompts.
+pub fn lead(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    if !available(a.host) { return }
+    a.host.leader = Leader { model: a.model.clone(), thinking: a.thinking.clone(), models: [a.models.clone()], scoped: a.scope.clone(), session: a.session.path.clone() }
+    follow_session(mut a)
+}
+
+/// When the leader works in another session now, the runs of the old one end and those of the new one come back.
+pub fn follow_session(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    if !available(a.host) { return }
+    let path = a.session.path.clone()
+    let before: str = std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.env.session_file.clone() })
+    if before == path { return }
+    tidy(a.host.cwd)
+    let now = pi.now_ms()
+    let file = sidecar(path)
+    let saved: str = if file.is_empty() { "" } else { std.sys.Fs.read_text(file) ?? "" }
+    std.sync.Shared.with_mutex(a.host.agents[0], { mut b =>
+        if !before.is_empty() {
+            for r in b.listed() { let _ = b.cancel_run(r.id, now) }
+            b.runs = []
+            b.notices = []
+            b.waiting = []
+            b.asks = []
+            b.mail = []
+        }
+        for r in decode(saved, now) { if b.run_at(r.id) is .None { b.runs.push(r.clone()) } }
+        if !saved.is_empty() { sweep_temporary(file) }
+        b.env.session_file = path.clone()
+    })
+    ring(a.host.bells)
+}
+
+/// The held notices that are due: at a turn's end only those that steer, else all.
+pub fn notices(a: pi.agent.Agent, steer_only: bool) -> str {
+    if !available(a.host) { return "" }
+    std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.take_notices(steer_only) })
+}
+
+/// Whether a notice waits while the leader is idle.
+pub fn waiting(a: pi.agent.Agent) -> bool {
+    if !available(a.host) { return false }
+    std.sync.Shared.with_mutex(a.host.agents[0], { mut b => !b.notices.is_empty() })
+}
+
+/// Whether no subagent runs that could have something to tell.
+pub fn quiet(h: pi.host.Host) -> bool { !available(h) || std.sync.Shared.with_mutex(h.agents[0], { mut b => b.quiet() }) }
+
+/// While the leader is idle, what waits starts a turn of its own.
+pub fn idle(mut a: pi.agent.Agent) {
+    let text = notices(a, false)
+    // Upstream's subagents are an extension, so `input` handlers hear these as sent by one.
+    if !text.is_empty() { a.host.ext.say.push("${pi.ext.SAID}$text") }
+}

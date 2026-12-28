@@ -1,0 +1,95 @@
+/// OpenRouter's sign-in, upstream's `auth/oauth/openrouter.ts`: PKCE against a loopback callback, which gives a
+/// permanent API key instead of tokens that expire.
+namespace pi.openrouter
+
+pub fn base() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("PI_OPENROUTER_AUTH_URL") ?? "https://openrouter.ai" }
+
+pub fn provider() -> pi.login.Provider needs { std.sys.Env } {
+    pi.login.Provider { id: "openrouter", name: "OpenRouter", client_id: "", token: "${base()}/api/v1/auth/keys", authorize: "${base()}/auth" }
+}
+
+fn detail(v: std.json.Value) -> str {
+    for key in ["error_description", "message", "error"] {
+        let text = pi.tool.text_at(v, key)
+        if !text.is_empty() { return text }
+    }
+    if v.get_view("error") is .Some(e) { pi.tool.text_at(e, "message") } else { "" }
+}
+
+fn exchange(p: pi.login.Provider, code: str, verifier: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let body = pi.login.body_of(true, [("code", code.clone()), ("code_verifier", verifier.clone()), ("code_challenge_method", "S256")])
+    let a = match pi.login.send(p.token, body, true) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    if a.status >= 300 {
+        let why = pi.ansi.clean(detail(a.v))
+        return .Err("OpenRouter OAuth key exchange failed (HTTP ${a.status})${if why.is_empty() { "" } else { ": $why" }}")
+    }
+    let key = pi.tool.text_at(a.v, "key")
+    if key.is_empty() { return .Err("OpenRouter OAuth response carries no \"key\"") }
+    .Ok("{\"type\":\"oauth\",\"access\":${pi.tool.quoted(key)},\"refresh\":\"\",\"expires\":9007199254740991}")
+}
+
+/// Turns away a browser that comes back while the first code is being exchanged.
+fn busy(listener: std.os.Fd, done: std.sync.Atomic<bool>) needs { pi.Crew, std.sys.Net } {
+    while !done.load(std.sync.Ordering.Acquire) {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        let b = std.bytes.Bytes.new()
+        let patience = std.sys.Clock.now() + 2000000000
+        // Closing with the request unread would reset the connection before the page is read.
+        while !std.text.from_utf8_lossy(b).contains("\r\n\r\n") && std.sys.Clock.now() < patience && b.len() < 16384 {
+            if (std.sys.Net.recv_upto(fd, mut b, 4096) ?? 0) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 409 Conflict\r\nconnection: close\r\n\r\nThis sign-in is already being completed.")
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// The code in a pasted redirect address, query or bare code.
+fn pasted_code(line: str) -> str {
+    let value = line.trim().clone()
+    if value.contains("://") { return pi.oauth.query(value, "code") }
+    if value.contains("code=") { return pi.oauth.query("?$value", "code") }
+    value
+}
+
+pub fn sign_in(p: pi.login.Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    if stop.is_cancelled() { return .Err("Login cancelled") }
+    let secret = match pi.login.pkce() { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let listener = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = move listener else { return .Err("could not listen for the browser") }
+    defer std.sys.Net.close_quiet(move listener)
+    defer pi.oauth.turn_away(listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener) ?? return .Err("could not listen for the browser")
+    // OpenRouter sends no `state`; the random path keeps stray requests from completing the sign-in.
+    let path = "/oauth/callback/${pi.random_hex(16)}"
+    let host = std.sys.Env.var_non_empty("PI_OAUTH_CALLBACK_HOST") ?? "127.0.0.1"
+    let url = "${p.authorize}?${pi.oauth.form([("callback_url", "http://$host:$port$path"), ("code_challenge", secret.challenge.clone()), ("code_challenge_method", "S256")])}"
+    tell("Open this URL to sign in:\n  $url")
+    if p.open { pi.oauth.browse(url) }
+    let deadline = std.sys.Clock.now() + pi.login.WAIT_S * 1000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try pi.oauth.arrived(listener, path, "", 1, stop)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target, fd } = move came
+            let code = pi.oauth.query(target, "code")
+            let done = std.sync.Atomic<bool>.new(false)
+            let out = scope {
+                let late = fork { busy(listener, done) }
+                let out = if code.is_empty() { Result<str, str>.Err(pi.login.denied(p.name, target)) } else { exchange(p, code, secret.verifier) }
+                done.store(true, std.sync.Ordering.Release)
+                std.tasks.Task.join_ok(move late)
+                out
+            }
+            pi.oauth.answer_page(move fd, p.name, target, match out { .Ok(_) => "", .Err(why) => why.clone() })
+            return out
+        }
+        if stop.is_cancelled() { return .Err("Login cancelled") }
+        let .Some(line) = pasted() else { return .Err("Login cancelled") }
+        if !line.is_empty() {
+            let code = pasted_code(line)
+            return if code.is_empty() { .Err("Missing authorization code") } else { exchange(p, code, secret.verifier) }
+        }
+    }
+    .Err("nobody signed in within ${pi.login.WAIT_S / 60} minutes")
+}

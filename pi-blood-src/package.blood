@@ -1,0 +1,32 @@
+Package {
+    name: "pi"
+    version: "0.1.5-alpha"
+    entry: "pi.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["pi_js_*", "kill", "getpid", "pi_shift_down", "pi_word_bounds", "pi_forget_resume_token", "pi_quiet_broken_pipe", "pi_typed_ahead", "pi_resize_fd", "pi_resize_seen", "pi_test_broken_pipe", "setenv", "unsetenv"]
+        common: Link {
+            c_sources: ["vendor/quickjs/pi_js.c", "vendor/quickjs/quickjs-amalgam.c", "native/modifiers.c", "native/words.c"]
+            include_dirs: ["vendor/quickjs"]
+            c_flags: ["-std=gnu11", "-O2", "-w"]
+        }
+        macos: Link { libs: ["icucore"] }
+    }
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+    toolchain: "0.0.23"
+}

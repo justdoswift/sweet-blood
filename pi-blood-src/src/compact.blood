@@ -1,0 +1,739 @@
+namespace pi.compact
+
+/// Tokens kept free for the next reply and tool results.
+const RESERVE: u64 = 16384;
+/// Recent tokens that survive a compaction word for word.
+const KEEP: u64 = 20000;
+/// Characters of one tool result that reach the summarizer.
+const MAX_RESULT: u64 = 2000;
+const IMAGE: u64 = 4800;
+
+pub const SYSTEM: str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+const FIRST: str = "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or \"(none)\" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or \"(none)\" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages.";
+
+const UPDATE: str = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed
+- UPDATE \"Next Steps\" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages.";
+
+const TURN_PREFIX: str = "The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.
+
+Create a concise checkpoint of the user's request and the progress shown above. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.
+
+## Original Request
+[What did the user ask for?]
+
+## Progress So Far
+- [Key decisions and work completed in these messages]
+
+## Context Needed to Continue
+- [Information from these messages needed to understand the later work]
+
+Only summarize information explicitly present above. Do not infer or recreate later messages.";
+
+/// Upstream's token count of one message: four characters each, and a flat rate for images.
+pub fn weigh(m: pi.message.Message) -> u64 {
+    let chars = match m {
+        .User { text, images, size, .. } => (size ?? pi.estimate.units(text)) + images.len() * IMAGE,
+        .Result { text, images, .. } => pi.estimate.units(text) + images.len() * IMAGE,
+        .System { change, .. } => pi.estimate.units(change.render()) + if change.added.len() > 0 { pi.estimate.units(pi.tool.declare(change.added)) } else { 0 },
+        .Assistant { reply } => {
+            let n: u64 = 0
+            for b in reply.blocks {
+                n += match b { .Text { text } => pi.estimate.units(text), .Thinking { text, .. } => pi.estimate.units(text), .Call { name, args, .. } => pi.estimate.units(name) + pi.estimate.units(args) }
+            }
+            n
+        }
+    }
+    (chars + 3) / 4
+}
+
+/// What the provider counted for a reply that can be trusted: not failed and not all zero.
+pub fn counted(m: pi.message.Message) -> u64 {
+    let .Assistant { reply } = m else { return 0 }
+    if reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted { return 0 }
+    reply.usage.total()
+}
+
+/// The last trusted count plus an estimate of the messages after it.
+pub fn estimate(messages: Vec<pi.message.Message>) -> pi.estimate.Estimate {
+    let found: Option<u64> = .None
+    let used: u64 = 0
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if counted(messages[i]) > 0 { found = .Some(i); used = counted(messages[i]); break }
+    }
+    let after: u64 = 0
+    let from = if found is .Some(at) { at + 1 } else { 0 }
+    for k in from..messages.len() { after += weigh(messages[k]) }
+    pi.estimate.Estimate { tokens: used + after, usage_tokens: used, trailing: after, last_usage: found }
+}
+
+/// Tokens the next request will carry.
+pub fn size(messages: Vec<pi.message.Message>) -> u64 { estimate(messages).tokens }
+
+fn messages_of(items: Vec<(u64, Option<pi.message.Message>)>) -> Vec<pi.message.Message> {
+    let out: Vec<pi.message.Message> = []
+    for (_, m) in items { if m is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+/// The estimate of the context the branch `leaf` of `s` replays to. A count taken before a later context
+/// edit or compaction measured another prompt, so then everything is estimated, plus `base_tokens` for the
+/// system prompt and tools.
+pub fn projected(s: pi.session.Session, leaf: str, base_tokens: u64) -> pi.estimate.Estimate {
+    let items = s.projection(leaf)
+    let found = estimate(messages_of(items))
+    if found.last_usage is .Some(at) {
+        let n: u64 = 0
+        let entry: Option<u64> = .None
+        for (i, m) in items {
+            if m is .None { continue }
+            if n == at { entry = .Some(i); break }
+            n += 1
+        }
+        let path = s.path_to(leaf)
+        let measured: u64 = 0
+        let invalid: u64 = 0
+        for k in 0..path.len() {
+            if entry is .Some(e) { if path[k] == e { measured = k + 1 } }
+            let kind = s.entries[path[k]].kind.clone()
+            if kind == "context_edit" || kind == "compaction" { invalid = k + 1 }
+        }
+        if measured > invalid { return found }
+    }
+    // The transcript records the prompt; an extension can replace it for a run, and then `base_tokens` is larger.
+    let total: u64 = 0
+    let recorded: u64 = 0
+    for (_, m) in items {
+        if m is .Some(x) { if x is .System { .. } { recorded += weigh(x) } else { total += weigh(x) } }
+    }
+    total += std.num.max<u64>(recorded, base_tokens)
+    pi.estimate.Estimate { tokens: total, trailing: total }
+}
+
+/// `compaction.reserveTokens` or `compaction.keepRecentTokens`: the model's own override, then the
+/// general value, then the built-in one. `settings` is the `compaction` object.
+pub fn tokens(settings: str, m: pi.model.Model, key: str) -> u64 {
+    let other = if key == "reserveTokens" { RESERVE } else { KEEP }
+    let v = std.json.Value.parse(settings) ?? return other
+    if v.get_view("modelOverrides") is .Some(all) {
+        if all.get_view("${m.provider}/${m.id}") is .Some(own) {
+            if own.get_view(key) is .Some(x) { if x.as_u64() is .Some(n) { return n } }
+        }
+    }
+    pi.tool.count_at(v, key, other)
+}
+
+/// A value as JavaScript prints it, for messages that upstream words that way.
+fn printed(v: std.json.Value) -> str {
+    if v.as_str() is .Some(t) { return t }
+    if v.is_object() { return "[object Object]" }
+    if v.is_array() { return "" }
+    v.encode()
+}
+
+fn bad_count(v: std.json.Value, path: str) -> str {
+    for key in ["reserveTokens", "keepRecentTokens"] {
+        let .Some(x) = v.get_view(key) else { continue }
+        if !(x.as_u64().map({ move n => n < 9007199254740992 }) ?? false) { return "Invalid $path.$key setting: ${printed(x.to_owned())}. Expected a non-negative safe integer." }
+    }
+    ""
+}
+
+/// What is wrong with the `compaction` settings for model `m`, "" when nothing is.
+pub fn invalid(settings: str, m: pi.model.Model) -> str {
+    let v = std.json.Value.parse(settings) ?? return ""
+    let wrong = bad_count(v, "compaction")
+    if !wrong.is_empty() { return wrong }
+    let all = v.get_view("modelOverrides") ?? return ""
+    let own = all.get_view("${m.provider}/${m.id}") ?? return ""
+    let path = "compaction.modelOverrides[\"${m.provider}/${m.id}\"]"
+    if !own.is_object() { return "Invalid $path setting: ${printed(own.to_owned())}. Expected an object." }
+    bad_count(own.to_owned(), path)
+}
+
+pub fn full(used: u64, context: u64, settings: str, m: pi.model.Model) -> bool {
+    context > 0 && (used + tokens(settings, m, "reserveTokens") > context || !invalid(settings, m).is_empty())
+}
+
+pub fn due(messages: Vec<pi.message.Message>, context: u64, settings: str, m: pi.model.Model) -> bool {
+    full(size(messages), context, settings, m)
+}
+
+/// The system prompt and tools, which the session's entries do not hold.
+fn base(a: pi.agent.Agent) -> u64 { (pi.estimate.units(a.system) + pi.estimate.units(pi.tool.declare(a.host.declared())) + 3) / 4 }
+
+/// Whether the conversation is to be compacted before the next request of a run.
+pub fn before_next(a: pi.agent.Agent) -> bool {
+    let m = a.limits_model()
+    full(projected(a.session, a.session.leaf, base(a)).tokens, m.context, a.compaction, m)
+}
+
+/// Where the kept part starts, as an index into the projection, and the turn it splits.
+pub struct Cut { first: u64, turn: Option<u64> = .None }
+
+fn starts_turn(s: pi.session.Session, at: u64, m: Option<pi.message.Message>) -> bool {
+    s.entries[at].kind != "compaction" && m is .Some(.User { .. })
+}
+
+/// Upstream's `findProjectedCutPoint`: keeps about `keep` recent tokens of `items[start..end]`. A tool
+/// result never starts the kept part, since its call would be gone.
+pub fn cut_point(s: pi.session.Session, items: Vec<(u64, Option<pi.message.Message>)>, start: u64, end: u64, keep: u64) -> Cut {
+    let cuts: Vec<u64> = []
+    for i in start..end {
+        if s.entries[items[i].0].kind == "compaction" { continue }
+        if items[i].1 is .Some(m) { if !(m is .Result { .. }) && !(m is .System { .. }) { cuts.push(i) } }
+    }
+    if cuts.len() == 0 { return Cut { first: start } }
+    let n: u64 = 0
+    let over = false
+    let cut = cuts[0]
+    let i = end
+    while i > start {
+        i -= 1
+        let size = if items[i].1 is .Some(m) { weigh(m) } else { 0 }
+        if size == 0 { continue }
+        n += size
+        if n >= keep {
+            over = true
+            cut = cuts[cuts.len() - 1]
+            for c in cuts { if c >= i { cut = c; break } }
+            break
+        }
+    }
+    if over && recovery_suffix(s, items, cut + 1, end) { cut += 1 }
+    while cut > start {
+        if s.entries[items[cut - 1].0].kind == "compaction" || items[cut - 1].1.is_some() { break }
+        cut -= 1
+    }
+    if starts_turn(s, items[cut].0, items[cut].1) { return Cut { first: cut } }
+    let k = cut + 1
+    while k > start {
+        k -= 1
+        if starts_turn(s, items[k].0, items[k].1) { return Cut { first: cut, turn: .Some(k) } }
+    }
+    Cut { first: cut }
+}
+
+/// Whether what follows the last visible input is a recovery attempt and its omissions only, which the
+/// cut moves past. Other metadata must not move it past input that was not sent.
+fn recovery_suffix(s: pi.session.Session, items: Vec<(u64, Option<pi.message.Message>)>, from: u64, end: u64) -> bool {
+    let omitted: Set<str> = Set.new<str>()
+    let attempt = false
+    for i in from..end {
+        let at = items[i].0
+        let kind = s.entries[at].kind.clone()
+        if kind == "compaction" { return false }
+        if kind == "context_edit" { continue }
+        let v = s.value(at)
+        if pi.session.projected(kind, v, true) is .None { continue }
+        if items[i].1.is_some() { return false }
+        let _ = omitted.insert(s.entries[at].id.clone())
+        if kind == "message" && pi.tool.text_at(v.get_view("message") ?? std.json.Value.Null, "role") == "assistant" { attempt = true }
+    }
+    for i in from..end {
+        let at = items[i].0
+        if s.entries[at].kind != "context_edit" { continue }
+        let v = s.value(at)
+        if (v.get_view("replacement").map({ move r => !r.is_null() }) ?? false) && !omitted.contains(pi.tool.text_at(v, "targetId")) { return false }
+    }
+    attempt
+}
+
+/// The files that calls read and changed.
+pub struct Files { read: Set<str>, changed: Set<str> }
+
+pub fn Files.new() -> Files { Files { read: Set.new<str>(), changed: Set.new<str>() } }
+
+fn Files.call(mut f: Files, name: str, args: std.json.Value) {
+    let path = pi.tool.text_at(args, "path")
+    if path.is_empty() { return }
+    if name == "read" { let _ = f.read.insert(path) } else if name == "edit" || name == "write" { let _ = f.changed.insert(path) }
+}
+
+/// Also takes the calls a script made, which are recorded on its result.
+pub fn Files.add(mut f: Files, m: pi.message.Message) {
+    match m {
+        .Assistant { reply } => { for c in reply.calls() { f.call(c.name, std.json.Value.parse(c.args) ?? std.json.Value.Null) } }
+        .Result { calls, .. } => {
+            let v = std.json.Value.parse(calls) ?? return
+            let list = v.get_view("calls") ?? return
+            for i in 0..list.len() {
+                let c = list.at_view(i) ?? break
+                f.call(pi.tool.text_at(c, "name"), c.get_view("arguments").map({ move x => x.to_owned() }) ?? std.json.Value.Null)
+            }
+        }
+        .User { .. } => {}
+        .System { .. } => {}
+    }
+}
+
+/// Adds the lists an earlier summary entry stored.
+pub fn Files.recall(mut f: Files, entry: std.json.Value) {
+    if pi.tool.flag_at(entry, "fromHook", false) { return }
+    let d = entry.get_view("details") ?? return
+    for p in pi.tool.strings_at(d, "readFiles") { let _ = f.read.insert(p.clone()) }
+    for p in pi.tool.strings_at(d, "modifiedFiles") { let _ = f.changed.insert(p.clone()) }
+}
+
+fn sorted(all: Set<str>, without: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in all.items_view() { if !without.contains(p) { out.push(p.clone()) } }
+    out.sort_by({ (a: str, b: str) -> Ordering => a.cmp(b) })
+    out
+}
+
+/// Files only read, and files changed.
+pub fn Files.lists(f: Files) -> (Vec<str>, Vec<str>) { (sorted(f.read, f.changed), sorted(f.changed, Set.new<str>())) }
+
+fn quoted_list(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { out.push(pi.tool.quoted(s)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn details(read: Vec<str>, changed: Vec<str>) -> str { "{\"readFiles\":${quoted_list(read)},\"modifiedFiles\":${quoted_list(changed)}}" }
+
+/// The lists as upstream appends them to a summary.
+pub fn file_sections(read: Vec<str>, changed: Vec<str>) -> str {
+    let out: Vec<str> = []
+    if read.len() > 0 { out.push("<read-files>\n${std.text.join(read, "\n")}\n</read-files>") }
+    if changed.len() > 0 { out.push("<modified-files>\n${std.text.join(changed, "\n")}\n</modified-files>") }
+    if out.len() == 0 { "" } else { "\n\n${std.text.join(out, "\n\n")}" }
+}
+
+fn clipped(text: str) -> str {
+    let all = pi.estimate.units(text)
+    if all <= MAX_RESULT { return text.clone() }
+    let at = text.floor_char_boundary(std.num.min<u64>(text.len(), MAX_RESULT))
+    "${text[0..at]}\n\n[... ${all - MAX_RESULT} more characters truncated]"
+}
+
+fn call_text(name: str, args: str) -> str {
+    let parts: Vec<str> = []
+    let v = std.json.Value.parse(args) ?? std.json.Value.Null
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { parts.push("${keys[i]}=${values[i].encode()}") }
+    }
+    "$name(${std.text.join(parts, ", ")})"
+}
+
+/// The conversation as text, so that the summarizer does not continue it. Thinking is left out.
+pub fn serialize(messages: Vec<pi.message.Message>) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        match m {
+            .User { text, .. } => { if !text.is_empty() { parts.push("[User]: $text") } }
+            .Result { text, .. } => { if !text.is_empty() { parts.push("[Tool result]: ${clipped(text)}") } }
+            .Assistant { reply } => {
+                let said: Vec<str> = []
+                let calls: Vec<str> = []
+                for b in reply.blocks {
+                    match b {
+                        .Text { text } => said.push(text.clone()),
+                        .Thinking { .. } => {}
+                        .Call { name, args, .. } => calls.push(call_text(name, args)),
+                    }
+                }
+                if said.len() > 0 { parts.push("[Assistant]: ${std.text.join(said, "\n")}") }
+                if calls.len() > 0 { parts.push("[Assistant tool calls]: ${std.text.join(calls, "; ")}") }
+            }
+            .System { .. } => {}
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// What a compaction is made from. Extensions see it before the summary is asked for.
+pub struct Prep {
+    first_kept: str,
+    /// Summarized into the history, and the start of a turn that the cut splits.
+    history: Vec<pi.message.Message> = [],
+    prefix: Vec<pi.message.Message> = [],
+    split: bool = false,
+    tokens_before: u64 = 0,
+    previous: str = "",
+    read: Vec<str> = [],
+    changed: Vec<str> = [],
+}
+
+/// `.None` when the branch `leaf` ends in a compaction or has nothing old enough to summarize.
+pub fn prepare(s: pi.session.Session, leaf: str, keep: u64, base_tokens: u64) -> Option<Prep> {
+    let path = s.path_to(leaf)
+    if path.len() == 0 || s.entries[path[path.len() - 1]].kind == "compaction" { return .None }
+    let items = s.projection(leaf)
+    let previous = ""
+    let start: u64 = 0
+    let files = Files.new()
+    for i in 0..items.len() {
+        let at = items[i].0
+        if s.entries[at].kind == "compaction" && items[i].1.is_some() {
+            let v = s.value(at)
+            previous = pi.tool.text_at(v, "summary")
+            files.recall(v)
+            start = i + 1
+            break
+        }
+    }
+    let cut = cut_point(s, items, start, items.len(), keep)
+    if cut.first >= items.len() { return .None }
+    let turn = cut.turn ?? cut.first
+    let history: Vec<pi.message.Message> = []
+    let prefix: Vec<pi.message.Message> = []
+    for i in start..cut.first {
+        if s.entries[items[i].0].kind == "compaction" { continue }
+        // System messages are prompt state, not conversation; the compaction entry carries their replay.
+        if items[i].1 is .Some(x) { if !(x is .System { .. }) { files.add(x); if i < turn { history.push(x.clone()) } else { prefix.push(x.clone()) } } }
+    }
+    if history.len() == 0 && prefix.len() == 0 { return .None }
+    let (read, changed) = files.lists()
+    .Some(Prep {
+        first_kept: s.entries[items[cut.first].0].id.clone(), history, prefix, split: cut.turn.is_some(),
+        tokens_before: projected(s, leaf, base_tokens).tokens, previous, read, changed,
+    })
+}
+
+/// One summarization request with the retry policy. `source` is the JSON members that name it in events.
+pub fn ask(mut a: pi.agent.Agent, by: pi.agent.Routed, prompt: str, source: str, cache: str, io: pi.agent.Io, system: str = "") -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let quiet = pi.agent.Io.new(pi.agent.Out.None, io.stop)
+    let q = pi.provider.Ask {
+        system: if system.is_empty() { SYSTEM.clone() } else { system.clone() }, tools: [], messages: [pi.message.Message.User { text: prompt.clone(), images: [], at_ms: pi.now_ms() }],
+        max_tokens: pi.estimate.output_limit(by.model, pi.estimate.text(prompt), by.model.max_output), thinking: if !by.model.has("r") { "off" } else if by.thinking.is_empty() { a.thinking.clone() } else { by.thinking.clone() },
+        session: (std.Uuid.v7() ?? std.Uuid.nil()).text(), cache: cache.clone(),
+    }
+    let blank = pi.message.Reply { api: by.model.api.clone(), provider: by.model.provider.clone(), model: by.model.id.clone() }
+    let (retry, window_) = (a.retry, by.model.context)
+    let reply = pi.retry.run(retry, window_, blank, { step, mut reply =>
+        match step {
+            .Call => reply = a.ask_once(by.model, q, quiet),
+            .Scheduled { attempt, max, delay_ms } => io.emit("{\"type\":\"summarization_retry_scheduled\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}"),
+            .Started => io.emit("{\"type\":\"summarization_retry_attempt_start\",$source}"),
+            .Finished { .. } => io.emit("{\"type\":\"summarization_retry_finished\"}"),
+        }
+    }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
+    quiet.close()
+    reply
+}
+
+/// Why a summary reply must not be saved, "" when it can be.
+pub fn failure(reply: pi.message.Reply, label: str) -> str {
+    if reply.stop == pi.message.Stop.Aborted { return "Compaction cancelled" }
+    if reply.stop == pi.message.Stop.Error { return "$label failed: ${if reply.error.is_empty() { "Unknown error" } else { reply.error.clone() }}" }
+    if reply.stop == pi.message.Stop.Length { return "$label failed: generation hit the token cap and the summary is incomplete" }
+    if reply.calls().len() > 0 { return "$label attempted to call a tool" }
+    ""
+}
+
+fn history_prompt(messages: Vec<pi.message.Message>, previous: str, focus: str) -> str {
+    let prompt = if previous.is_empty() { FIRST.clone() } else { UPDATE.clone() }
+    if !focus.is_empty() { prompt.push("\n\nAdditional focus: $focus") }
+    let old = if previous.is_empty() { "" } else { "<previous-summary>\n$previous\n</previous-summary>\n\n" }
+    "<conversation>\n${serialize(messages)}\n</conversation>\n\n$old$prompt"
+}
+
+fn prefix_prompt(messages: Vec<pi.message.Message>, focus: str) -> str {
+    let out = "# Conversation\n${serialize(messages)}\n\n# Instructions\n$TURN_PREFIX"
+    if !focus.is_empty() { out.push("\n\nAdditional focus: $focus") }
+    out
+}
+
+/// The summary of a preparation and the usage of the one or two requests it took, or why there is none.
+pub struct Made { summary: str = "", usage: pi.message.Usage = pi.message.Usage {}, problem: str = "" }
+
+pub fn write(mut a: pi.agent.Agent, by: pi.agent.Routed, p: Prep, focus: str, reason: str, io: pi.agent.Io) -> Made needs { pi.World, std.tasks.Tasks } {
+    let source = "\"source\":\"compaction\",\"reason\":\"$reason\""
+    let split = p.split && p.prefix.len() > 0
+    let out = Made {}
+    let text = if !split { "" } else if p.previous.is_empty() { "No prior history." } else { p.previous.clone() }
+    if !split || p.history.len() > 0 {
+        let reply = ask(mut a, by, history_prompt(p.history, p.previous, focus), source, "none", io)
+        let problem = failure(reply, "Summarization")
+        if !problem.is_empty() { return Made { problem } }
+        out.usage.add(reply.usage)
+        text = reply.text()
+    }
+    if split {
+        let reply = ask(mut a, by, prefix_prompt(p.prefix, focus), source, "none", io)
+        let problem = failure(reply, "Turn prefix summarization")
+        if !problem.is_empty() { return Made { problem } }
+        out.usage.add(reply.usage)
+        text = "$text\n\n---\n\n**Turn Context (split turn):**\n\n${reply.text()}"
+    }
+    if text.trim().is_empty() { return Made { problem: "Summarization failed: the summary was empty" } }
+    out.summary = "$text${file_sections(p.read, p.changed)}"
+    out
+}
+
+fn listed(messages: Vec<pi.message.Message>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..messages.len() {
+        if i > 0 { out.push_byte(',') }
+        messages[i].put(mut out)
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// The `preparation` an extension sees.
+fn shown(a: pi.agent.Agent, p: Prep) -> str {
+    let previous = if p.previous.is_empty() { "" } else { ",\"previousSummary\":${pi.tool.quoted(p.previous)}" }
+    "{\"firstKeptEntryId\":${pi.tool.quoted(p.first_kept)},\"messagesToSummarize\":${listed(p.history)},\"turnPrefixMessages\":${listed(p.prefix)},\"isSplitTurn\":${p.split},\"tokensBefore\":${p.tokens_before}$previous,\"fileOps\":{\"read\":${quoted_list(p.read)},\"written\":[],\"edited\":${quoted_list(p.changed)}},\"settings\":{\"enabled\":${a.auto_compact},\"reserveTokens\":${tokens(a.compaction, a.limits_model(), "reserveTokens")},\"keepRecentTokens\":${tokens(a.compaction, a.limits_model(), "keepRecentTokens")}}}"
+}
+
+/// Replaces older messages with a summary the model writes. Returns "" or why it did not happen.
+pub fn run(mut a: pi.agent.Agent, reason: str, focus: str, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
+    a.compacting(1)
+    let problem = compact(mut a, reason, focus, false, io)
+    a.refuse_moves(io)
+    a.compacting(0)
+    // What handlers asked for while they heard of it.
+    a.flush(io)
+    problem
+}
+
+fn pi.agent.Agent.compacting(a: pi.agent.Agent, on: u64) { a.compacting.with({ c => c.store(on, std.sync.Ordering.Release) }) }
+
+/// The compaction after which the request that did not fit is made again.
+pub fn retry(mut a: pi.agent.Agent, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
+    a.compacting(1)
+    let problem = compact(mut a, "overflow", "", true, io)
+    a.refuse_moves(io)
+    a.compacting(0)
+    a.flush(io)
+    problem
+}
+
+fn compact(mut a: pi.agent.Agent, reason: str, focus: str, again: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
+    let manual = reason == "manual"
+    if manual && a.model.is_none() {
+        io.emit("{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
+        return failed(mut a, reason, pi.model.NONE_SELECTED, false, false, io)
+    }
+    let wrong = invalid(a.compaction, a.limits_model())
+    if !wrong.is_empty() {
+        io.emit("{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
+        return failed(mut a, reason, wrong, false, false, io)
+    }
+    let found = prepare(a.session, a.session.leaf, tokens(a.compaction, a.limits_model(), "keepRecentTokens"), base(a))
+    if !manual && found.is_none() { return "Nothing to compact" }
+    io.emit("{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
+    let .Some(p) = found else {
+        let path = a.session.path_to(a.session.leaf)
+        let done = path.len() > 0 && a.session.entries[path[path.len() - 1]].kind == "compaction"
+        return failed(mut a, reason, if done { "Already compacted" } else { "Nothing to compact (session too small)" }, false, false, io)
+    }
+    if io.stop.is_cancelled() { return failed(mut a, reason, "Compaction cancelled", true, false, io) }
+    let proposed = a.before_compact(reason, focus, again, shown(a, p))
+    if io.stop.is_cancelled() || proposed.cancel { return failed(mut a, reason, "Compaction cancelled", true, false, io) }
+    if proposed.summary.is_some() {
+        let (summary, first, before, details, usage) = proposed.given(p)
+        return store(mut a, reason, summary, first, before, details, usage, true, again, io)
+    }
+    // Sign-ins are renewed here first, where a stop does not have to wait for it.
+    let _ = pi.login.token_unless(a.models.dir, a.model.provider, "", .Some(io.stop.token()))
+    if io.stop.is_cancelled() { return failed(mut a, reason, "Compaction cancelled", true, false, io) }
+    let by = match a.summarizer() { .Ok(found) => found.clone(), .Err(why) => return failed(mut a, reason, why, false, false, io) }
+    let _ = pi.login.token_unless(a.models.dir, by.model.provider, "", .Some(io.stop.token()))
+    if io.stop.is_cancelled() { return failed(mut a, reason, "Compaction cancelled", true, false, io) }
+    if pi.provider.unsigned(a.models, by.model) { return failed(mut a, reason, "No API key found for ${by.model.provider}.", false, false, io) }
+    let made = write(mut a, by, p, focus, reason, io)
+    if io.stop.is_cancelled() { return failed(mut a, reason, "Compaction cancelled", true, false, io) }
+    if !made.problem.is_empty() { return failed(mut a, reason, made.problem, false, false, io) }
+    let used = std.bytes.Bytes.new()
+    made.usage.put(mut used)
+    store(mut a, reason, made.summary, p.first_kept, p.tokens_before, details(p.read, p.changed), used.to_str() ?? "", false, again, io)
+}
+
+fn failed(mut a: pi.agent.Agent, reason: str, why: str, aborted: bool, from_extension: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
+    let prefix = if reason == "manual" { "Compaction failed" } else if reason == "overflow" { "Context overflow recovery failed" } else { "Auto-compaction failed" }
+    report(mut a, reason, if aborted { "" } else { "$prefix: $why" }, aborted, from_extension, io)
+    why.clone()
+}
+
+fn report(mut a: pi.agent.Agent, reason: str, message: str, aborted: bool, from_extension: bool, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    let error = if message.is_empty() { "" } else { ",\"errorMessage\":${pi.tool.quoted(message)}" }
+    io.emit("{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":$aborted,\"willRetry\":false$error}")
+    let _ = a.ask_extensions("session_compact_failed", "{\"type\":\"session_compact_failed\",\"reason\":\"$reason\",\"aborted\":$aborted,\"willRetry\":false,\"fromExtension\":$from_extension$error}")
+}
+
+fn store(mut a: pi.agent.Agent, reason: str, summary: str, first: str, before: u64, details: str, usage: str, from_extension: bool, again: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
+    let id = a.session.add_compaction_with(summary, first, before, usage, details, from_extension)
+    a.replay()
+    let after: u64 = 0
+    for m in a.messages { after += weigh(m) }
+    a.compacted(reason, id, again, from_extension)
+    let kept = if first.is_empty() { id.clone() } else { first.clone() }
+    let extra = "${if usage.is_empty() { "" } else { ",\"usage\":$usage" }}${if details.is_empty() { "" } else { ",\"details\":$details" }}"
+    io.emit("{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":false,\"willRetry\":$again,\"result\":{\"summary\":${pi.tool.quoted(summary)},\"firstKeptEntryId\":${pi.tool.quoted(kept)},\"tokensBefore\":$before,\"estimatedTokensAfter\":$after$extra}}")
+    pi.cache_stats.tell_billed(a, "Compaction", usage, io)
+    ""
+}
+
+/// Upstream's `_checkCompaction`: what a finished reply calls for, a compaction after an overflow or a full
+/// context. True when the request is to be made again.
+pub fn after(mut a: pi.agent.Agent, reply: pi.message.Reply, mut recovered: bool, io: pi.agent.Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.auto_compact { return false }
+    let path = a.session.path_to(a.session.leaf)
+    let id = ""
+    let edited = false
+    let edits: Vec<std.json.Value> = []
+    let k = path.len()
+    while k > 0 {
+        k -= 1
+        let kind = a.session.entries[path[k]].kind.clone()
+        // A reply from before the latest compaction counted another context.
+        if kind == "compaction" { return false }
+        if kind == "context_edit" { edited = true; edits.push(a.session.value(path[k])) }
+        if kind == "message" && pi.tool.text_at(a.session.value(path[k]).get_view("message") ?? std.json.Value.Null, "role") == "assistant" {
+            id = a.session.entries[path[k]].id.clone()
+            break
+        }
+    }
+    let omitted = false
+    for v in edits {
+        if pi.tool.text_at(v, "targetId") != id { continue }
+        omitted = v.get_view("replacement").map({ move r => r.is_null() }) ?? false
+        break
+    }
+    let entries = a.session.context_entries(a.session.leaf)
+    let visible = id.is_empty() || a.session.gives_reply(entries, id)
+    let model = a.maker(reply)
+    let same = reply.provider == model.provider && reply.model == model.id
+    let explicit = reply.stop == pi.message.Stop.Error && pi.retry.overflowed(reply, 0)
+    let over = same && ((explicit && !omitted) || (visible && !edited && pi.retry.overflowed(reply, model.context)))
+    let short = same && visible && pi.retry.recoverable_length(reply, model.max_output)
+    if over || short {
+        // A reply that succeeded has nothing to run again.
+        if reply.stop == pi.message.Stop.Stop { let _ = run(mut a, "overflow", "", io); return false }
+        if recovered {
+            let why = if over { "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model." }
+                else { "Truncated response recovery failed after one compact-and-retry attempt." }
+            report(mut a, "overflow", why, false, false, io)
+            return false
+        }
+        recovered = true
+        a.omit_last()
+        return retry(mut a, io).is_empty()
+    }
+    let used = reply.usage.total()
+    if entries.any({ i => a.session.entries[i].kind == "context_edit" }) {
+        used = projected(a.session, a.session.leaf, base(a)).tokens
+    } else if reply.stop == pi.message.Stop.Error || used == 0 {
+        let found = estimate(a.messages)
+        // A count kept from before the compaction measured the larger context.
+        if found.last_usage is .Some(i) { if stale(a.session, a.ids[i]) { return false } }
+        used = found.tokens
+    }
+    if full(used, model.context, a.compaction, model) { let _ = run(mut a, "threshold", "", io) }
+    false
+}
+
+/// Whether the entry `id` is older than the latest compaction of the branch.
+fn stale(s: pi.session.Session, id: str) -> bool {
+    let seen = false
+    for i in s.path_to(s.leaf) {
+        if s.entries[i].id == id { seen = true }
+        if s.entries[i].kind == "compaction" && seen { return true }
+    }
+    false
+}
+
+/// The same check for the last reply, before a new prompt is added. An aborted reply counts too.
+pub fn before_prompt(mut a: pi.agent.Agent, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    let i = a.messages.len()
+    while i > 0 {
+        i -= 1
+        if a.messages[i] is .Assistant { reply } {
+            let last = reply.clone()
+            let recovered = false
+            let _ = after(mut a, last, mut recovered, io)
+            return
+        }
+    }
+}
+
+/// The context tokens of the current branch, `.None` after a compaction until a reply measures them again.
+pub fn usage(a: pi.agent.Agent) -> Option<u64> {
+    let items = a.session.projection(a.session.leaf)
+    let measured: Set<str> = Set.new<str>()
+    for (i, m) in items { if m is .Some(x) { if counted(x) > 0 { let _ = measured.insert(a.session.entries[i].id.clone()) } } }
+    let compacted = false
+    let since = false
+    for i in a.session.path_to(a.session.leaf) {
+        if a.session.entries[i].kind == "compaction" { compacted = true; since = false }
+        if measured.contains(a.session.entries[i].id) { since = true }
+    }
+    if compacted && !since { return .None }
+    .Some(projected(a.session, a.session.leaf, base(a)).tokens)
+}

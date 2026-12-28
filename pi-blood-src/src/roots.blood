@@ -1,0 +1,23 @@
+/// The certificates this computer trusts, read once. macOS takes about 0.1 s to list them, and http asks for them on
+/// every connection. What the user trusts or distrusts later counts from the next start.
+namespace pi.roots
+
+pub layer Kept: std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<std.sys.RootSource>>> = std.sync.Shared.new_mutex([])
+
+    // Locked while it reads, so that a connection made meanwhile waits for the same list. A failure is not kept.
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let failed: Option<std.sys.IoError> = .None
+        let got: Option<std.sys.RootSource> = std.sync.Shared.with_mutex(kept, { mut k =>
+            if k.len() == 0 {
+                match try std.sys.TlsRoots.system_roots() { .Ok(r) => k.push(r.clone()), .Err(e) => { failed = .Some(e.clone()) } }
+            }
+            if k.len() > 0 { .Some(k[0].clone()) } else { .None }
+        })
+        if failed is .Some(e) { fail e.clone() }
+        got ?? { fail std.sys.io(std.sys.IoKind.NotFound, "no trusted certificates") }
+    }
+}
+
+/// Reads them ahead of the first connection to `base`.
+pub fn warm(base: str) needs { std.sys.TlsRoots } { if base.starts_with("https:") { let _ = try std.sys.TlsRoots.system_roots() } }

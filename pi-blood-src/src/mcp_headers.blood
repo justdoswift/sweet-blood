@@ -1,0 +1,149 @@
+namespace pi.mcp
+
+// The HTTP headers MCP 2026-07-28 mirrors from the request body.
+
+/// One tool argument sent as a header: the `properties` path to it and the header name part.
+pub struct Binding { path: Vec<str>, header: str }
+
+pub struct Bindings { list: Vec<Binding> = [], problem: str = "" }
+
+const MARK: str = "x-mcp-header";
+// Input schemas come from the server; deeper nesting is not worth walking.
+const MAX_DEPTH: u64 = 64;
+
+fn plain_value(value: str) -> bool {
+    if value != value.trim() { return false }
+    if value.starts_with("=?base64?") && value.ends_with("?=") && value.len() >= 11 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+pub fn header_value(value: str) -> str {
+    if plain_value(value) { return value.clone() }
+    "=?base64?${std.enc.base64_str(value, std.enc.Base64.Standard)}?="
+}
+
+/// `Mcp-Method`, and `Mcp-Name` for the methods that name a tool, prompt or resource.
+pub fn standard_headers(method: str, params: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Mcp-Method", method.clone())]
+    let v = std.json.Value.parse(params) ?? return out
+    let key = if method == "resources/read" { "uri" } else if method == "tools/call" || method == "prompts/get" { "name" } else { return out }
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(name) { out.push(("Mcp-Name", header_value(name))) } }
+    out
+}
+
+// RFC 9110 token characters that are not letters or digits.
+fn is_mark(c: u32) -> bool {
+    for m in "!#$$%&'*+-.^_`|~".chars() { if m == c { return true } }
+    false
+}
+
+fn is_token(name: str) -> bool {
+    for c in name.chars() {
+        let alpha = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !alpha && (c > 126 || !is_mark(c)) { return false }
+    }
+    true
+}
+
+/// Records the annotation of one property, or why it is not valid.
+fn annotation(schema: std.json.Value, path: Vec<str>, mut out: Bindings) {
+    let header = pi.tool.text_at(schema, MARK)
+    if header.is_empty() { out.problem = "$MARK must be a non-empty string"; return }
+    if !is_token(header) { out.problem = "$MARK \"$header\" is not a valid header name"; return }
+    for b in out.list {
+        if std.text.lower(b.header) == std.text.lower(header) { out.problem = "$MARK \"$header\" is not unique"; return }
+    }
+    let types: Vec<str> = []
+    let other = false
+    if schema.get_view("type") is .Some(t) {
+        if t.as_str() is .Some(one) { types.push(one.clone()) }
+        for i in 0..(if t.is_array() { t.len() } else { 0 }) {
+            let .Some(x) = t.at_view(i) else { continue }
+            let .Some(name) = x.as_str() else { other = true; continue }
+            if name != "null" { types.push(name.clone()) }
+        }
+    }
+    if other || types.len() != 1 || !(types[0] == "string" || types[0] == "integer" || types[0] == "boolean") {
+        out.problem = "$MARK \"$header\" must be on a string, integer, or boolean property"
+        return
+    }
+    out.list.push(Binding { path: path.clone(), header })
+}
+
+fn is_data(key: str) -> bool { key == "const" || key == "default" || key == "enum" || key == "examples" }
+
+/// `path` is empty when `schema` is not reached through `properties` alone.
+fn visit(schema: std.json.Value, path: Vec<str>, depth: u64, mut out: Bindings) {
+    if !out.problem.is_empty() || depth > MAX_DEPTH { return }
+    let none: Vec<str> = []
+    if schema.is_array() {
+        for i in 0..schema.len() { if schema.at_view(i) is .Some(x) { visit(x, none, depth + 1, mut out) } }
+        return
+    }
+    let .Object { keys, values } = schema else { return }
+    if schema.get_view(MARK).is_some() {
+        if path.len() == 0 { out.problem = "$MARK outside of nested properties"; return }
+        annotation(schema, path, mut out)
+        if !out.problem.is_empty() { return }
+    }
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if key == "properties" && path.len() > 0 && value.is_object() {
+            let .Object { keys: names, values: subs } = value else { continue }
+            for k in 0..subs.len() {
+                let next = path.clone()
+                next.push(names[k].clone())
+                visit(subs[k], next, depth + 1, mut out)
+            }
+        } else if key != MARK && !is_data(key) {
+            visit(value, none, depth + 1, mut out)
+        }
+    }
+}
+
+pub fn header_bindings(schema: str) -> Bindings {
+    let out = Bindings {}
+    let v = std.json.Value.parse(schema) ?? return out
+    let .Object { keys, values } = v else { return out }
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if key == "properties" && value.is_object() {
+            let .Object { keys: names, values: subs } = value else { continue }
+            for k in 0..subs.len() { visit(subs[k], [names[k].clone()], 1, mut out) }
+        } else if key == MARK {
+            if out.problem.is_empty() { out.problem = "$MARK on the schema root" }
+        } else if !is_data(key) {
+            let none: Vec<str> = []
+            visit(value, none, 1, mut out)
+        }
+    }
+    out
+}
+
+/// `Mcp-Param-*` headers for a tool call. Absent, null and non-primitive arguments get none.
+pub fn param_headers(bindings: Vec<Binding>, args: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let v = std.json.Value.parse(args) ?? return out
+    for b in bindings {
+        let value = v.clone()
+        let found = true
+        for key in b.path {
+            let next = value.get(key) ?? { found = false; break }
+            value = next
+        }
+        if !found { continue }
+        let text = ""
+        if value.as_str() is .Some(s) { text = header_value(s) }
+        else if value.as_bool() is .Some(f) { text = if f { "true" } else { "false" } }
+        else if value.as_i64() is .Some(n) { text = "$n" }
+        else { continue }
+        out.push(("Mcp-Param-${b.header}", move text))
+    }
+    out
+}

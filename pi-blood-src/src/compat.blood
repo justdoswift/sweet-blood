@@ -1,0 +1,64 @@
+namespace pi.compat
+
+/// The `compat` object of one Chat Completions model: what the catalog or `models.json` sets, over what
+/// upstream detects from the provider and base URL.
+pub struct Compat { set: std.json.Value, provider: str, base: str, id: str }
+
+pub fn of(m: pi.model.Model) -> Compat {
+    Compat { set: std.json.Value.parse(m.compat) ?? std.json.Value.Null, provider: m.provider.clone(), base: std.text.lower(m.base), id: m.id.clone() }
+}
+
+fn Compat.on(c: Compat, provider: str, host: str) -> bool { c.provider == provider || c.base.contains(host) }
+
+fn Compat.zai(c: Compat) -> bool { c.on("zai", "api.z.ai") || c.on("zai-coding-cn", "open.bigmodel.cn") }
+fn Compat.together(c: Compat) -> bool { c.on("together", "api.together.ai") || c.base.contains("api.together.xyz") }
+fn Compat.moonshot(c: Compat) -> bool { c.on("moonshotai", "api.moonshot.") || c.provider == "moonshotai-cn" }
+fn Compat.openrouter(c: Compat) -> bool { c.on("openrouter", "openrouter.ai") }
+fn Compat.workers(c: Compat) -> bool { c.on("cloudflare-workers-ai", "api.cloudflare.com") }
+fn Compat.gateway(c: Compat) -> bool { c.on("cloudflare-ai-gateway", "gateway.ai.cloudflare.com") }
+fn Compat.nvidia(c: Compat) -> bool { c.on("nvidia", "integrate.api.nvidia.com") }
+fn Compat.ling(c: Compat) -> bool { c.on("ant-ling", "api.ant-ling.com") }
+fn Compat.deepseek(c: Compat) -> bool { c.on("deepseek", "deepseek.com") }
+fn Compat.grok(c: Compat) -> bool { c.on("xai", "api.x.ai") }
+
+fn Compat.standard(c: Compat) -> bool {
+    !(c.nvidia() || c.on("cerebras", "cerebras.ai") || c.grok() || c.together() || c.base.contains("chutes.ai") || c.deepseek()
+        || c.zai() || c.moonshot() || c.on("opencode", "opencode.ai") || c.workers() || c.gateway() || c.ling())
+}
+
+fn Compat.detected(c: Compat, key: str) -> bool {
+    if key == "supportsStore" { c.standard() }
+    else if key == "supportsDeveloperRole" { c.on("openai", "api.openai.com") }
+    else if key == "supportsReasoningEffort" { !(c.grok() || c.zai() || c.moonshot() || c.together() || c.gateway() || c.nvidia() || c.ling()) }
+    else if key == "supportsUsageInStreaming" || key == "supportsFinishReason" { true }
+    else if key == "requiresReasoningContentOnAssistantMessages" { c.deepseek() }
+    else if key == "sendSessionAffinityHeaders" { c.openrouter() }
+    else if key == "supportsLongCacheRetention" { !(c.together() || c.workers() || c.gateway() || c.nvidia() || c.ling()) }
+    else { false }
+}
+
+pub fn Compat.flag(c: Compat, key: str) -> bool {
+    if c.set.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    c.detected(key)
+}
+
+pub fn Compat.text(c: Compat, key: str) -> str {
+    let set = pi.tool.text_at(c.set, key)
+    if key == "thinkingFormat" && set == "ant-ling" { return "deepseek" }
+    if !set.is_empty() { return set }
+    if key == "maxTokensField" {
+        let old = c.base.contains("chutes.ai") || c.deepseek() || c.moonshot() || c.gateway() || c.together() || c.nvidia() || c.ling() || c.zai()
+        return if old { "max_tokens" } else { "max_completion_tokens" }
+    }
+    if key == "thinkingFormat" {
+        return if c.deepseek() || c.ling() { "deepseek" } else if c.zai() { "zai" } else if c.together() { "together" }
+            else if c.openrouter() { "openrouter" } else { "openai" }
+    }
+    if key == "sessionAffinityFormat" { return if c.openrouter() { "openrouter" } else { "openai" } }
+    if key == "cacheControlFormat" && c.provider == "openrouter" && c.id.starts_with("anthropic/") { return "anthropic" }
+    if key == "thinkingTokenBudgetField" && c.flag("supportsThinkingTokenBudget") { return "thinking_token_budget" }
+    ""
+}
+
+/// The JSON text of `key`, "" when unset.
+pub fn Compat.raw(c: Compat, key: str) -> str { pi.tool.raw_at(c.set, key) }

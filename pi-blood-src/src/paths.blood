@@ -1,0 +1,285 @@
+namespace pi.paths
+
+/// `~` alone or before a slash is the home folder; a `file://` URL is its decoded path.
+pub fn normalize(input: str, home: str) -> str fails { std.Malformed } {
+    if input == "~" { return home.clone() }
+    if input.starts_with("~/") {
+        let rest = input[2..].clone()
+        return std.path.normalize("$home/$rest")
+    }
+    if input.starts_with("file://") { return from_url(input)? }
+    input.clone()
+}
+
+/// `input` placed in `base`, as written. A URL that does not decode stays as given, and the file system reports it.
+pub fn resolve(input: str, base: str, home: str) -> str {
+    let path = try { normalize(input, home)? } catch { std.Malformed { .. } => input.clone() }
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let from = try { normalize(base, home)? } catch { std.Malformed { .. } => base.clone() }
+    if path.is_empty() { std.path.normalize(from) } else { std.path.normalize(std.path.join(from, path)) }
+}
+
+fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+fn decoded(s: str) -> str fails { std.Malformed } {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] != '%' { out.push_byte(d[at]); at += 1; continue }
+        if at + 2 >= d.len() { fail std.Malformed { at } }
+        let (.Some(a), .Some(b)) = (hex(d[at + 1]), hex(d[at + 2])) else { fail std.Malformed { at } }
+        out.push_byte(a * 16 + b)
+        at += 3
+    }
+    out.to_str()?
+}
+
+/// The parts of a `file://` URL: what stands before the path, and the path still encoded.
+fn url_parts(href: str) -> (str, str) {
+    let rest = href[7..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let path = rest[slash..].clone()
+    let cut = std.num.min<u64>(path.find("?") ?? path.len(), path.find("#") ?? path.len())
+    (rest[..slash].clone(), if cut == 0 { "/" } else { path[..cut].clone() })
+}
+
+fn from_url(href: str) -> str fails { std.Malformed } {
+    let (host, path) = url_parts(href)
+    if !host.is_empty() && host != "localhost" { fail std.Malformed { at: 7 } }
+    if path.contains("%2f") || path.contains("%2F") { fail std.Malformed { at: 7 } }
+    std.path.normalize(decoded(path)?)
+}
+
+pub fn to_url(path: str) -> str {
+    let out = "file://"
+    let d: [u8] = path
+    for b in d {
+        if b <= 0x20 || b >= 0x7f || "\"#%<>?[\\]^`{|}~".contains(std.text.from_scalar(std.text.Char(b.to_u32()))) {
+            out.push("%")
+            out.push("0123456789ABCDEF"[(b / 16).to_u64()..(b / 16).to_u64() + 1])
+            out.push("0123456789ABCDEF"[(b % 16).to_u64()..(b % 16).to_u64() + 1])
+        } else { std.text.push_char(mut out, std.text.Char(b.to_u32())) }
+    }
+    out
+}
+
+pub fn equal(left: str, right: str) -> bool { std.path.normalize(left) == std.path.normalize(right) }
+
+/// Whether `child` is `parent` or inside it, by whole segments.
+pub fn within(parent: str, child: str) -> bool {
+    let p = std.path.normalize(parent)
+    let c = std.path.normalize(child)
+    if c == p { return true }
+    c.starts_with(if p.ends_with("/") { p } else { "$p/" })
+}
+
+/// A leading home folder shown as `~`.
+pub fn shorten_home(path: str, home: str) -> str {
+    if home.is_empty() || !path.starts_with("/") || !within(home, path) { return path.clone() }
+    let p = std.path.normalize(path)
+    let h = std.path.normalize(home)
+    if p == h { return "~" }
+    let skip = if h.ends_with("/") { h.len() } else { h.len() + 1 }
+    "~/${p[skip..]}"
+}
+
+/// `path` relative to `cwd` when it is inside it, "." for `cwd` itself.
+pub fn cwd_relative(path: str, cwd: str, home: str) -> Option<str> {
+    let base = resolve(cwd, "/", home)
+    let full = resolve(path, base, home)
+    if !within(base, full) { return .None }
+    if full == base { return .Some(".") }
+    .Some(full[(if base.ends_with("/") { base.len() } else { base.len() + 1 })..].clone())
+}
+
+/// A bare name, a relative path or a `file:` URL, not a package source or a remote URL.
+pub fn is_local(value: str) -> bool {
+    let t = value.trim()
+    for p in ["npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:"] {
+        if t.starts_with(p) { return false }
+    }
+    true
+}
+
+/// The path with every symbolic link followed, or `path` itself when some part of it does not exist.
+pub fn canonical(path: str) -> str needs { pi.Crew } {
+    real(path) ?? path.clone()
+}
+
+fn real(path: str) -> Option<str> needs { pi.Crew } {
+    let todo: Vec<str> = []
+    for part in path.split("/") { todo.push(part.clone()) }
+    let at: u64 = 0
+    let out = ""
+    let links: u64 = 0
+    while at < todo.len() {
+        let part = todo[at].clone()
+        at += 1
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { out = out[..out.rfind("/") ?? 0].clone(); continue }
+        let next = "$out/$part"
+        let st = std.sys.Fs.lstat(next) ?? return .None
+        if !(st.kind is .Symlink) { out = next; continue }
+        links += 1
+        if links > 40 { return .None }
+        let target = read_link(next) ?? return .None
+        if target.starts_with("/") { out = "" }
+        let rest: Vec<str> = []
+        for p in target.split("/") { rest.push(p.clone()) }
+        for k in at..todo.len() { rest.push(todo[k].clone()) }
+        todo = rest
+        at = 0
+    }
+    .Some(if out.is_empty() { "/" } else { out })
+}
+
+fn read_link(path: str) -> Option<str> needs { pi.Crew } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    buf.resize(4096, 0)
+    let n = provide { std.os.Libc } {
+        let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer std.os.DirFd.close_quiet(move here)
+        try { std.os.readlinkat(here, path, mut buf.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => return .None }
+    }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[..n]))
+}
+
+/// The URL a terminal can open for a Markdown link, resolving file paths against `cwd`; `None` when it points nowhere.
+pub fn link_url(href: str, cwd: str, home: str) -> Option<str> needs { pi.Crew } {
+    let low = std.text.lower(href)
+    if low.starts_with("http:") || low.starts_with("https:") || low.starts_with("mailto:") || low.starts_with("file:") { return .Some(href.clone()) }
+    let file = strip_line(href)
+    if file.is_empty() { return .None }
+    let path = resolve(file, cwd, home)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(to_url(path))
+}
+
+/// `a.ts:12`, `a.ts:12:3` and `a.ts#L3-L5` without the line.
+fn strip_line(href: str) -> str {
+    let m = regex.Matcher.compile(r"(:\d+(:\d+)?|#L\d+(-L?\d+)?)$$", regex.CompileOptions {}) ?? return href.clone()
+    let .Some(found) = m.find_bytes_at(href, 0) else { return href.clone() }
+    href[..found.lo].clone()
+}
+
+/// One spelling of a path a tool was given, and where it places.
+pub struct Candidate { spelling: str, path: str }
+
+fn unicode_space(c: std.text.Char) -> bool {
+    c == 0xa0 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn plain_spaces(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if unicode_space(c) { out.push(" ") } else { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// ` AM.` and ` PM.` with the narrow no-break space macOS puts in screenshot names.
+fn narrow(s: str) -> str {
+    let out = s.clone()
+    for word in ["AM.", "PM.", "am.", "pm.", "Am.", "Pm.", "aM.", "pM."] {
+        out = std.text.replace(out, " $word", "\u{202f}$word")
+    }
+    out
+}
+
+/// The path and the spellings macOS gives names a model types otherwise.
+fn variants(p: str) -> Vec<str> {
+    let d = pi.unicode.nfd(p)
+    [p.clone(), narrow(p), d.clone(), std.text.replace(p, "'", "\u{2019}"), std.text.replace(d, "'", "\u{2019}")]
+}
+
+fn forms(p: str) -> Vec<str> {
+    let out = variants(p)
+    for v in move variants(plain_spaces(p)) { out.push(v) }
+    out
+}
+
+/// A file URL's decoded path is varied name by name, and each name is written back encoded.
+fn url_forms(href: str) -> Vec<str> {
+    let (host, path) = url_parts(href)
+    let names: Vec<Vec<str>> = []
+    for name in path.split("/") {
+        let plain = try { decoded(name.clone())? } catch { std.Malformed { .. } => return [] }
+        names.push(forms(plain))
+    }
+    let out: Vec<str> = []
+    for form in 1..names[0].len() {
+        let changed = false
+        for n in names { if n[form] != n[0] { changed = true } }
+        if !changed { continue }
+        let url = "file://$host"
+        for i in 0..names.len() {
+            if i > 0 { url.push("/") }
+            let coded = to_url(names[i][form])
+            url.push(std.text.replace(coded[7..].clone(), "/", "%2F"))
+        }
+        out.push(url)
+    }
+    out
+}
+
+/// Where a path may name an existing entry, in the order to try; the path as written first.
+pub fn candidates(path: str, cwd: str, home: str) -> Vec<Candidate> {
+    let spellings = if path.starts_with("file://") {
+        let all: Vec<str> = [path.clone()]
+        for f in move url_forms(path) { all.push(f) }
+        all
+    } else { forms(path) }
+    let out: Vec<Candidate> = []
+    let seen: Set<str> = Set.new()
+    for s in move spellings {
+        let at = resolve(s, cwd, home)
+        if !seen.insert(at.clone()) { continue }
+        out.push(Candidate { spelling: s, path: at })
+    }
+    out
+}
+
+/// The answer of a probe: an entry is there, none is, or asking failed.
+pub enum Probe {
+    Here,
+    Absent,
+    Failed { why: str },
+}
+
+/// `at` indexes the candidate the lookup ended on; `why` is set when its probe failed. `unchecked` marks a path with
+/// one spelling, which nothing was asked about.
+pub struct Found { at: u64, here: bool, unchecked: bool = false, why: str = "" }
+
+pub fn find(list: Vec<Candidate>, probe: |str| -> Probe, stopped: || -> bool) -> Found {
+    if list.len() == 1 { return Found { at: 0, here: false, unchecked: true } }
+    for i in 0..list.len() {
+        if stopped() { return Found { at: i, here: false, why: "Operation aborted" } }
+        let got = probe(list[i].path)
+        if stopped() { return Found { at: i, here: false, why: "Operation aborted" } }
+        match got {
+            .Here => return Found { at: i, here: true },
+            .Absent => {},
+            .Failed { why } => return Found { at: i, here: false, why },
+        }
+    }
+    Found { at: 0, here: false }
+}
+
+/// An entry by `lstat`, so a folder or a dangling link named as written wins over another spelling.
+pub fn entry(path: str) -> Probe needs { pi.Crew } {
+    try { let _ = std.sys.Fs.lstat(path)?; Probe.Here } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Probe.Absent,
+        e => Probe.Failed { why: pi.tools.node_error(e, "lstat", path) },
+    }
+}
+
+/// The first place that names a local entry, else the path as written.
+pub fn locate(path: str, cwd: str, home: str) -> Candidate needs { pi.Crew } {
+    let list = candidates(path, cwd, home)
+    let got = find(list, { p => entry(p) }, { => false })
+    list[got.at].clone()
+}

@@ -1,0 +1,113 @@
+namespace pi.anthropic_threads
+
+// Message threads: Anthropic keeps the conversation of a thread, so a request can continue from the last reply and
+// send only what is new. The full request is still built; a reply records where the next one may continue, as
+// `messages:hash` of everything the server then holds, or "off" after the endpoint refused threads.
+
+pub const BETA: str = "message-threads-2026-08-12";
+
+/// A gateway that drops unknown fields would turn a `continue` into a request without its history, so only
+/// Anthropic's own address gets threads unless the model says otherwise.
+pub fn threaded(m: pi.model.Model, q: pi.provider.Ask) -> bool {
+    m.api == "anthropic-messages" && !q.session.is_empty() && q.cache != "none" && pi.anthropic.quirk(m, "supportsMessageThreads", m.base.contains("api.anthropic.com"))
+}
+
+fn fields(v: std.json.Value, drop: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, values } {
+        for i in 0..values.len() { if keys[i] != drop { out.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    }
+    out
+}
+
+/// A message as the API understands it: cache markers move from request to request, and a string is one text block.
+fn canonical(x: std.json.Value) -> str {
+    let .Some(content) = x.get_view("content") else { return x.encode() }
+    let out: Vec<str> = []
+    if content.as_str() is .Some(s) { out.push("\"type\":\"text\",\"text\":${pi.tool.quoted(s)}") }
+    else { for i in 0..content.len() { if content.at_view(i) is .Some(block) { out.push(std.text.join(fields(block.to_owned(), "cache_control"), ",")) } } }
+    "${pi.tool.text_at(x, "role")} [{${std.text.join(out, "},{")}}]${pi.tool.raw_at(x, "output_config")}"
+}
+
+fn messages(body: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = body.get_view("messages") else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+/// Everything a `continue` builds on: the fields that are fixed within a thread, and what the server holds.
+fn hashed(m: pi.model.Model, q: pi.provider.Ask, body: std.json.Value, held: Vec<str>) -> str {
+    let settings = "${m.provider} ${m.base} ${std.text.join(pi.anthropic.betas(m, q, pi.anthropic.Options {}), ",")}"
+    for key in ["model", "system", "tools", "thinking", "output_config", "tool_choice", "fallbacks"] { settings.push(" ${pi.tool.raw_at(body, key)}") }
+    pi.openai.short_hash("$settings\n${std.text.join(held, "\n")}")
+}
+
+/// Where the last reply says the next request may continue: its id and record, or "off".
+fn state(history: Vec<pi.message.Message>) -> (str, str) {
+    let id = ""
+    let record = ""
+    for x in history {
+        if x is .Assistant { reply } {
+            if reply.thread == "off" { return ("", "off") }
+            id = reply.response_id.clone()
+            record = reply.thread.clone()
+        }
+    }
+    (id, record)
+}
+
+/// `body`, the full request, as it is sent.
+pub fn apply(m: pi.model.Model, q: pi.provider.Ask, body: str) -> str {
+    if !threaded(m, q) || q.thread == "none" { return body.clone() }
+    let (id, record) = state(q.messages)
+    if record == "off" { return body.clone() }
+    let v = std.json.Value.parse(body) ?? return body.clone()
+    let all = messages(v)
+    let cut = record.split(":")
+    if q.thread != "create" && cut.len() == 2 && !id.is_empty() {
+        let count = std.num.parse_u64(cut[0]) ?? 0
+        if count > 0 && all.len() > count {
+            let held: Vec<str> = []
+            for i in 0..count { held.push(canonical(all[i])) }
+            if hashed(m, q, v, held) == cut[1] {
+                let new: Vec<str> = []
+                for i in count..all.len() { new.push(all[i].encode()) }
+                let kept: Vec<str> = []
+                for f in fields(v, "messages") { if !f.starts_with("\"system\":") && !f.starts_with("\"tools\":") { kept.push(f.clone()) } }
+                return "{${std.text.join(kept, ",")},\"messages\":[${std.text.join(new, ",")}],\"thread\":{\"type\":\"continue\",\"previous_message_id\":${pi.tool.quoted(id)}}}"
+            }
+        }
+    }
+    "${body[0..body.len() - 1]},\"thread\":{\"type\":\"create\"}}"
+}
+
+/// The record a clean reply to `q` keeps, "" when the server does not hold it.
+pub fn record(m: pi.model.Model, q: pi.provider.Ask, body: str, reply: pi.message.Reply) -> str {
+    if !threaded(m, q) || reply.response_id.is_empty() || !reply.response_model.is_empty() { return "" }
+    if reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted { return "" }
+    if q.thread == "none" { return "off" }
+    if state(q.messages).1 == "off" { return "off" }
+    let v = std.json.Value.parse(body) ?? return ""
+    let said = std.json.Value.parse(pi.anthropic.reply_message(m, q, reply)) ?? return ""
+    let held: Vec<str> = []
+    for x in messages(v) { held.push(canonical(x)) }
+    held.push(canonical(said))
+    "${held.len()}:${hashed(m, q, v, held)}"
+}
+
+/// Why a refused thread request is worth sending once more: ("create" or "none", the reason), or ("", "").
+pub fn refused(status: u16, raw: str) -> (str, str) {
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let e = if v.get_view("error") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+    let code = if e.get_view("details") is .Some(d) { pi.tool.text_at(d.to_owned(), "error_code") } else { "" }
+    if "thread_not_found thread_already_continued thread_continue_in_flight thread_fingerprint_mismatch".split(" ").contains(code) { return ("create", code) }
+    // Without a code it is an endpoint that does not know the field at all.
+    if code == "thread_unsupported_request" { return ("none", code) }
+    if code.is_empty() && status == 400 && pi.tool.text_at(e, "message").contains("thread") { return ("none", "400") }
+    ("", "")
+}
+
+pub fn diagnostic(reason: str, message: str, at_ms: u64) -> str {
+    "{\"type\":\"anthropic_thread_fallback\",\"timestamp\":$at_ms,\"error\":{\"message\":${pi.tool.quoted(message)}},\"details\":{\"reason\":${pi.tool.quoted(reason)}}}"
+}

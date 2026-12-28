@@ -1,0 +1,196 @@
+/// Where Amazon Bedrock's credentials come from: the environment, the shared `~/.aws` files (static keys,
+/// `credential_process`, IAM Identity Center), a web identity token and the container endpoint.
+namespace pi.aws
+
+/// What a key holds when the credentials are found when the request is made.
+pub const AMBIENT: str = "<authenticated>";
+
+/// A variable of the stored credential's `env`, else of the process.
+pub fn env(scoped: Vec<(str, str)>, name: str) -> str needs { std.sys.Env } {
+    for (n, v) in scoped { if n == name && !v.is_empty() { return v.clone() } }
+    std.sys.Env.var(name) ?? ""
+}
+
+/// The environment variables that make Bedrock usable, in upstream's order; "" when there is none.
+pub fn ambient(scoped: Vec<(str, str)>) -> str needs { std.sys.Env } {
+    if !env(scoped, "AWS_PROFILE").is_empty() || (!env(scoped, "AWS_ACCESS_KEY_ID").is_empty() && !env(scoped, "AWS_SECRET_ACCESS_KEY").is_empty()) { return AMBIENT }
+    for name in ["AWS_BEARER_TOKEN_BEDROCK", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE"] {
+        if !env(scoped, name).is_empty() { return AMBIENT }
+    }
+    ""
+}
+
+pub fn static_keys(scoped: Vec<(str, str)>) -> Option<pi.sigv4.Credentials> needs { std.sys.Env } {
+    let id = env(scoped, "AWS_ACCESS_KEY_ID")
+    let secret = env(scoped, "AWS_SECRET_ACCESS_KEY")
+    if id.is_empty() || secret.is_empty() { return .None }
+    .Some(pi.sigv4.Credentials { access_key: id, secret_key: secret, session_token: env(scoped, "AWS_SESSION_TOKEN") })
+}
+
+/// The `key = value` lines of the section `[name]`.
+pub fn section(text: str, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let title = line[1..line.find("]") ?? 1].trim().clone()
+            let words: Vec<str> = []
+            for w in title.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            inside = std.text.join(words, " ") == name
+            continue
+        }
+        // Indented lines belong to a nested block such as `s3 =`.
+        if !inside || raw.starts_with(" ") || raw.starts_with("\t") { continue }
+        let at = line.find("=") ?? continue
+        let value = line[at + 1..].trim().clone()
+        value = value[0..value.find(" #") ?? value.len()].trim().clone()
+        out.push((std.text.lower(line[0..at].trim()), value))
+    }
+    out
+}
+
+fn get(list: Vec<(str, str)>, name: str) -> str {
+    for (n, v) in list { if n == name { return v.clone() } }
+    ""
+}
+
+fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+fn file(scoped: Vec<(str, str)>, variable: str, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let path = env(scoped, variable)
+    let at = if path.is_empty() { "${home()}/.aws/$name" } else if path.starts_with("~/") { "${home()}${path[1..]}" } else { path }
+    std.sys.Fs.read_text(at) ?? ""
+}
+
+/// The settings of a profile, the credentials file winning over the config file.
+pub fn profile(scoped: Vec<(str, str)>, name: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out = section(file(scoped, "AWS_SHARED_CREDENTIALS_FILE", "credentials"), name)
+    let config = file(scoped, "AWS_CONFIG_FILE", "config")
+    let more = section(config, if name == "default" { "default" } else { "profile $name" })
+    for (k, v) in more { if get(out, k).is_empty() { out.push((k.clone(), v.clone())) } }
+    out
+}
+
+/// The region the profile names, or "".
+pub fn profile_region(scoped: Vec<(str, str)>, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    get(profile(scoped, if name.is_empty() { "default" } else { name }), "region")
+}
+
+/// A GET, or a POST of `body` when there is one.
+fn fetch(url: str, headers: Vec<(str, str)>, body: str) -> Result<(u16, str), str> needs { pi.World, std.tasks.Tasks } {
+    let got: Option<(u16, str)> = try {
+        let r = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_text_body(body) }
+        for (name, value) in headers { r = r.with_header(name, value)? }
+        let plain = r.url.starts_with("http://")
+        let s = http.HttpStream.open(r.with_timeout(http.ClientTimeout { headers_ms: 10000, total_ms: 30000, idle_ms: 10000 }), http.StreamConfig { allow_http: plain, allow_private_ips: true })?
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    }
+    match got {
+        .Some(x) => .Ok((x.0, x.1.clone()))
+        .None => .Err("the server did not answer")
+    }
+}
+
+fn json_credentials(text: str, token_key: str) -> Option<pi.sigv4.Credentials> {
+    let v = std.json.Value.parse(text) ?? return .None
+    let id = pi.tool.text_at(v, "AccessKeyId")
+    let secret = pi.tool.text_at(v, "SecretAccessKey")
+    if id.is_empty() || secret.is_empty() { return .None }
+    .Some(pi.sigv4.Credentials { access_key: id, secret_key: secret, session_token: pi.tool.text_at(v, token_key) })
+}
+
+/// The signed-in IAM Identity Center token of `gcloud`'s AWS counterpart, `aws sso login`, turned into role keys.
+fn sso(scoped: Vec<(str, str)>, settings: Vec<(str, str)>) -> Result<pi.sigv4.Credentials, str> needs { pi.World, std.tasks.Tasks } {
+    let session = get(settings, "sso_session")
+    let shared = if session.is_empty() { settings.clone() } else { section(file(scoped, "AWS_CONFIG_FILE", "config"), "sso-session $session") }
+    let area = get(shared, "sso_region")
+    let cached = if session.is_empty() { get(settings, "sso_start_url") } else { session }
+    let path = "${home()}/.aws/sso/cache/${std.enc.hex_str(std.crypto.sha1(cached))}.json"
+    let again = "Run `aws sso login` for this profile."
+    let text = std.sys.Fs.read_text(path) ?? return .Err("No AWS SSO token at $path. $again")
+    let v = std.json.Value.parse(text) ?? return .Err("$path is not valid JSON. $again")
+    let token = pi.tool.text_at(v, "accessToken")
+    let expires = pi.tool.text_at(v, "expiresAt")
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: (pi.now_ms() / 1000 * 1000000000).to_i64() })
+    if token.is_empty() || (expires.len() >= 19 && expires[0..19].cmp(now[0..19]) != std.Ordering.Greater) { return .Err("The AWS SSO token has expired. $again") }
+    let endpoint = env(scoped, "AWS_ENDPOINT_URL_SSO")
+    if endpoint.is_empty() { endpoint = "https://portal.sso.$area.amazonaws.com" }
+    let url = "$endpoint/federation/credentials?account_id=${pi.sigv4.encode(get(settings, "sso_account_id"), false)}&role_name=${pi.sigv4.encode(get(settings, "sso_role_name"), false)}"
+    let (status, body) = match fetch(url, [("x-amz-sso_bearer_token", token)], "") {
+        .Ok(x) => (x.0, x.1.clone())
+        .Err(why) => return .Err("Cannot get the AWS SSO role credentials: $why")
+    }
+    let answer = std.json.Value.parse(body) ?? std.json.Value.Null
+    let role = if answer.get_view("roleCredentials") is .Some(r) { r.to_owned() } else { std.json.Value.Null }
+    let id = pi.tool.text_at(role, "accessKeyId")
+    if status != 200 || id.is_empty() { return .Err("AWS SSO refused the role credentials (HTTP $status). $again") }
+    .Ok(pi.sigv4.Credentials { access_key: id, secret_key: pi.tool.text_at(role, "secretAccessKey"), session_token: pi.tool.text_at(role, "sessionToken") })
+}
+
+fn tag(xml: str, name: str) -> str {
+    let open = "<$name>"
+    let from = (xml.find(open) ?? return "") + open.len()
+    let to = xml.find_from("</$name>", from) ?? return ""
+    xml[from..to].clone()
+}
+
+fn web_identity(scoped: Vec<(str, str)>, token_file: str, role: str, session: str) -> Result<pi.sigv4.Credentials, str> needs { pi.World, std.tasks.Tasks } {
+    let token = std.sys.Fs.read_text(token_file) ?? return .Err("Cannot read the web identity token file $token_file")
+    let endpoint = env(scoped, "AWS_ENDPOINT_URL_STS")
+    if endpoint.is_empty() {
+        let area = env(scoped, "AWS_REGION")
+        endpoint = if area.is_empty() { "https://sts.amazonaws.com" } else { "https://sts.$area.amazonaws.com" }
+    }
+    let name = if session.is_empty() { "pi-blood" } else { session }
+    let form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=${pi.sigv4.encode(role, false)}&RoleSessionName=${pi.sigv4.encode(name, false)}&WebIdentityToken=${pi.sigv4.encode(token.trim(), false)}"
+    let (status, body) = match fetch(endpoint, [("content-type", "application/x-www-form-urlencoded")], form) {
+        .Ok(x) => (x.0, x.1.clone())
+        .Err(why) => return .Err("Cannot assume the role with the web identity token: $why")
+    }
+    let id = tag(body, "AccessKeyId")
+    if status != 200 || id.is_empty() { return .Err("AWS refused the web identity token (HTTP $status): ${tag(body, "Message")}") }
+    .Ok(pi.sigv4.Credentials { access_key: id, secret_key: tag(body, "SecretAccessKey"), session_token: tag(body, "SessionToken") })
+}
+
+fn container(scoped: Vec<(str, str)>) -> Result<Option<pi.sigv4.Credentials>, str> needs { pi.World, std.tasks.Tasks } {
+    let relative = env(scoped, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+    let url = if relative.is_empty() { env(scoped, "AWS_CONTAINER_CREDENTIALS_FULL_URI") } else { "http://169.254.170.2$relative" }
+    if url.is_empty() { return .Ok(.None) }
+    let token = env(scoped, "AWS_CONTAINER_AUTHORIZATION_TOKEN")
+    let token_file = env(scoped, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+    if !token_file.is_empty() { token = (std.sys.Fs.read_text(token_file) ?? "").trim().clone() }
+    let (status, body) = match fetch(url, if token.is_empty() { [] } else { [("authorization", token)] }, "") {
+        .Ok(x) => (x.0, x.1.clone())
+        .Err(why) => return .Err("Cannot get the container credentials: $why")
+    }
+    if status == 200 && json_credentials(body, "Token") is .Some(c) { return .Ok(.Some(c.clone())) }
+    .Err("The container credentials endpoint refused the request (HTTP $status)")
+}
+
+/// The keys to sign with, in the order of the AWS SDK. A chosen `name` wins over keys in the environment.
+pub fn resolve(scoped: Vec<(str, str)>, name: str) -> Result<pi.sigv4.Credentials, str> needs { pi.World, std.tasks.Tasks } {
+    if name.is_empty() && static_keys(scoped) is .Some(c) { return .Ok(c.clone()) }
+    let chosen = if name.is_empty() { "default" } else { name }
+    let settings = profile(scoped, chosen)
+    let id = get(settings, "aws_access_key_id")
+    let secret = get(settings, "aws_secret_access_key")
+    if !id.is_empty() && !secret.is_empty() { return .Ok(pi.sigv4.Credentials { access_key: id, secret_key: secret, session_token: get(settings, "aws_session_token") }) }
+    let command = get(settings, "credential_process")
+    if !command.is_empty() {
+        if json_credentials(pi.resolve_value("!$command"), "SessionToken") is .Some(c) { return .Ok(c.clone()) }
+        return .Err("The credential_process of AWS profile \"$chosen\" printed no credentials")
+    }
+    if !get(settings, "sso_session").is_empty() || !get(settings, "sso_start_url").is_empty() { return sso(scoped, settings) }
+    if !get(settings, "web_identity_token_file").is_empty() { return web_identity(scoped, get(settings, "web_identity_token_file"), get(settings, "role_arn"), get(settings, "role_session_name")) }
+    if !get(settings, "role_arn").is_empty() { return .Err("AWS profile \"$chosen\" assumes a role from other credentials, which pi-blood cannot do yet") }
+    let token_file = env(scoped, "AWS_WEB_IDENTITY_TOKEN_FILE")
+    if !token_file.is_empty() { return web_identity(scoped, token_file, env(scoped, "AWS_ROLE_ARN"), env(scoped, "AWS_ROLE_SESSION_NAME")) }
+    match container(scoped) {
+        .Ok(found) => if found is .Some(c) { return .Ok(c.clone()) }
+        .Err(why) => return .Err(why.clone())
+    }
+    .Err(if name.is_empty() { "Could not load credentials from any providers" } else { "Could not resolve credentials using profile: [$name] in configuration and credentials files" })
+}

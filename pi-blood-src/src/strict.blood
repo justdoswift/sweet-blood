@@ -1,0 +1,30 @@
+namespace pi.strict
+
+// Claude's strict tool use: [[pi.openai.strict_schema]] without the keywords Claude answers with a 400.
+
+const BANNED: str = "minimum maximum exclusiveMinimum exclusiveMaximum multipleOf maxItems uniqueItems minContains maxContains minProperties maxProperties";
+
+const FORMATS: str = "date-time time date duration email hostname uri ipv4 ipv6 uuid";
+
+fn allowed(v: std.json.Value) -> bool {
+    let .Object { keys, values } = v else { return true }
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        if BANNED.split(" ").contains(key) { return false }
+        if key == "minItems" { let n = values[i].as_u64() ?? 2; if n > 1 { return false } }
+        if key == "format" { let f = values[i].as_str() ?? ""; if !FORMATS.split(" ").contains(f) { return false } }
+        if key == "items" && !allowed(values[i].clone()) { return false }
+        if key == "anyOf" { for k in 0..values[i].len() { if values[i].at_view(k) is .Some(x) { if !allowed(x.to_owned()) { return false } } } }
+        if key == "properties" {
+            if values[i] is .Object { values: props, .. } { for k in 0..props.len() { if !allowed(props[k].clone()) { return false } } }
+        }
+    }
+    true
+}
+
+/// The strict schema of a tool's parameters, or `.None` when it has to stay non-strict.
+pub fn make(schema: str) -> Option<str> {
+    let v = std.json.Value.parse(schema) ?? return .None
+    if pi.tool.text_at(v, "type") != "object" || !allowed(v.clone()) { return .None }
+    pi.openai.strict_schema(v)
+}

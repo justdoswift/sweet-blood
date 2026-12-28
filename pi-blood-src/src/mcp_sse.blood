@@ -1,0 +1,76 @@
+namespace pi.mcp
+
+// Server-sent events. The library's parser stops at 1 MiB a line, which a tool result can pass.
+
+pub const MAX_MESSAGE: u64 = 16777216;
+
+/// One event; `id` is "" when it has none.
+pub struct Event { id: str = "", data: str }
+
+pub struct Events {
+    max: u64 = MAX_MESSAGE,
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    data: Vec<str> = [],
+    /// Bytes of the event being built.
+    size: u64 = 0,
+    id: str = "",
+    /// The last id of the stream, for resuming it.
+    last_id: str = "",
+    /// The reconnection delay the server asked for, in milliseconds.
+    retry_ms: u64 = 0,
+    after_cr: bool = false,
+    started: bool = false,
+}
+
+fn too_long(max: u64) -> Failure { Failure { text: "MCP SSE event exceeds $max bytes" } }
+
+fn Events.end_line(mut e: Events, mut out: Vec<Event>) fails { Failure } {
+    let line = std.text.from_utf8_lossy(e.line)
+    e.line.clear()
+    if !e.started {
+        e.started = true
+        if line.starts_with("\u{feff}") { line = line["\u{feff}".len()..].clone() }
+    }
+    if line.is_empty() {
+        if e.data.len() > 0 { out.push(Event { id: e.id.clone(), data: std.text.join(e.data, "\n") }) }
+        e.data.clear()
+        e.id = ""
+        e.size = 0
+        return
+    }
+    if line.starts_with(":") { return }
+    let colon = line.find(":") ?? line.len()
+    let name = line[0..colon].clone()
+    let value = if colon < line.len() { line[colon + 1..].clone() } else { "" }
+    if value.starts_with(" ") { value = value[1..].clone() }
+    if name == "data" {
+        e.size += value.len()
+        if e.size > e.max { fail too_long(e.max) }
+        e.data.push(move value)
+    } else if name == "id" && !value.contains("\0") {
+        e.id = value.clone()
+        e.last_id = value.clone()
+    } else if name == "retry" {
+        e.retry_ms = std.num.parse_u64(value) ?? e.retry_ms
+    }
+}
+
+/// The events that `chunk` completes.
+pub fn Events.feed(mut e: Events, chunk: [u8]) -> Vec<Event> fails { Failure } {
+    let out: Vec<Event> = []
+    let at: u64 = 0
+    while at < chunk.len {
+        if e.after_cr {
+            e.after_cr = false
+            if chunk[at] == 10 { at += 1; continue }
+        }
+        let end = std.bytes.find_byte2(chunk, at, chunk.len, '\r', '\n')
+        if e.line.len() + (end - at) > e.max { fail too_long(e.max) }
+        e.line.push_bytes(chunk[at..end])
+        if end == chunk.len { break }
+        e.after_cr = chunk[end] == 13
+        at = end + 1
+        e.end_line(mut out)?
+    }
+    out
+}

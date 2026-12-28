@@ -1,0 +1,1483 @@
+namespace pi.ext
+
+/// The API extensions see. `EXTENSIONS.md` (see [[pi.docs]]) documents it; keep them in step.
+const RUNTIME: str = r#"(function (send, info) {
+	"use strict";
+	const post = (...message) => send(JSON.stringify(message));
+	const routers = new Map(), providers = new Map(), waiting = new Map(), registered = new Map();
+	const tools = new Map(), handlers = new Map(), pending = new Map(), flags = new Map(), bus = new Map(), servers = new Map();
+	// Names that differ only in - and _ share a namespace.
+	const spaceOf = (name) => String(name).replace(/-/g, "_");
+	const messageRenderers = new Map(), entryRenderers = new Map(), toolRenderers = [], markdownTransformers = [];
+	let commands = [], shortcuts = [], order = [], ranks = [];
+	let next = 1;
+	// Registrations of a file that fails to load never reach the host.
+	let held = null;
+	const tell = (...message) => held ? held.push(message) : post(...message);
+	const host = (op, payload, sink) => new Promise((resolve, reject) => {
+		const id = next++;
+		pending.set(id, { resolve, reject, sink });
+		post("host", id, op, JSON.stringify(payload ?? {}));
+	});
+	const action = (op, payload) => tell("action", op, JSON.stringify(payload ?? {}));
+	const describe = (error) => error instanceof Error ? error.name + ": " + error.message + "\n" + (error.stack ?? "") : String(error);
+	const need = (ok, text) => { if (!ok) throw new TypeError(text); };
+	const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c?.type === "text").map((c) => c.text).join("\n");
+	const state = { sessionEnv: {}, model: undefined, models: [], thinking: "off", sessionId: "", sessionFile: undefined, sessionName: undefined, systemPrompt: "", mode: "print", hasUI: false, trusted: false, scopedModels: [], idle: true, pending: false, aborted: false, contextUsage: undefined, entries: [], leaf: null, tools: [], mcpServers: [], columns: 0, media: [], themes: [], promptOptions: {} };
+	const keys = info.keys ?? {};
+	const keyText = (name) => (keys[name] ?? "").split(" ").filter(Boolean).join("/");
+	const keyHint = (name, description) => keyText(name) + " " + description;
+
+	// Asks the screen. `signal` takes the question back.
+	const opened = (request, signal, sink) => {
+		const id = next;
+		const answer = host("ui", request, sink);
+		const abort = () => post("host", id, "ui_close", "null");
+		signal?.addEventListener?.("abort", abort);
+		return { id, answer: answer.finally(() => signal?.removeEventListener?.("abort", abort)) };
+	};
+	// `ui_prompt_start` and `_end` around the outermost question that waits; nobody waits for their handlers.
+	let prompting = 0;
+	const tellAll = (name, event) => { if (handlers.has(name)) void dispatch(name, { type: name, ...event }, context(), () => {}); };
+	const blocking = async (kind, title, run) => {
+		const about = { reason: "ui_prompt", kind, ...(title ? { title } : {}) };
+		const outer = prompting++ === 0;
+		if (outer) tellAll("ui_prompt_start", about);
+		try { return await run(); }
+		finally { if (--prompting === 0) tellAll("ui_prompt_end", about); }
+	};
+	const ask = async (method, request, options) => {
+		if (!state.hasUI || options?.signal?.aborted) return undefined;
+		const answer = await blocking(method, request.title, () => opened({ method, ...request, blockedKind: options?.blockedKind, timeout: options?.timeout }, options?.signal).answer);
+		return answer?.cancelled ? undefined : answer;
+	};
+	if (!globalThis.AbortController) {
+		globalThis.AbortController = class {
+			constructor() {
+				const listeners = new Set();
+				this.signal = {
+					aborted: false, reason: undefined,
+					addEventListener: (type, listener) => { if (type === "abort") listeners.add(listener); },
+					removeEventListener: (type, listener) => { if (type === "abort") listeners.delete(listener); },
+				};
+				this.abort = (reason) => {
+					if (this.signal.aborted) return;
+					this.signal.aborted = true;
+					this.signal.reason = reason;
+					for (const listener of [...listeners]) listener();
+				};
+			}
+		};
+	}
+	// The key the component is handling, as `keybindings.matches` needs its name.
+	let typed = { data: "", name: "" };
+	const keybindings = Object.freeze({
+		getKeys: (id) => (keys[id] ?? "").split(" ").filter(Boolean),
+		matches: (data, id) => data === typed.data && keybindings.getKeys(id).includes(typed.name),
+	});
+	const screenSize = () => state.screen ?? [state.columns || 80, 24];
+	// Where an overlay goes, and the columns it has there: what the screen makes of the same options.
+	const placed = (component, given) => {
+		const o = (typeof given === "function" ? given() : given) ?? (component.width ? { width: component.width } : {});
+		const [columns, rows] = screenSize();
+		const all = typeof o.margin === "number" ? o.margin : 0;
+		const { top = all, right = all, bottom = all, left = all } = typeof o.margin === "object" && o.margin || {};
+		const wide = Math.max(1, columns - Math.max(0, left) - Math.max(0, right));
+		const share = /^(\d+(?:\.\d+)?)%$/.exec(o.width);
+		const asked = typeof o.width === "number" ? o.width : share ? Math.floor(columns * share[1] / 100) : Math.min(80, wide);
+		const { width, minWidth, maxHeight, anchor, offsetX, offsetY, row, col } = o;
+		return {
+			columns: Math.max(1, Math.min(Math.max(asked, minWidth ?? 0), wide)), seen: o.visible ? !!o.visible(columns, rows) : true, captures: !o.nonCapturing,
+			place: { width, minWidth, maxHeight, anchor, offsetX, offsetY, row, col, top, right, bottom, left },
+		};
+	};
+	// The cells an overlay covers, as `resolve` of src/screen_overlay.blood places it.
+	const covered = ({ columns: width, place: p }, lines) => {
+		const [columns, rows] = screenSize(), whole = (n) => Math.trunc(n ?? 0);
+		const [top, right, bottom, left] = [p.top, p.right, p.bottom, p.left].map((n) => Math.max(0, whole(n)));
+		const wide = Math.max(1, columns - left - right), tall = Math.max(1, rows - top - bottom);
+		const share = (v) => { const m = /^(\d+(?:\.\d+)?)%$/.exec(v); return m && m[1] / 100; };
+		const most = typeof p.maxHeight === "number" ? p.maxHeight : share(p.maxHeight) === null ? undefined : Math.floor(rows * share(p.maxHeight));
+		const height = most === undefined ? lines : Math.min(lines, Math.max(1, Math.min(most, tall)));
+		const anchor = p.anchor ?? "center", on = (side) => anchor.startsWith(side) || anchor.endsWith(side);
+		const at = (given, room, len, margin, low, high) => typeof given === "number" ? given
+			: share(given) !== null ? margin + Math.floor(Math.max(0, room - len) * share(given))
+			: margin + (given === undefined && on(low) ? 0 : given === undefined && on(high) ? room - len : Math.trunc((room - len) / 2));
+		return {
+			row: Math.max(top, Math.min(at(p.row, tall, height, top, "top", "bottom") + whole(p.offsetY), rows - bottom - height)),
+			col: Math.max(left, Math.min(at(p.col, wide, width, left, "left", "right") + whole(p.offsetX), columns - right - width)),
+			width, height,
+		};
+	};
+	// The components that show now, with what gives each the keys.
+	const floating = new Map();
+	// A component of the extension, drawn in the place of the editor, or as an overlay over the screen, until it calls `done`.
+	const custom = async (factory, options = {}) => {
+		if (!state.hasUI || state.mode !== "tui") return undefined;
+		let component, shown, finished = false, hidden = false, focused, front = 0, result, failure, bounds;
+		const width = () => state.columns || 80;
+		const draw = () => {
+			if (!options.overlay) return { method: "custom", lines: component.render(width()).map(String), hidden };
+			const { columns, seen, captures, place } = placed(component, options.overlayOptions);
+			focused ??= captures;
+			const lines = component.render(columns).map(String);
+			bounds = hidden || !seen ? undefined : covered({ columns, place }, lines.length);
+			return { method: "custom", lines, hidden: hidden || !seen, place, keys: focused, front };
+		};
+		const paint = () => { if (shown !== undefined && !finished) post("host", shown, "ui_paint", JSON.stringify(draw())); };
+		const done = (value) => {
+			if (finished) return;
+			finished = true;
+			result = value;
+			if (shown !== undefined) post("host", shown, "ui_close", "null");
+		};
+		const terminal = Object.freeze({ get columns() { return screenSize()[0]; }, get rows() { return screenSize()[1]; } });
+		const tui = Object.freeze({ requestRender: paint, terminal, get columns() { return width(); } });
+		component = await factory(tui, theme, keybindings, done);
+		if (!finished) {
+			const key = (line) => {
+				const got = JSON.parse(line);
+				typed = { data: got.key, name: got.name };
+				state.columns = got.width;
+				state.screen = got.screen;
+				try { component.handleInput?.(got.key, got.name); paint(); }
+				catch (error) { failure = error; done(); }
+			};
+			const { id, answer } = opened({ ...draw(), overlay: !!options.overlay, blocked: options.blocked }, options.signal, { key });
+			shown = id;
+			const take = () => { focused = true; front++; paint(); };
+			floating.set(component, take);
+			options.onHandle?.(Object.freeze({
+				setHidden: (value) => { hidden = !!value; paint(); },
+				isHidden: () => hidden,
+				hide: () => done(),
+				focus: take, isFocused: () => !hidden && focused !== false, getBounds: () => finished || !bounds ? undefined : { ...bounds },
+				// A target that is no open component leaves the keys to the next one, or to the editor.
+				unfocus: (to) => { focused = false; paint(); floating.get(to?.target)?.(); },
+			}));
+			await blocking("custom", undefined, () => answer);
+			finished = true;
+			floating.delete(component);
+		}
+		try { component?.dispose?.(); } catch {}
+		if (failure) throw failure;
+		return result;
+	};
+	const show = (method, request) => { if (state.hasUI) action("ui", { method, ...request }); };
+	const sgr = (open, close) => (text) => "\x1b[" + open + "m" + text + "\x1b[" + close + "m";
+	const colors = { accent: 36, success: 32, error: 31, warning: 33, muted: 90, dim: 90 };
+	const theme = Object.freeze({
+		// The shown theme's colors; without a screen, those of a 16-color terminal, whose one background is grey.
+		fg: (color, text) => { const own = state.colors?.fg[color]; return own === undefined ? sgr(colors[color] ?? 39, 39)(text) : own + text + "\x1b[39m"; },
+		bg: (color, text) => { const own = state.colors?.bg[color]; return own === undefined ? sgr(100, 49)(text) : own + text + "\x1b[49m"; },
+		bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), strikethrough: sgr(9, 29), inverse: sgr(7, 27),
+		style: (text, options = {}) => {
+			let out = String(text);
+			if (options.fg) out = theme.fg(options.fg, out);
+			if (options.bg) out = theme.bg(options.bg, out);
+			if (options.dim) out = sgr(2, 22)(out);
+			for (const name of ["bold", "italic", "underline", "inverse", "strikethrough"]) if (options[name]) out = theme[name](out);
+			return out;
+		},
+	});
+	const aborts = new Set();
+	// The host keeps waiting for a handler that only waits to be stopped.
+	const awaited = (change) => { const had = aborts.size > 0; change(); if (aborts.size > 0 !== had) post("awaits", String(!had)); };
+	const signal = Object.freeze({
+		get aborted() { return state.aborted; },
+		addEventListener: (type, listener) => { if (type === "abort") awaited(() => aborts.add(listener)); },
+		removeEventListener: (type, listener) => { if (type === "abort") awaited(() => aborts.delete(listener)); },
+		throwIfAborted: () => { if (state.aborted) throw new Error("This operation was aborted"); },
+	});
+	const callbacks = new Map();
+	const completers = [];
+	// The wrappers around what pi-blood found itself, the last one outermost.
+	const found_itself = (found) => ({
+		getSuggestions: async () => found.items.length ? found : null,
+		shouldTriggerFileCompletion: () => true,
+		// As the editor does it by itself.
+		applyCompletion: (lines, line, col, item, prefix) => {
+			const { value, label } = item, head = lines[line].slice(0, col - prefix.length);
+			let after = lines[line].slice(col), text = value, back = 0;
+			if (/^@?"/.test(prefix) && value.endsWith('"') && after.startsWith('"')) after = after.slice(1);
+			const directory = (label || value).endsWith("/");
+			if (prefix.startsWith("/") && !head.trim() && !prefix.slice(1).includes("/")) text = "/" + value + " ";
+			else if (directory && value.endsWith('"')) back = 1;
+			else if (prefix.startsWith("@") && !directory) text += " ";
+			const out = lines.slice();
+			out[line] = head + text + after;
+			return { lines: out, cursorLine: line, cursorCol: head.length + text.length - back };
+		},
+	});
+	const wrapped = (found) => completers.reduce((current, factory) => {
+		const made = factory(current);
+		const triggerCharacters = [...current.triggerCharacters ?? [], ...made.triggerCharacters ?? []];
+		return Object.assign(Object.create(made), { triggerCharacters });
+	}, found_itself(found));
+	// What a renderer gave, lines or a component, as one text.
+	const linesOf = (made) => made === undefined || made === null ? undefined : [typeof made.render === "function" ? made.render(width()) : made].flat().join("\n");
+	// What only the terminal screen does; RPC clients and print runs have no such thing.
+	const onScreen = () => state.hasUI && state.mode === "tui";
+	const screen = (method, request) => { if (onScreen()) show(method, request); };
+	const width = () => state.columns || 80;
+	const statuses = new Map(), branchWatchers = new Set(), inputs = new Set();
+	const painted = {};
+	const surfaces = new Map(), widgets = new Map();
+	// Header and footer components: drawn again when asked and after each event, sent when their lines change.
+	const paint = () => {
+		for (const [kind, component] of surfaces) {
+			let lines;
+			try { lines = component.render(width()).map(String); }
+			catch (error) { surfaces.delete(kind); report("extension", kind, error); continue; }
+			const key = JSON.stringify(lines);
+			if (painted[kind] === key) continue;
+			painted[kind] = key;
+			const widget = widgets.get(kind);
+			if (widget) screen("setWidget", { ...widget, widgetLines: lines });
+			else screen(kind, { lines });
+		}
+	};
+	const footerData = Object.freeze({
+		getGitBranch: () => state.gitBranch ?? null,
+		getExtensionStatuses: () => new Map(statuses),
+		getAvailableProviderCount: () => new Set(state.models.map((m) => m.provider)).size,
+		onBranchChange: (callback) => { branchWatchers.add(callback); return () => branchWatchers.delete(callback); },
+	});
+	const component = (factory, ...more) => factory(Object.freeze({ requestRender: () => { paint(); paintEditor(); }, get columns() { return width(); } }), theme, ...more);
+	const surface = (kind, factory) => {
+		if (!onScreen()) return;
+		try { surfaces.get(kind)?.dispose?.(); } catch {}
+		surfaces.delete(kind);
+		delete painted[kind];
+		if (!factory) return screen(kind, {});
+		surfaces.set(kind, component(factory, footerData));
+		paint();
+	};
+	let editor, editorFactory;
+	const paintEditor = () => {
+		if (editor) screen("editorComponent", { lines: editor.render(width()).map(String), text: editor.getText?.(), embed: !!editor.embedWorkingStatus });
+	};
+	const listening = () => tell(inputs.size || editor ? "hears" : "deaf", "terminal_input");
+	const themeOf = ({ name, path, fg, bg }) => {
+		const code = (map, color) => { need(color in map, "Unknown theme color: " + color); return map[color]; };
+		return Object.freeze({
+			name, path: path || undefined,
+			fg: (color, text) => code(fg, color) + text + "\x1b[39m",
+			bg: (color, text) => code(bg, color) + text + "\x1b[49m",
+			getFgAnsi: (color) => code(fg, color), getBgAnsi: (color) => code(bg, color),
+			bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), inverse: sgr(7, 27), strikethrough: sgr(9, 29),
+		});
+	};
+	const ui = Object.freeze({
+		theme,
+		getEditorText: () => onScreen() ? state.editorText ?? "" : "",
+		pasteToEditor: (text) => onScreen() ? show("paste_to_editor", { text: String(text) }) : show("set_editor_text", { text: String(text) }),
+		getToolsExpanded: () => onScreen() && !!state.toolsExpanded,
+		setToolsExpanded: (expanded) => { state.toolsExpanded = !!expanded; screen("setToolsExpanded", { expanded: !!expanded }); },
+		setWorkingIndicator: (options) => screen("setWorkingIndicator", { frames: options?.frames?.map(String), intervalMs: options?.intervalMs }),
+		setHiddenThinkingLabel: (label) => screen("setHiddenThinkingLabel", label === undefined ? {} : { label: String(label) }),
+		getAllThemes: () => onScreen() ? (state.themeInfo ?? []).map(({ name, path }) => ({ name, path: path || undefined })) : [],
+		getTheme: (name) => {
+			const found = onScreen() ? state.themeInfo?.find((t) => t.name === name) : undefined;
+			return found && themeOf(found);
+		},
+		setHeader: (factory) => surface("setHeader", factory),
+		setFooter: (factory) => surface("setFooter", factory),
+		onTerminalInput: (handler) => {
+			need(typeof handler === "function", "onTerminalInput needs a handler function");
+			if (!onScreen()) return () => {};
+			inputs.add(handler);
+			listening();
+			return () => { inputs.delete(handler); listening(); };
+		},
+		setEditorComponent: (factory) => {
+			if (!onScreen()) return;
+			const typed = editor?.getText?.() ?? state.editorText;
+			editor = factory && component(factory, keybindings);
+			editorFactory = factory;
+			listening();
+			if (!editor) return screen("editorComponent", {});
+			if (typed) editor.setText?.(typed);
+			editor.onSubmit = (text) => screen("submit_editor", { text: String(text) });
+			paintEditor();
+		},
+		getEditorComponent: () => editorFactory,
+		notify: (message, type) => post("notify", String(message), type ?? ""),
+		select: async (title, options, opts) => (await ask("select", { title, options: options.map(String) }, opts))?.value,
+		confirm: async (title, message, opts) => (await ask("confirm", { title, message: message ?? "" }, opts))?.confirmed === true,
+		input: async (title, placeholder, opts) => (await ask("input", { title, placeholder }, opts))?.value,
+		editor: async (title, prefill) => (await ask("editor", { title, prefill }))?.value,
+		custom,
+		setStatus: (key, text) => { if (text === undefined) statuses.delete(key); else statuses.set(key, String(text)); show("setStatus", { statusKey: key, statusText: text }); },
+		// A factory is a component drawn like the header; only the terminal screen takes one.
+		setWidget: (key, content, options) => {
+			const kind = "widget:" + key;
+			try { surfaces.get(kind)?.dispose?.(); } catch {}
+			surfaces.delete(kind); widgets.delete(kind); delete painted[kind];
+			if (typeof content !== "function") {
+				// The screen takes ten lines of a list, as upstream's does.
+				const lines = onScreen() && content?.length > 10 ? [...content.slice(0, 10), theme.fg("muted", "... (widget truncated)")] : content;
+				return show("setWidget", { widgetKey: key, widgetLines: lines, widgetPlacement: options?.placement });
+			}
+			if (!onScreen()) return;
+			widgets.set(kind, { widgetKey: key, widgetPlacement: options?.placement });
+			surfaces.set(kind, component(content));
+			paint();
+		},
+		setTitle: (title) => show("setTitle", { title }),
+		addAutocompleteProvider: (factory) => {
+			need(typeof factory === "function", "addAutocompleteProvider needs a factory");
+			completers.push(factory);
+			show("completion", { triggers: [...new Set(wrapped({ items: [], prefix: "" }).triggerCharacters ?? [])].join("") });
+		},
+		setWorkingVisible: (visible) => show("setWorkingVisible", { visible: !!visible }),
+		setWorkingMessage: (message) => show("setWorkingMessage", { message: message ?? "" }),
+		setEditorText: (text) => { state.editorText = String(text); editor?.setText?.(String(text)); paintEditor(); show("set_editor_text", { text }); },
+		setTheme: (theme) => {
+			const name = typeof theme === "string" ? theme : theme?.name;
+			if (!state.themes.includes(name)) return { success: false, error: "Theme not found: " + name };
+			action("theme", { name });
+			return { success: true };
+		},
+	});
+	const byId = () => new Map(state.entries.map((e) => [e.id, e]));
+	const branchOf = (fromId) => {
+		const entries = byId(), branch = [];
+		for (let e = entries.get(fromId ?? state.leaf); e; e = entries.get(e.parentId)) branch.unshift(e);
+		return branch;
+	};
+	const labelled = () => {
+		const labels = new Map();
+		for (const e of state.entries) {
+			if (e.type !== "label") continue;
+			if (e.label) labels.set(e.targetId, e); else labels.delete(e.targetId);
+		}
+		return labels;
+	};
+	const contextEntries = () => { const entries = byId(); return (state.contextIds ?? []).map((id) => entries.get(id)); };
+	// What one entry gives the model, as upstream's `sessionEntryToContextMessages`.
+	const contextMessages = (e) => {
+		const timestamp = Date.parse(e.timestamp);
+		if (e.type === "message") return [e.message];
+		if (e.type === "custom_message") return [{ role: "custom", customType: e.customType, content: e.content, display: e.display, details: e.details, timestamp }];
+		if (e.type === "branch_summary" && e.summary) return [{ role: "branchSummary", summary: e.summary, fromId: e.fromId, timestamp }];
+		if (e.type === "compaction") return [...e.systemMessage ? [e.systemMessage] : [], { role: "compactionSummary", summary: e.summary, tokensBefore: e.tokensBefore, timestamp }];
+		return [];
+	};
+	const projection = () => {
+		const used = contextEntries();
+		const edits = new Map(used.filter((e) => e.type === "context_edit").map((e) => [e.targetId, e]));
+		const entries = used.map((sourceEntry, i) => {
+			// An older compaction kept inside the newest one's range contributes nothing.
+			let messages = sourceEntry.type === "compaction" && i > 0 ? [] : contextMessages(sourceEntry);
+			const edit = edits.get(sourceEntry.id);
+			if (edit) messages = edit.replacement === null ? [] : messages.map((message) => {
+				if (!["user", "assistant", "toolResult", "custom"].includes(message.role)) return message;
+				const { content } = edit.replacement;
+				return { ...message, content: (message.role === "assistant" || message.role === "toolResult") && typeof content === "string" ? [{ type: "text", text: content }] : content };
+			});
+			return { sourceEntry, messages };
+		});
+		return { entries, messages: entries.flatMap((e) => e.messages), ...state.contextSettings };
+	};
+	const sessionManager = Object.freeze({
+		getSessionId: () => state.sessionId,
+		getSessionFile: () => state.sessionFile,
+		getSessionName: () => state.sessionName,
+		getSessionDir: () => state.sessionDir ?? "",
+		getHeader: () => state.header ?? null,
+		getEntries: () => state.entries.slice(),
+		getEntry: (id) => byId().get(id),
+		getBranch: branchOf,
+		getLeafId: () => state.leaf,
+		getLeafEntry: () => byId().get(state.leaf),
+		getLabel: (id) => labelled().get(id)?.label,
+		getTree: () => {
+			const labels = labelled(), roots = [];
+			const nodes = new Map(state.entries.map((entry) => [entry.id, { entry, children: [], label: labels.get(entry.id)?.label, labelTimestamp: labels.get(entry.id)?.timestamp }]));
+			for (const node of nodes.values()) {
+				const parent = node.entry.parentId === node.entry.id ? undefined : nodes.get(node.entry.parentId);
+				(parent ? parent.children : roots).push(node);
+			}
+			for (const node of nodes.values()) node.children.sort((a, b) => Date.parse(a.entry.timestamp) - Date.parse(b.entry.timestamp));
+			return roots;
+		},
+		buildContextEntries: contextEntries,
+		buildSessionProjection: projection,
+		buildSessionContext: () => { const { entries, ...context } = projection(); return context; },
+		getCwd: () => info.cwd,
+	});
+	const modelAuth = async (model) => {
+		let own;
+		try { own = await resolved(model); }
+		catch (error) { return { ok: false, error: error.message }; }
+		if (own) return { ok: true, apiKey: own.apiKey ?? "", headers: own.headers ?? {}, baseUrl: own.baseUrl };
+		return host("model_auth", { provider: model?.provider, id: model?.id });
+	};
+	// One request outside the conversation. An extension's own `streamSimple` serves its provider.
+	const complete = async (model, context, options = {}) => {
+		const { signal, ...rest } = options;
+		const config = providers.get(model?.provider);
+		const own = config?.apis && !config.apis.includes(model.api) ? undefined : config?.streamSimple;
+		if (!own) return host("complete", { provider: model?.provider, id: model?.id, context, options: rest });
+		const auth = await modelAuth(model);
+		need(auth.ok, auth.error);
+		return streamed(await own(model, context, { ...options, apiKey: auth.apiKey, headers: { ...auth.headers, ...options.headers } }), model);
+	};
+	// A virtual model's router picks the model first. The caller sized the request before that, and its credentials
+	// are for the virtual model's provider alone.
+	const completeSimple = async (model, context, options = {}) => {
+		const name = model?.provider + "/" + model?.id;
+		if (!routers.has(name)) return complete(model, context, options);
+		const thinkingLevel = options.reasoning ?? "off";
+		const got = await run.route(name, { model: { provider: model.provider, id: model.id }, thinkingLevel, reason: "direct", messages: context?.messages ?? [] });
+		const to = modelRegistry.find(got.model.provider, got.model.id);
+		need(to && !routers.has(to.provider + "/" + to.id), "Virtual model " + name + " routed to " + got.model.provider + "/" + got.model.id + ", which is not a physical model.");
+		const { apiKey, headers, env, ...rest } = options;
+		const own = to.provider === model.provider ? { apiKey, headers, env } : {};
+		const maxTokens = rest.maxTokens && to.maxTokens > 0 ? Math.min(rest.maxTokens, to.maxTokens) : rest.maxTokens;
+		return complete(to, context, { ...rest, ...own, maxTokens, reasoning: got.thinkingLevel ?? thinkingLevel });
+	};
+	// pi's event stream of a reply that is already complete.
+	const streaming = (complete) => (model, context, options) => {
+		const result = complete(model, context, options);
+		result.catch(() => {});
+		return {
+			result: () => result,
+			async *[Symbol.asyncIterator]() {
+				const message = await result;
+				for (const [contentIndex, block] of (message.content ?? []).entries()) {
+					if (block.type === "text") yield { type: "text_delta", contentIndex, delta: block.text, partial: message };
+					if (block.type === "thinking") yield { type: "thinking_delta", contentIndex, delta: block.thinking, partial: message };
+					if (block.type === "toolCall") yield { type: "toolcall_end", contentIndex, toolCall: block, partial: message };
+				}
+				const failed = message.stopReason === "error" || message.stopReason === "aborted";
+				yield failed ? { type: "error", reason: message.stopReason, error: message } : { type: "done", reason: message.stopReason, message };
+			},
+		};
+	};
+	const stream = streaming(complete), streamSimple = streaming(completeSimple);
+	const base64 = (bytes) => {
+		const map = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		let out = "";
+		for (let i = 0; i < bytes.length; i += 3) {
+			const n = bytes[i] << 16 | (bytes[i + 1] ?? 0) << 8 | (bytes[i + 2] ?? 0);
+			out += map[n >> 18] + map[n >> 12 & 63] + (i + 1 < bytes.length ? map[n >> 6 & 63] : "=") + (i + 2 < bytes.length ? map[n & 63] : "=");
+		}
+		return out;
+	};
+	// File content and output for the host: text as it is, bytes as base64.
+	const wire = (data) => typeof data === "string" ? data : { b64: base64(data instanceof ArrayBuffer ? new Uint8Array(data) : data) };
+	// The `operations` of the tools that are running.
+	const running = new Map();
+	// Custom edits and writes go one after the other, as upstream queues them per file.
+	let changes = Promise.resolve();
+	const answered = (got) => {
+		// As upstream's tools: a failure rejects, except a command that ran and left with a code.
+		if (got.isError && !got.structuredContent) throw new Error(got.content[0].text);
+		return got;
+	};
+	// A built-in tool as one to register, also over the original. `operations` stand in for the files or the shell.
+	const builtin = (name, cwd, { operations, spawnHook, exposeSessionEnvironment = true, commandPrefix, shellPath, autoResizeImages, resizeOptions } = {}) => ({
+		...info.builtins[name], label: name,
+		// The advice about `PI_*` is only true while bash gets them.
+		...(name === "bash" && !exposeSessionEnvironment ? { promptGuidelines: undefined } : {}),
+		async execute(toolCallId, args, given, onUpdate, ctx) {
+			const stop = given ?? ctx?.signal ?? signal;
+			if (stop.aborted) throw new Error("Operation aborted");
+			const where = ctx?.cwd || cwd || info.cwd;
+			const request = { name, args, cwd: where, autoResizeImages, resizeOptions };
+			if (name !== "bash") {
+				if (!operations) return answered(await host("builtin", request));
+				const key = String(next++);
+				running.set(key, { operations, signal: stop });
+				const has = ["createReadStream", "detectImageMimeType", "glob"].filter((method) => typeof operations[method] === "function");
+				const run = async () => {
+					try { return answered(await host("builtin", { ...request, ops: key, has })); }
+					finally { running.delete(key); }
+				};
+				if (name !== "edit" && name !== "write") return run();
+				const done = changes.then(run, run);
+				changes = done.catch(() => {});
+				return done;
+			}
+			const session = exposeSessionEnvironment ? state.sessionEnv : {};
+			let spawn = { command: commandPrefix ? commandPrefix + "\n" + args.command : args.command, cwd: where, env: operations ? { ...await host("shell_env"), ...session } : { ...session } };
+			if (spawnHook) spawn = spawnHook(spawn);
+			if (!operations) return answered(await host("builtin", { ...request, args: { ...args, command: spawn.command }, cwd: spawn.cwd, env: spawn.env, shellPath }));
+			const chunks = [], began = Date.now();
+			let open = true, exit, thrown;
+			try {
+				const onData = (data) => { if (open) chunks.push(wire(data)); };
+				exit = (await operations.exec(spawn.command, spawn.cwd, { onData, signal: stop, timeout: args.timeout, env: spawn.env }))?.exitCode ?? undefined;
+			} catch (error) { thrown = error?.message ?? String(error); }
+			open = false;
+			return answered(await host("bash_result", { chunks, exit, thrown, ms: Date.now() - began }));
+		},
+	});
+	const createLocalBashOperations = ({ shellPath } = {}) => ({
+		exec: async (command, cwd, { onData, signal: stop, timeout, env } = {}) => {
+			if (stop?.aborted) throw new Error("aborted");
+			return host("local_exec", { command, cwd, timeout, env, shellPath }, { out: (text) => onData?.(text) });
+		},
+	});
+	// A whole Provider object, as upstream's `registerProvider(provider)` takes it, in the terms of a config.
+	const native = ({ id, auth = {}, getModels, stream, streamSimple, api, images, classifiers, refreshModels }) => {
+		need(id && typeof getModels === "function", "A provider needs an id and getModels");
+		const models = getModels().map(({ provider, ...model }) => model);
+		const own = (model) => api?.[model.api] ?? (streamSimple || stream ? { streamSimple: streamSimple ?? stream } : undefined);
+		const signIn = auth.oauth;
+		return {
+			models: models.length ? models : undefined,
+			api: models[0]?.api,
+			apis: api ? Object.keys(api) : streamSimple || stream ? [...new Set(models.map((m) => m.api))] : [],
+			streamSimple: api || streamSimple || stream ? (model, context, options) => own(model).streamSimple(model, context, options) : undefined,
+			resolveAuth: auth.apiKey?.resolve,
+			apiKeyLogin: auth.apiKey?.login,
+			oauth: signIn && { name: signIn.name, login: signIn.login, refreshToken: signIn.refresh, getApiKey: async (credential) => (await signIn.toAuth(credential)).apiKey },
+			images, classifiers,
+			refreshModels: refreshModels && (async (context) => { await refreshModels(context); return getModels().map(({ provider, ...model }) => model); }),
+		};
+	};
+	// What the provider's own `resolve` makes of the stored credential, for a request of `model`.
+	const resolved = async (model) => {
+		const resolve = providers.get(model?.provider)?.resolveAuth;
+		if (!resolve) return undefined;
+		const credential = await host("credential", { provider: model.provider });
+		const got = await resolve({ model, credential: credential ?? undefined, ctx: { env: (name) => host("env", { name }) } });
+		need(got, "Provider " + model.provider + " is not configured");
+		return got.auth;
+	};
+	// Classifier and image models: an extension's implementation, else pi-blood's. Neither call rejects.
+	const run_media = (op, method, map) => async (model, context, options) => {
+		const { signal, ...rest } = options ?? {};
+		const own = providers.get(model?.provider)?.[map]?.[model?.api];
+		if (!own) return host(op, { model: { provider: model?.provider, id: model?.id }, context, options: rest });
+		try {
+			if (signal?.aborted) return { api: model.api, provider: model.provider, model: model.id, stopReason: "aborted", errorMessage: "Request was aborted" };
+			const auth = await modelAuth(model);
+			need(auth.ok, auth.error);
+			return { stopReason: "stop", ...await own[method](auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model, context, { ...options, apiKey: auth.apiKey, headers: auth.headers }) };
+		} catch (error) { return { api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: error.message }; }
+	};
+	// Those without a key come last; they are only sent to extensions that may ask for them.
+	const known = () => [...state.models, ...state.unready ?? []];
+	const ofType = (type, provider) => (type === "chat" ? known() : state.media.filter((m) => m.type === type)).filter((m) => !provider || m.provider === provider);
+	const modelRegistry = Object.freeze({
+		getModelsOfType: (type, provider) => ofType(type, provider),
+		findOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
+		getModelOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
+		getAvailableOfType: async (type, provider) => (type === "chat" ? state.models.filter((m) => !provider || m.provider === provider) : ofType(type, provider).filter((m) => m.available !== false)),
+		getProviderAuth: async (provider) => {
+			const model = [...state.models, ...state.media].find((m) => m.provider === provider);
+			const got = model && await modelAuth(model);
+			return got?.ok ? { auth: { apiKey: got.apiKey, headers: got.headers, baseUrl: got.baseUrl }, env: got.env } : undefined;
+		},
+		classify: run_media("classify", "classify", "classifiers"),
+		generateImages: run_media("generate_images", "generateImages", "images"),
+		find: (provider, id) => known().find((m) => m.provider === provider && m.id === id),
+		getAvailable: () => state.models.slice(),
+		getAll: () => known().slice(),
+		getProvider: (provider) => {
+			const own = providers.get(provider), models = () => state.models.filter((m) => m.provider === provider);
+			if (!own && !models().length && !info.providerNames[provider]) return undefined;
+			return Object.freeze({ id: provider, name: own?.name ?? info.providerNames[provider] ?? provider, baseUrl: own?.baseUrl ?? models()[0]?.baseUrl, headers: own?.headers, getModels: models, stream, streamSimple });
+		},
+		getApiKeyAndHeaders: modelAuth,
+		complete, completeSimple, stream, streamSimple,
+	});
+	let promptOptions = {}, turn = 0;
+	const context = () => {
+		const ctx = {
+			cwd: info.cwd, home: info.home, dir: info.dir, version: info.version, ui, sessionManager, modelRegistry,
+			isIdle: () => state.idle,
+			isProjectTrusted: () => state.trusted,
+			hasPendingMessages: () => state.pending,
+			abort: () => { state.aborted = true; action("abort"); },
+			shutdown: () => action("shutdown"),
+			compact: (options) => {
+				const id = String(next++);
+				callbacks.set(id, options ?? {});
+				action("compact", { customInstructions: options?.customInstructions, callback: id });
+			},
+			getSystemPrompt: () => state.systemPrompt,
+			// The same object until what it says changes, so that what one handler adds the next one sees.
+			getSystemPromptOptions: () => {
+				const selectedTools = state.tools.filter((t) => t.active).map((t) => t.name);
+				const key = JSON.stringify([selectedTools, state.promptOptions]);
+				if (key !== promptOptions.key) promptOptions = { key, value: { cwd: info.cwd, selectedTools, ...JSON.parse(JSON.stringify(state.promptOptions)) } };
+				return promptOptions.value;
+			},
+			getContextUsage: () => state.contextUsage,
+		};
+		for (const [name, read] of Object.entries({
+			model: () => state.model, scopedModels: () => state.scopedModels, thinkingLevel: () => state.thinking, mode: () => state.mode,
+			hasUI: () => state.hasUI, signal: () => state.idle ? undefined : signal,
+		})) Object.defineProperty(ctx, name, { get: read, enumerable: true });
+		const mine = generation;
+		return new Proxy(ctx, { get: (target, key) => { current(mine); return target[key]; } });
+	};
+	// A command's handler waits while the host does it; `withSession` runs in the session it leads to.
+	const replacing = (op, request, options) => {
+		const id = String(next++);
+		const follows = options?.withSession || options?.setup;
+		if (follows) callbacks.set(id, options);
+		return host("session", { op, ...request, ...(follows ? { callback: id, setup: !!options.setup } : {}) });
+	};
+	const commandContext = () => Object.assign(context(), {
+		waitForIdle: async () => {},
+		reload: async () => action("reload"),
+		newSession: async (options) => replacing("new", { parentSession: options?.parentSession }, options),
+		fork: async (entryId, options) => replacing("fork", { entryId, position: options?.position }, options),
+		navigateTree: async (targetId, options) => host("session", { op: "tree", targetId, ...options }),
+		switchSession: async (path, options) => replacing("switch", { path }, options),
+	});
+
+	const invocations = () => {
+		const count = new Map(), seen = new Map(), taken = new Set();
+		for (const c of commands) count.set(c.name, (count.get(c.name) ?? 0) + 1);
+		return commands.map((c) => {
+			let n = (seen.get(c.name) ?? 0) + 1;
+			seen.set(c.name, n);
+			let name = count.get(c.name) > 1 ? c.name + ":" + n : c.name;
+			while (taken.has(name)) name = c.name + ":" + ++n;
+			taken.add(name);
+			return { ...c, invocation: name };
+		});
+	};
+	const sendCommands = () => {
+		tell("commands", JSON.stringify(invocations().map((c) => [c.invocation, c.command.description ?? ""])));
+		tell("command_files", JSON.stringify(invocations().map((c) => [c.invocation, c.file])));
+	};
+
+	// An extension whose factory failed keeps its `pi`, which no longer does anything.
+	const failed = new Set();
+	// A new session loads the extensions anew: what the earlier instances hold on to is refused.
+	let generation = 0;
+	const loaded = [];
+	const STALE = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
+	const current = (mine) => { if (mine !== generation) throw new Error(STALE); };
+	const guard = (file, members, mine = generation) => Object.freeze(Object.fromEntries(Object.entries(members).map(([key, member]) => {
+		if (key === "events") return [key, guard(file, member, mine)];
+		// The tool makers touch no session.
+		if (typeof member !== "function" || key.startsWith("create")) return [key, member];
+		return [key, (...args) => {
+			current(mine);
+			if (failed.has(file)) throw new Error('Extension "' + file + '" failed to load and its API is no longer active.');
+			return member(...args);
+		}];
+	})));
+	const api = (file) => guard(file, {
+		cwd: info.cwd, home: info.home, dir: info.dir, version: info.version,
+		registerTool(tool) {
+			need(typeof tool?.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(tool.name), "registerTool needs a name of letters, digits, _ and -");
+			need(typeof tool.description === "string", "registerTool needs a description");
+			need(typeof tool.execute === "function", "registerTool needs an execute function");
+			need(typeof tool.parameters === "object" && tool.parameters !== null && !Array.isArray(tool.parameters), "Tool \"" + tool.name + "\" registered by extension \"" + file + "\" must define an object parameter schema.");
+			// The first extension to name a tool keeps it.
+			const owner = tools.get(tool.name)?.file ?? file;
+			if (owner !== file && !(ranks.indexOf(file) >= 0 && ranks.indexOf(file) < ranks.indexOf(owner))) { tell("conflict", "Extension " + file + ': Tool "' + tool.name + '" conflicts with ' + owner); return; }
+			tools.set(tool.name, { tool, file });
+			if (tool.renderCall || tool.renderResult) tell("renders");
+			if (tool.directCallError) tell("direct");
+			if (tool.prepareLoadout) tell("loadout");
+			if (tool.prepareArguments) tell("prepares", tool.name);
+			const entry = { name: tool.name, description: tool.description, active: tool.defaultActive !== false };
+			state.tools = [...state.tools.filter((t) => t.name !== tool.name), entry];
+			tell("tool", tool.name, tool.description, JSON.stringify(tool.parameters), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct", tool.namespace?.name ?? "", tool.namespace?.description ?? "", String(tool.promptSnippet ?? "").replace(/[\r\n]+/g, " ").trim(), JSON.stringify(tool.promptGuidelines ?? []), JSON.stringify(tool.constrainedSampling ?? null), tool.defaultActive === false ? "off" : "", tool.annotations ? JSON.stringify(tool.annotations) : "", tool.reachesTools ? "reaches" : "", tool.executionMode ?? "");
+		},
+		registerPendingNamespace(namespace, ready) {
+			need(typeof namespace?.name === "string" && typeof ready?.then === "function", "registerPendingNamespace needs a namespace and a promise");
+			const arrived = () => { waiting.delete(namespace.name); tell("arrived", namespace.name); };
+			waiting.set(namespace.name, { namespace: { ...namespace }, ready });
+			tell("pending", namespace.name, namespace.description ?? "");
+			ready.then(arrived, arrived);
+		},
+		registerCommand(name, command) {
+			need(/^[A-Za-z0-9_:-]+$/.test(name), "registerCommand needs a name of letters, digits, _, : and -");
+			need(typeof command?.handler === "function", "registerCommand needs a handler function");
+			commands = commands.filter((c) => c.file !== file || c.name !== name);
+			commands.push({ name, command, file });
+			sendCommands();
+			// Arguments are completed where the extensions' providers are.
+			if (command.getArgumentCompletions) screen("completion", { triggers: [...new Set(wrapped({ items: [], prefix: "" }).triggerCharacters ?? [])].join("") });
+		},
+		// Those of extensions, then of prompt templates and skills, as `get_commands` of RPC.
+		getCommands: () => [
+			...invocations().map((c) => ({ name: c.invocation, description: c.command.description, source: "extension",
+				sourceInfo: state.sourceInfos?.[c.file] ?? { path: c.file, source: "local", scope: "temporary", origin: "top-level" } })),
+			...state.resourceCommands ?? [],
+		],
+		registerFlag(name, flag) {
+			need(flag.default === undefined || typeof flag.default === flag.type, "Invalid default for flag \"" + name + "\": expected " + flag.type + ", got " + typeof flag.default);
+			const known = flags.get(name);
+			if (!known) flags.set(name, { ...flag, files: new Set([file]) }); else known.files.add(file);
+			tell("flag", name, flag.type ?? "boolean", flag.description ?? "");
+		},
+		getFlag(name) {
+			const flag = flags.get(name);
+			if (!flag?.files.has(file)) return undefined;
+			const given = info.flags[name];
+			if (given === undefined) return flag.default;
+			return flag.type === "string" ? (given === true ? flag.default : given) : given !== "false";
+		},
+		registerShortcut(key, shortcut) {
+			need(typeof shortcut?.handler === "function", "registerShortcut needs a handler function");
+			shortcuts.push({ key: String(key).toLowerCase(), shortcut, file });
+			tell("shortcut", String(key).toLowerCase(), shortcut.description ?? "", file);
+		},
+		registerMessageRenderer(type, renderer) { tell("renders"); if (!messageRenderers.has(type)) messageRenderers.set(type, renderer); },
+		registerEntryRenderer(type, renderer) { if (!entryRenderers.has(type)) entryRenderers.set(type, renderer); tell("entry_renderer", type); },
+		registerMarkdownTransformer(transformer, options) {
+			need(typeof transformer === "function", "registerMarkdownTransformer needs a function");
+			const types = new Set(options?.messageTypes ?? ["user", "assistant", "assistant-thinking"]);
+			const at = markdownTransformers.findIndex((t) => t.file === file);
+			if (at < 0) { markdownTransformers.push({ file, transformer, types }); tell("markdown"); }
+			else markdownTransformers[at] = { file, transformer, types };
+		},
+		registerToolRenderer(resolver) {
+			need(typeof resolver === "function", "registerToolRenderer needs a function");
+			toolRenderers.push({ file, resolver });
+			tell("renders");
+		},
+		on(event, handler) {
+			need(typeof handler === "function", "on needs a handler function");
+			const entry = { file, handler };
+			handlers.set(event, [...(handlers.get(event) ?? []), entry]);
+			tell("hears", event);
+			// The turns are counted here, so their count needs both ends of each.
+			if (event === "turn_start" || event === "turn_end") for (const also of ["agent_start", "turn_end"]) tell("hears", also);
+			return () => {
+				const rest = (handlers.get(event) ?? []).filter((e) => e !== entry);
+				if (rest.length) handlers.set(event, rest);
+				else if (handlers.delete(event)) tell("deaf", event);
+			};
+		},
+		events: Object.freeze({
+			on(name, handler) {
+				const entry = { file, handler };
+				bus.set(name, [...(bus.get(name) ?? []), entry]);
+				return () => bus.set(name, (bus.get(name) ?? []).filter((e) => e !== entry));
+			},
+			emit(name, data) {
+				for (const { file, handler } of bus.get(name) ?? []) {
+					const failed = (error) => report(file, "events:" + name, error);
+					try { handler(data)?.catch?.(failed); } catch (error) { failed(error); }
+				}
+			},
+		}),
+		execPath: info.execPath,
+		spawn: async (command, args, options) => {
+			const out = [], err = [];
+			const sink = {
+				file,
+				out: (text) => {
+					if (!options?.onStdout) return void out.push(text);
+					const lines = text.split("\n");
+					if (lines.at(-1) === "") lines.pop();
+					for (const line of lines) options.onStdout(line);
+				},
+				err: (text) => { err.push(text); options?.onStderr?.(text); },
+			};
+			const done = await host("spawn", { command: String(command), args: (args ?? []).map(String), cwd: options?.cwd }, sink);
+			return { ...done, stdout: out.join(""), stderr: err.join("") };
+		},
+		parseFrontmatter: (text) => host("frontmatter", { text: String(text) }),
+		createReadTool: (cwd, options) => builtin("read", cwd, options),
+		createBashTool: (cwd, options) => builtin("bash", cwd, options),
+		createEditTool: (cwd, options) => builtin("edit", cwd, options),
+		createWriteTool: (cwd, options) => builtin("write", cwd, options),
+		createGrepTool: (cwd, options) => builtin("grep", cwd, options),
+		createFindTool: (cwd, options) => builtin("find", cwd, options),
+		createLsTool: (cwd, options) => builtin("ls", cwd, options),
+		createLocalBashOperations,
+		tools: new Proxy({}, { get: (_, name) => (args) => host("tool", { name: String(name), args: args ?? {} }) }),
+		exec: async (command, args, options) => {
+			if (!Array.isArray(args)) return host("exec", { command, ...args });
+			const maxBuffer = options?.maxBuffer;
+			if (maxBuffer !== undefined && !(Number.isSafeInteger(maxBuffer) && maxBuffer >= 0)) throw new RangeError("maxBuffer must be a whole number of bytes, at least 0");
+			if (options?.signal?.aborted) return { stdout: "", stderr: "", code: 143, killed: true, truncated: false, ok: false, output: "" };
+			const id = next, stop = () => host("run_stop", { id });
+			options?.signal?.addEventListener?.("abort", stop);
+			const got = await host("run", { command: String(command), args: args.map(String), cwd: options?.cwd, timeout: options?.timeout > 0 ? Math.ceil(options.timeout) : 0, maxBuffer, untied: options?.signal === null }).finally(() => options?.signal?.removeEventListener?.("abort", stop));
+			return { ...got, ok: got.code === 0, output: got.stdout + got.stderr };
+		},
+		fetch: (url, options) => host("fetch", { url, ...options, body: options?.body === undefined || typeof options.body === "string" ? options?.body : JSON.stringify(options.body) }),
+		env: (name) => host("env", { name }),
+		notify: (text) => post("notify", String(text), true),
+		sendUserMessage: (content, options) => {
+			if (options?.expandPromptTemplates && run.dispatch(textOf(content))) return;
+			const images = Array.isArray(content) ? content.filter((c) => c?.type === "image") : [];
+			const text = textOf(content);
+			if (images.length) tell("pictures", text, JSON.stringify(images));
+			return options?.deliverAs ? action("say", { text, deliverAs: options.deliverAs }) : post("say", text);
+		},
+		sendMessage: (message, options) => {
+			const images = Array.isArray(message.content) && message.content.some((c) => c?.type === "image");
+			const content = message.content == null ? null : images ? message.content : textOf(message.content);
+			const lines = messageRenderers.get(message.customType)?.(message, { expanded: false, outputPad: 1, keyText, keyHint }, theme);
+			action("message", { customType: message.customType, content, display: message.display === true, details: message.details, shown: linesOf(lines), triggerTurn: options?.triggerTurn === true, deliverAs: options?.deliverAs });
+		},
+		appendUsage: (entry) => action("usage", { kind: String(entry.kind), provider: String(entry.provider), model: String(entry.model), usage: entry.usage, note: entry.note }),
+		appendEntry: (type, data) => {
+			const lines = entryRenderers.get(type)?.({ customType: type, data }, { expanded: false, keyText, keyHint }, theme);
+			action("entry", { customType: String(type), data: data ?? null, shown: linesOf(lines) });
+		},
+		setSessionName: (name) => { state.sessionName = String(name).replace(/[\r\n]+/g, " ").trim(); action("name", { name: state.sessionName }); },
+		getSessionName: () => state.sessionName,
+		setLabel: (entryId, label) => action("label", { entryId, label }),
+		getActiveTools: () => {
+			// In the order setActiveTools asked for; what it did not name comes after.
+			const at = (name) => (order.includes(name) ? order.indexOf(name) : order.length);
+			return state.tools.filter((t) => t.active).map((t) => t.name).sort((a, b) => at(a) - at(b));
+		},
+		getAllTools: () => state.tools.map((t) => {
+			const own = tools.get(t.name);
+			return { name: t.name, description: t.description, parameters: t.parameters, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
+				exposure: t.exposure, outputSchema: t.outputSchema, namespace: own?.tool.namespace, reachesTools: own?.tool.reachesTools,
+				sourceInfo: own ? state.sourceInfos?.[own.file] ?? { path: own.file, source: "local", scope: "temporary", origin: "top-level" } : { path: "builtin:" + t.name, source: "builtin", scope: "temporary", origin: "top-level" } };
+		}),
+		getSettings: () => JSON.parse(JSON.stringify(state.settings ?? {})),
+		getPendingNamespaces: () => [...waiting.values()],
+		getCallableToolNames: () => state.tools.filter((t) => t.callable).map((t) => t.name),
+		setActiveTools: (names) => {
+			const byName = new Map(state.tools.map((t) => [t.name, t]));
+			const wanted = [...new Set(names)].filter((name) => byName.has(name));
+			order = wanted;
+			state.tools = [...wanted.map((name) => ({ ...byName.get(name), active: true })), ...state.tools.filter((t) => !wanted.includes(t.name)).map((t) => ({ ...t, active: false }))];
+			tell("active", JSON.stringify(state.tools.filter((t) => !t.active).map((t) => t.name)), JSON.stringify(wanted));
+		},
+		setModel: async (model) => {
+			// Only one that has a key.
+			const found = state.models.find((m) => m.provider === model?.provider && m.id === model?.id);
+			if (!found) return false;
+			state.model = found;
+			action("model", { provider: found.provider, id: found.id });
+			return true;
+		},
+		getThinkingLevel: () => state.thinking,
+		// A model that does not reason has only "off"; the rest of the clamping shows once the run applies it.
+		setThinkingLevel: (level) => { state.thinking = state.model?.reasoning === false ? "off" : level; action("thinking", { level }); },
+		registerProvider: (name, config) => {
+			if (typeof name === "object" && name !== null) [name, config] = [name.id, native(name)];
+			need(typeof config === "object" && config !== null, "registerProvider needs a provider config");
+			const refused = config.streamSimple && !config.api && !config.apis ? "\"api\" is required when registering streamSimple." : "";
+			if (refused) return void tell("error", file, "register_provider", "Provider " + name + ": " + refused, "Provider " + name + ": " + refused);
+			// Registering again changes what it names and keeps the rest.
+			const merged = { ...providers.get(name) };
+			for (const [key, value] of Object.entries(config)) if (value !== undefined) merged[key] = value;
+			providers.set(name, merged);
+			const { streamSimple, oauth, getDefaultModelId, images, classifiers, resolveAuth, apiKeyLogin, apis, ...plain } = merged;
+			const implemented = (map, method) => Object.entries(map ?? {}).filter(([, impl]) => typeof impl?.[method] === "function").map(([api]) => api);
+			plain.hooks = { apis, images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", keyLogin: typeof apiKeyLogin === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
+			// What it lists is found at once; the host fills in the rest once the handler returns.
+			if (merged.models) state.unready = state.unready?.filter((m) => m.provider !== name);
+			if (merged.models) state.models = [...state.models.filter((m) => m.provider !== name), ...merged.models.map((m) => ({ provider: name, api: merged.api, baseUrl: merged.baseUrl, ...m }))];
+			action("provider", { name, config: plain });
+		},
+		unregisterProvider: (name) => {
+			if (providers.get(name)?.models) state.models = state.models.filter((m) => m.provider !== name);
+			providers.delete(name);
+			action("provider", { name });
+		},
+		registerVirtualModel: (model) => {
+			need(typeof model?.route === "function", "registerVirtualModel needs a route function");
+			const { route, provider, id, name, thinkingLevels, contextWindow, maxTokens, input } = model;
+			need(String(provider ?? "").trim() && String(id ?? "").trim(), "Virtual model provider and id must not be empty.");
+			routers.set(provider + "/" + id, route);
+			action("virtual", { provider, id, name, thinkingLevels, contextWindow, maxTokens, input });
+		},
+		unregisterVirtualModel: (provider, id) => {
+			routers.delete(provider + "/" + id);
+			action("virtual", { provider, id, gone: true });
+		},
+		registerMcpServer: (name, config) => {
+			for (const [other, owner] of servers) {
+				if (owner !== file && spaceOf(other) === spaceOf(name)) throw new Error(other === name ? "MCP server \"" + name + "\" is already registered by extension " + owner : "MCP server \"" + name + "\" conflicts with registered server \"" + other + "\"");
+			}
+			servers.set(name, file);
+			registered.set(name, { name, config, extensionPath: file });
+			action("mcp", { name, config });
+			tellAll("mcp_servers_change", { servers: [...registered.values()] });
+		},
+		unregisterMcpServer: (name) => {
+			if (servers.get(name) !== file) return;
+			servers.delete(name);
+			registered.delete(name);
+			action("mcp", { name });
+			tellAll("mcp_servers_change", { servers: [...registered.values()] });
+		},
+		getMcpServers: () => state.mcpServers.slice(),
+	});
+	const console = {};
+	for (const level of ["log", "info", "warn", "error", "debug"]) console[level] = (...args) => post("notify", args.map((arg) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
+	Object.defineProperty(globalThis, "console", { value: Object.freeze(console) });
+
+	// The host keeps the clock and says which timer is due.
+	const timers = new Map();
+	let lastTimer = 0;
+	const arm = (every) => (callback, ms, ...args) => {
+		need(typeof callback === "function", "A timer needs a function");
+		const id = ++lastTimer;
+		timers.set(id, { callback, args, every });
+		tell("timer", id, Math.max(0, Math.round(Number(ms) || 0)), every);
+		return id;
+	};
+	const disarm = (id) => { if (timers.delete(id)) tell("untimer", id); };
+	Object.assign(globalThis, { setTimeout: arm(false), setInterval: arm(true), clearTimeout: disarm, clearInterval: disarm });
+
+	const snapshot = (name) => handlers.get(name) ?? [];
+	const report = (file, name, error) => post("error", file, name, error?.message ?? String(error), describe(error));
+	// Runs every handler; `each` sees what one returned and stops the rest by answering false.
+	const dispatch = async (name, event, ctx, each) => {
+		for (const { file, handler } of snapshot(name)) {
+			let got;
+			try { got = await handler(event, ctx); }
+			catch (error) { report(file, name, error); continue; }
+			if (got !== undefined && got !== null && each(got, file) === false) break;
+		}
+	};
+	// Handlers build one list of entries to append; each sees what the one before proposed.
+	const boundary = async (name, event, ctx) => {
+		// What the model would be given with `drafts` appended to the branch.
+		const preview = (drafts) => {
+			const pending = event.pendingMessages ?? [];
+			const known = new Set(state.entries.map((e) => e.id));
+			const edits = new Map();
+			for (const draft of drafts) {
+				if (!["custom", "custom_message", "context_edit", "compaction"].includes(draft?.type)) throw new Error("Unknown entry type " + draft?.type);
+				if (draft.type !== "context_edit") continue;
+				if (!known.has(draft.targetId)) throw new Error("Entry " + draft.targetId + " not found");
+				edits.set(draft.targetId, draft.replacement);
+			}
+			const all = [...ctx.sessionManager.getBranch(), ...drafts.map((draft, i) => ({ ...draft, id: "draft-" + i }))];
+			const contextEntries = all.map((sourceEntry) => {
+				const own = sourceEntry.type === "message" ? sourceEntry.message : sourceEntry.type === "custom_message" ? { role: "user", content: sourceEntry.content } : undefined;
+				const messages = edits.has(sourceEntry.id) ? (edits.get(sourceEntry.id) === null ? [] : [{ ...own, content: edits.get(sourceEntry.id) }]) : own ? [own] : [];
+				return { sourceEntry, messages };
+			});
+			const contextMessages = contextEntries.flatMap((e) => e.messages);
+			const last = contextMessages.at(-1);
+			return { contextEntries, contextMessages, llmMessages: contextMessages, pendingMessages: pending, canContinue: !!last && (last.role !== "assistant" || pending.length > 0) };
+		};
+		let entries = [], next = false, context = preview(entries), valid = true;
+		for (const { file, handler } of snapshot(name)) {
+			try {
+				const got = await handler({ ...event, entries, continue: next, context }, ctx);
+				if (got?.entries !== undefined) entries = got.entries;
+				if (got?.continue !== undefined) next = got.continue;
+			} catch (error) { report(file, name, error); }
+			try { context = preview(entries); valid = true; }
+			catch (error) { valid = false; report(file, name, new Error("Invalid boundary entries: " + error.message)); }
+		}
+		return valid ? { entries, continue: next } : { entries: [], continue: false };
+	};
+	const reducers = {
+		async input(event, ctx) {
+			let { text, images } = event, result;
+			await dispatch("input", event, ctx, (got) => {
+				if (got.action === "handled") { result = got; return false; }
+				if (got.action === "transform" || (got.action === undefined && got.text !== undefined)) {
+					event.text = got.text;
+					event.images = got.images ?? event.images;
+				}
+			});
+			if (result) return result;
+			return event.text !== text || event.images !== images ? { action: "transform", text: event.text, images: event.images } : { action: "continue" };
+		},
+		// A handler that fails must not let the call through.
+		// Keys of the terminal: the listeners first, then the editor an extension put in place of ours.
+		async terminal_input(event) {
+			let data = event.data;
+			for (const handler of [...inputs]) {
+				try {
+					const got = handler(data);
+					if (got?.consume) return { consumed: true };
+					if (got?.data !== undefined) data = got.data;
+				} catch (error) { report("extension", "terminal_input", error); }
+			}
+			if (editor) {
+				if (event.text !== (editor.getText?.() ?? event.text)) editor.setText?.(event.text);
+				typed = { data, name: event.name };
+				let passed;
+				try { passed = editor.handleInput?.(data, event.name); }
+				catch (error) { report("extension", "editor", error); passed = false; }
+				paintEditor();
+				if (passed !== false) return { consumed: true };
+			}
+			return data === event.data ? {} : { data };
+		},
+		async tool_call(event, ctx) {
+			const before = JSON.stringify(event.input);
+			for (const { file, handler } of snapshot("tool_call")) {
+				let got;
+				try { got = await handler(event, ctx); }
+				catch (error) { report(file, "tool_call", error); return { block: true, reason: "Extension failed, blocking execution: " + (error?.message ?? error) }; }
+				if (got?.block) return got;
+				if (got?.input !== undefined) event.input = got.input;
+			}
+			return JSON.stringify(event.input) === before ? {} : { input: event.input };
+		},
+		async tool_result(event, ctx) {
+			const changed = {};
+			const take = (key, value) => { event[key] = value; changed[key] = value; };
+			Object.defineProperty(event, "text", { get: () => textOf(event.content), enumerable: true });
+			await dispatch("tool_result", event, ctx, (got) => {
+				const content = got.content ?? (typeof got.text === "string" ? [{ type: "text", text: got.text }] : undefined);
+				if (content !== undefined) {
+					take("content", content);
+					// Structured content that is not replaced along with the content may no longer match it.
+					if (got.structuredContent === undefined) { delete event.structuredContent; delete changed.structuredContent; }
+				}
+				for (const key of ["details", "structuredContent", "isError", "usage", "terminate"]) if (got[key] !== undefined) take(key, got[key]);
+			});
+			return changed;
+		},
+		async user_bash(event, ctx) {
+			for (const { file, handler } of snapshot("user_bash")) {
+				try {
+					const got = await handler(event, ctx);
+					if (got === undefined) continue;
+					const operations = got?.operations, result = got?.result;
+					const ran = typeof operations?.exec === "function";
+					const given = typeof result?.output === "string" && typeof result.cancelled === "boolean" && typeof result.truncated === "boolean";
+					if ((operations !== undefined) === (result !== undefined) || (operations !== undefined ? !ran : !given)) throw new Error("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object");
+					if (result) return { result };
+					const chunks = [];
+					const done = await operations.exec(event.command, event.cwd, { onData: (chunk) => { chunks.push(wire(chunk)); }, signal: ctx.signal });
+					return { result: { exitCode: done?.exitCode, cancelled: false, truncated: false }, chunks };
+				} catch (error) { report(file, "user_bash", error); return { error: error?.message ?? String(error) }; }
+			}
+			return {};
+		},
+		async agent_before_settle(event, ctx) { return boundary("agent_before_settle", event, ctx); },
+		async before_agent_start(event, ctx) {
+			const messages = [];
+			let changed;
+			state.systemPrompt = event.systemPrompt;
+			event.systemPromptOptions = { sections: {}, model: ctx.model };
+			Object.defineProperty(event, "systemPrompt", { get: () => state.systemPrompt, enumerable: true });
+			await dispatch("before_agent_start", event, ctx, (got) => {
+				if (got.message) messages.push(got.message);
+				if (got.systemPrompt !== undefined) state.systemPrompt = changed = got.systemPrompt;
+			});
+			const { sections } = event.systemPromptOptions;
+			return { systemPrompt: changed, messages, ...Object.keys(sections).length ? { sections } : {} };
+		},
+		async context(event, ctx) {
+			const before = JSON.stringify(event.messages);
+			await dispatch("context", event, ctx, (got) => { if (got.messages) event.messages = got.messages; });
+			return JSON.stringify(event.messages) === before ? {} : { messages: event.messages };
+		},
+		async context_with_system(event, ctx) {
+			const before = JSON.stringify(event.messages);
+			await dispatch("context_with_system", event, ctx, (got) => { if (got.messages) event.messages = got.messages; });
+			return JSON.stringify(event.messages) === before ? {} : { messages: event.messages };
+		},
+		async turn_end(event, ctx) {
+			event.turnIndex = turn++;
+			return boundary("turn_end", event, ctx);
+		},
+		async message_end(event, ctx) {
+			let changed;
+			await dispatch("message_end", event, ctx, (got) => {
+				if (!got.message) return;
+				if (got.message.role !== event.message.role) return void post("notify", "message_end handlers must return a message with the same role");
+				event.message = changed = got.message;
+			});
+			return { message: changed };
+		},
+		async before_provider_request(event, ctx) {
+			const before = JSON.stringify(event.payload);
+			await dispatch("before_provider_request", event, ctx, (got) => { event.payload = got; });
+			return JSON.stringify(event.payload) === before ? {} : { payload: event.payload };
+		},
+		async before_provider_headers(event, ctx) {
+			await dispatch("before_provider_headers", event, ctx, () => {});
+			return { headers: event.headers };
+		},
+		async resources_discover(event, ctx) {
+			const found = { skillPaths: [], promptPaths: [], themePaths: [], origins: [] };
+			await dispatch("resources_discover", event, ctx, (got, file) => {
+				for (const key of ["skillPaths", "promptPaths", "themePaths"]) for (const path of got[key] ?? []) {
+					found[key].push(path);
+					found.origins.push({ path, file });
+				}
+			});
+			return found;
+		},
+		async project_trust(event, ctx) {
+			let answer = {};
+			await dispatch("project_trust", event, ctx, (got) => { if (got.trusted === "yes" || got.trusted === "no") { answer = got; return false; } });
+			return answer;
+		},
+		async other(name, event, ctx) {
+			// What upstream leaves out when there is nothing to name, and the signal of the work to be.
+			for (const key of ["name", "customInstructions"]) if (event[key] === "") delete event[key];
+			if (name === "session_before_compact" || name === "session_before_tree") event.signal = signal;
+			if (name === "agent_start") turn = 0;
+			if (name === "turn_start") Object.assign(event, { turnIndex: turn, timestamp: Date.now() });
+			const answer = {};
+			await dispatch(name, event, ctx, (got) => {
+				if (typeof got !== "object") return;
+				Object.assign(answer, got);
+				return !got.cancel;
+			});
+			return answer;
+		},
+	};
+
+	const renderers = (name, i = 0) => i < toolRenderers.length
+		? toolRenderers[i].resolver(name, () => renderers(name, i + 1))
+		: tools.get(name)?.tool;
+
+	// A link an extension shows must not end the terminal hyperlink or send escape codes of its own.
+	const shownUrl = (url) => /^https?:\/\//i.test(url) ? String(url).replace(/[\x00-\x20\x7f-\x9f]/g, (c) => encodeURIComponent(c)) : String(url).replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
+	// Sign-in and streams outlive no request: a signal that never fires.
+	const signalOf = () => Object.freeze({ aborted: false, addEventListener() {}, removeEventListener() {}, throwIfAborted() {} });
+	const loginCallbacks = () => {
+		const { ui } = context();
+		const answer = async (value) => { const got = await value; need(got !== undefined, "Login cancelled"); return got; };
+		// One sign-in is one conversation: what it showed and was told stays above the next question.
+		const said = [];
+		const show = (text) => { said.push(text); ui.notify(text); };
+		const prompt = async (message, placeholder) => {
+			const got = await answer(ui.input([...said, message].join("\n"), placeholder));
+			said.push(message, "> " + got);
+			return got;
+		};
+		return {
+			show,
+			signal: signalOf(),
+			onAuth: ({ url, instructions }) => show(instructions ? shownUrl(url) + "\n" + instructions : shownUrl(url)),
+			onDeviceCode: ({ userCode, verificationUri, openBrowserOnConfirm, copyCodeOnConfirm }) => show("Open " + shownUrl(verificationUri) + " and enter code: " + userCode + (openBrowserOnConfirm === false ? "\x1fno-browser" : "") + (copyCodeOnConfirm === false ? "\x1fno-copy" : "")),
+			onProgress: (message) => ui.notify(message),
+			onPrompt: ({ message, placeholder }) => prompt(message, placeholder),
+			onManualCodeInput: () => prompt("Paste the redirect URL or code"),
+			onSelect: async ({ message, options }) => { const label = await answer(ui.select([...said, message].join("\n"), options.map((o) => o.label))); return options.find((o) => o.label === label)?.id; },
+		};
+	};
+	// The `AuthInteraction` of a provider object's `apiKey.login`, over the same conversation.
+	const keyInteraction = () => {
+		const c = loginCallbacks();
+		return {
+			signal: c.signal,
+			prompt: (p) => p.type === "select" ? c.onSelect(p) : p.type === "manual_code" ? c.onManualCodeInput() : c.onPrompt(p),
+			notify: (e) => e.type === "auth_url" ? c.onAuth(e) : e.type === "device_code" ? c.onDeviceCode(e) : e.type !== "info" ? c.onProgress(e.message)
+				: c.show([e.message, ...(e.links ?? []).map((l) => (l.label ? l.label + ": " : "") + shownUrl(l.url))].join("\n")),
+		};
+	};
+	// What `streamSimple` gave: a finished message, or pi's assistant message events.
+	const streamed = async (got, model) => {
+		if (typeof got?.[Symbol.asyncIterator] !== "function") return got;
+		const blocks = [];
+		let last;
+		for await (const event of got) {
+			if (event.type === "done" || event.type === "error") return event.message ?? event.error;
+			last = event.partial ?? last;
+			const at = event.contentIndex ?? 0;
+			if (event.type === "text_delta") (blocks[at] ??= { type: "text", text: "" }).text += event.delta;
+			if (event.type === "thinking_delta") (blocks[at] ??= { type: "thinking", thinking: "" }).thinking += event.delta;
+			if (event.type === "toolcall_end") blocks[at] = event.toolCall;
+		}
+		return last ?? { content: blocks.filter(Boolean), stopReason: blocks.some((b) => b?.type === "toolCall") ? "toolUse" : "stop" };
+	};
+	const drawStates = new Map(), executing = new Set(), listeners = new Map(), signals = new Map();
+	// The run's signal, or the one the calling tool gave.
+	const either = (own) => own ? Object.freeze({
+		get aborted() { return signal.aborted || own.aborted; },
+		addEventListener: (...a) => { signal.addEventListener(...a); own.addEventListener?.(...a); },
+		removeEventListener: (...a) => { signal.removeEventListener(...a); own.removeEventListener?.(...a); },
+		throwIfAborted: () => { signal.throwIfAborted(); own.throwIfAborted?.(); },
+	}) : signal;
+	const run = {
+		// Another session is in front: every extension starts over, in the same VM so that what `withSession` closed
+		// over still runs.
+		async renew() {
+			generation++;
+			state.tools = state.tools.filter((t) => !tools.has(t.name));
+			for (const map of [tools, handlers, flags, bus, servers, registered, routers, waiting, messageRenderers, entryRenderers, statuses]) map.clear();
+			for (const list of [toolRenderers, markdownTransformers, completers]) list.length = 0;
+			commands = []; shortcuts = []; order = [];
+			inputs.clear(); branchWatchers.clear(); surfaces.clear(); widgets.clear(); executing.clear(); listeners.clear();
+			for (const kind in painted) delete painted[kind];
+			editor = editorFactory = undefined;
+			screen("reset", {});
+			for (const [file, body] of loaded) {
+				try { await (await body(api(file)))(api(file)); }
+				catch (error) { report(file, "load", error); }
+			}
+			sendCommands();
+		},
+		// `prepareArguments`: what the call's arguments become before they are checked.
+		async prepare(name, args) { return tools.get(name).tool.prepareArguments(args); },
+		// One call of a tool's `operations`; what it throws goes back as a value, with its `code`.
+		async operation(key, { method, args }) {
+			const own = running.get(key);
+			const stopped = () => method !== "close" && (own.signal.aborted || state.stopped);
+			if (stopped()) return { aborted: true };
+			const { operations } = own;
+			try {
+				let value;
+				if (method === "open") own.chunks = operations.createReadStream(args[0], { signal: own.signal })[Symbol.asyncIterator]();
+				else if (method === "next") { const got = await own.chunks.next(); value = got.done ? null : wire(got.value); }
+				else if (method === "close") await own.chunks.return?.();
+				else {
+					value = await operations[method](...args);
+					if (method === "readFile") value = wire(value);
+					if (method === "stat") value = { dir: !!value.isDirectory() };
+				}
+				return stopped() ? { aborted: true } : { ok: true, value: value ?? null };
+			} catch (error) {
+				return stopped() ? { aborted: true } : { message: error?.message ?? String(error), code: error?.code, name: error?.name };
+			}
+		},
+		async complete(_, { lines, line, col, force, items, prefix }) {
+			const provider = wrapped({ items, prefix });
+			// Columns are counted as JavaScript counts them.
+			// `col` counts bytes; JavaScript counts UTF-16 units.
+			let at = 0;
+			for (let bytes = 0; bytes < col && at < lines[line].length;) {
+				const point = lines[line].codePointAt(at);
+				bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+				at += point < 0x10000 ? 1 : 2;
+			}
+			const asked = line === 0 ? /^\/(\S+) (.*)$/.exec(lines[0].slice(0, at)) : null;
+			const completes = asked && invocations().find((c) => c.invocation === asked[1])?.command.getArgumentCompletions;
+			if (completes) return { items: await completes(asked[2]) ?? [], prefix: asked[2] };
+			if (force && provider.shouldTriggerFileCompletion?.(lines, line, at) === false) return { items: [], prefix: "" };
+			const got = await provider.getSuggestions(lines, line, at, { force, signal: signalOf() });
+			if (!got) return { items: [], prefix: "" };
+			// The editor asks nobody when an item is taken, so what a provider makes of each goes along.
+			const same = (a, b) => JSON.stringify([a.lines, a.cursorLine, a.cursorCol]) === JSON.stringify([b.lines, b.cursorLine, b.cursorCol]);
+			const base = found_itself({ items, prefix });
+			return { prefix: got.prefix, items: got.items.map((item) => {
+				if (typeof provider.applyCompletion !== "function" || provider.applyCompletion === base.applyCompletion) return item;
+				const made = provider.applyCompletion(lines.slice(), line, at, item, got.prefix);
+				if (!made || same(made, base.applyCompletion(lines, line, at, item, got.prefix))) return item;
+				return { ...item, made: { lines: made.lines, line: made.cursorLine, before: (made.lines[made.cursorLine] ?? "").slice(0, made.cursorCol) } };
+			}) };
+		},
+		async markdown(messageType, { text, width, messageId, timestamp, streaming }) {
+			const context = { messageType, isStreaming: streaming === true, availableWidth: width, messageId, timestamp };
+			return markdownTransformers.reduce((markdown, { transformer, types }) => {
+				if (!types.has(messageType)) return markdown;
+				try {
+					const next = transformer(markdown, context);
+					return typeof next === "string" ? next : markdown;
+				} catch { return markdown; }
+			}, text);
+		},
+		async draw(kind, { name, value, expanded, id, args }) {
+			const own = messageRenderers.get(name);
+			const render = renderers(name)?.[kind === "call" ? "renderCall" : "renderResult"];
+			if (id && !drawStates.has(id)) drawStates.set(id, {});
+			const context = { args: args ?? (kind === "call" ? value : undefined), toolCallId: id, state: drawStates.get(id) ?? {}, cwd: info.cwd, expanded, isPartial: false, isError: value?.isError === true, invalidate: () => {}, keyText, keyHint };
+			const made = kind === "message" ? await own?.(value, { expanded, outputPad: args.outputPad, keyText, keyHint }, theme)
+				: kind === "call" ? await render?.(value, theme, context) : await render?.(value, { expanded, isPartial: false }, theme, context);
+			const text = linesOf(made);
+			if (text === undefined) return "";
+			const bare = kind !== "message" && renderers(name)?.renderShell === "self" ? "\x02" : "";
+			return text === "" ? "\0" : bare + text;
+		},
+		// `callable` names the tools other tools may call.
+		direct(name, callable) {
+			for (const t of state.tools) {
+				const own = tools.get(t.name);
+				if (!t.active || !own?.tool.directCallError) continue;
+				try {
+					const error = own.tool.directCallError(name, { callable: callable.map((n) => ({ name: n })) });
+					if (error !== undefined) return error;
+				} catch (error) { report(own.file, "direct_call_error", error); }
+			}
+			return null;
+		},
+		loadout(_, loadout) {
+			const out = { descriptions: {}, hidden: [] };
+			for (const { name } of loadout.declared) {
+				const own = tools.get(name);
+				if (!own?.tool.prepareLoadout) continue;
+				try {
+					const got = own.tool.prepareLoadout(loadout);
+					Object.assign(out.descriptions, got?.descriptions);
+					out.hidden.push(...(got?.hiddenDeclarations ?? []));
+				} catch (error) { report(own.file, "prepare_loadout", error); }
+			}
+			return out;
+		},
+		async tool(name, args, id) {
+			let open = true;
+			// An update that comes after the tool is done is dropped.
+			const parent = String(id).slice(0, String(id).lastIndexOf("/"));
+			const nested = executing.has(parent) ? { parentToolCallId: parent } : {};
+			const result = (partial) => typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial;
+			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: result(partial), ...nested }), id); };
+			// The updates of a tool this one runs come under an id below its own.
+			const forward = (partial) => { update(partial); if (open) listeners.get(id)?.(result(partial)); };
+			executing.add(id);
+			// The host numbers this call's nested calls in the order they are asked for.
+			let made = 0;
+			const executeTool = async (tool, input, options) => {
+				if (options?.signal?.aborted) return { result: { content: [{ type: "text", text: "Operation aborted" }] }, isError: true };
+				const child = id + "/" + ++made;
+				if (options?.onUpdate) listeners.set(child, options.onUpdate);
+				const n = next, stop = () => host("run_stop", { id: n });
+				options?.signal?.addEventListener?.("abort", stop);
+				if (options?.signal) signals.set(child, options.signal);
+				try { return await host("tool", { name: String(tool), args: input ?? {}, caller: id, watched: !!options?.onUpdate }, { file: "extension", update: (text) => options?.onUpdate?.(JSON.parse(text)) }); }
+				finally { listeners.delete(child); signals.delete(child); options?.signal?.removeEventListener?.("abort", stop); }
+			};
+			const own = Object.assign(Object.create(context()), { update: forward, executeTool, toolCallId: id });
+			Object.defineProperty(own, "tools", { get: () => state.tools.filter((t) => t.callable).map((t) => ({ name: t.name, label: tools.get(t.name)?.tool.label ?? t.name, description: t.description, parameters: t.parameters })), enumerable: true });
+			// A tool has a signal also when nothing else runs.
+			const stops = either(signals.get(id));
+			Object.defineProperty(own, "signal", { get: () => stops, enumerable: true });
+			try { return await tools.get(name).tool.execute(id, args, stops, forward, own); }
+			finally { open = false; executing.delete(id); }
+		},
+		async callback(id, { error, replaced, setup, result }) {
+			const waiting = callbacks.get(id);
+			// `setup` writes to the new session before `withSession` runs in it.
+			if (setup) {
+				const entries = [], add = (type, members) => {
+					const id = Array.from({ length: 8 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
+					entries.push([type, JSON.stringify(members).slice(1, -1), id]);
+					return id;
+				};
+				await waiting.setup({
+					appendMessage: (message) => add("message", { message }),
+					appendCustomEntry: (customType, data) => add("custom", { customType, data }),
+					appendCustomMessageEntry: (customType, content, display, details) => add("custom_message", { customType, content, display, details }),
+					appendSessionInfo: (name) => add("session_info", { name }),
+					appendModelChange: (provider, modelId) => add("model_change", { provider, modelId }),
+					appendThinkingLevelChange: (thinkingLevel) => add("thinking_level_change", { thinkingLevel }),
+				});
+				return entries;
+			}
+			callbacks.delete(id);
+			if (replaced) {
+				const own = api("");
+				return void await waiting?.withSession?.(Object.assign(commandContext(), { sendUserMessage: async (...a) => own.sendUserMessage(...a), sendMessage: async (...a) => own.sendMessage(...a) }));
+			}
+			if (error) await waiting?.onError?.(new Error(error)); else await waiting?.onComplete?.(result);
+		},
+		async provider(name, ask) {
+			const config = providers.get(name);
+			need(config, "Provider " + name + " is not registered.");
+			const { oauth } = config;
+			// `type` is what auth.json calls the entry, not the extension's.
+			const signed = async ({ type, ...credential }) => ({ ...credential, apiKey: await oauth.getApiKey(credential) });
+			const own = ask.model ? await resolved(ask.model) : undefined;
+			if (own) {
+				if (own.baseUrl) ask.model.baseUrl = own.baseUrl;
+				ask.options = { ...ask.options, apiKey: own.apiKey ?? ask.options?.apiKey, headers: { ...ask.options?.headers, ...own.headers } };
+			}
+			if (ask.op === "images" || ask.op === "classify") {
+				const impl = ask.op === "images" ? config.images[ask.model.api] : config.classifiers[ask.model.api];
+				const got = await impl[ask.op === "images" ? "generateImages" : "classify"](ask.model, ask.context, { ...ask.options, signal: signalOf() });
+				return { stopReason: "stop", ...got };
+			}
+			if (ask.op === "recommend") return config.getDefaultModelId();
+			if (ask.op === "models") {
+				const listed = config.refreshModels ? await config.refreshModels({ allowNetwork: !ask.offline, signal: signalOf() }) : config.models ?? [];
+				return ask.credential && oauth?.modifyModels ? oauth.modifyModels(listed, ask.credential) : listed;
+			}
+			if (ask.op === "refresh") return signed(await oauth.refreshToken(ask.credential, signalOf()));
+			if (ask.op === "login") return signed(await oauth.login(loginCallbacks()));
+			if (ask.op === "login_key") return await config.apiKeyLogin(keyInteraction());
+			return streamed(await config.streamSimple(ask.model, ask.context, { ...ask.options, signal: signalOf(), onPayload: async () => undefined, onResponse: async () => {} }), ask.model);
+		},
+		async route(name, request) {
+			const route = routers.get(name);
+			need(route, "Virtual model " + name + " is not registered.");
+			const found = (model) => modelRegistry.find(model.provider, model.id) ?? model;
+			request.model = found(request.model);
+			for (const side of [request.previous, request.failed]) if (side) side.model = found(side);
+			const state = request.state;
+			const got = await route(request, context());
+			return { model: { provider: got?.model?.provider, id: got?.model?.id }, thinkingLevel: got?.thinkingLevel, state: got?.state === state ? undefined : got?.state };
+		},
+		// The extension command `text` names, started; false when it names none.
+		dispatch(text) {
+			const [, name, args] = /^\/(\S+)\s*([\s\S]*)$/.exec(text) ?? [];
+			const found = name !== undefined && invocations().find((c) => c.invocation === name);
+			if (found) Promise.resolve(found.command.handler(args, commandContext())).catch((error) => post("notify", describe(error)));
+			return Boolean(found);
+		},
+		async command(name, args) { return invocations().find((c) => c.invocation === name).command.handler(args, commandContext()); },
+		async timer(id) {
+			const timer = timers.get(Number(id));
+			if (!timer) return;
+			if (!timer.every) timers.delete(Number(id));
+			try { await timer.callback(...timer.args); } catch (error) { report("extension", "timer", error); }
+		},
+		async shortcut(key) { await shortcuts.findLast((s) => s.key === key)?.shortcut.handler(context()); },
+		async event(name, event) {
+			return reducers[name] ? reducers[name](event, context()) : reducers.other(name, event, context());
+		},
+	};
+	delete globalThis.__send;
+	// Files loaded later, after a project was trusted, take their place in front of the ones already there.
+	Object.defineProperty(globalThis, "__order", { value: (files) => {
+		ranks = files;
+		const by = (a, b) => files.indexOf(a.file) - files.indexOf(b.file);
+		for (const list of [commands, shortcuts, toolRenderers, markdownTransformers, ...handlers.values()]) list.sort(by);
+		sendCommands();
+	} });
+	Object.defineProperty(globalThis, "__load", { value: async (id, file, body) => {
+		const before = { commands, shortcuts, state: state.tools };
+		held = [];
+		try {
+			const made = await body(api(file));
+			need(typeof made === "function", "Extension does not export a valid factory function: it needs `export default function (pi) { ... }`");
+			await made(api(file));
+			loaded.push([file, body]);
+			for (const message of held) post(...message);
+			held = null;
+			post("result", id, true, "");
+		} catch (error) {
+			held = null;
+			({ commands, shortcuts } = before);
+			state.tools = before.state;
+			for (const [name, t] of tools) if (t.file === file) tools.delete(name);
+			for (const [name, list] of handlers) handlers.set(name, list.filter((e) => e.file !== file));
+			for (const [name, list] of bus) bus.set(name, list.filter((e) => e.file !== file));
+			for (const [name, flag] of flags) { flag.files.delete(file); if (!flag.files.size) flags.delete(name); }
+			failed.add(file);
+			post("result", id, false, describe(error));
+		}
+	} });
+	Object.defineProperty(globalThis, "__recv", { value: async (text) => {
+		const [kind, id, a, b, c] = JSON.parse(text);
+		if (kind === "settle") {
+			const waiting = pending.get(id);
+			pending.delete(id);
+			if (a) waiting.resolve(b); else waiting.reject(new Error(b));
+			return;
+		}
+		if (kind === "chunk") {
+			const to = pending.get(id)?.sink;
+			try { to?.[a](b); } catch (error) { report(to?.file ?? "extension", "spawn", error); }
+			return;
+		}
+		if (kind === "state") {
+			const stopped = state.stopped, branch = state.gitBranch;
+			Object.assign(state, b);
+			if (state.gitBranch !== branch) for (const callback of [...branchWatchers]) { try { callback(); } catch (error) { report("extension", "branch", error); } }
+			if (state.stopped && !stopped) {
+				state.aborted = true;
+				for (const listener of [...aborts]) { awaited(() => aborts.delete(listener)); try { listener(); } catch (error) { report("extension", "abort", error); } }
+			}
+			return;
+		}
+		if (kind === "tick") return void run.timer(a);
+		state.aborted = state.stopped === true;
+		try {
+			const got = JSON.stringify(await run[kind](a, b, c)) ?? "";
+			paint();
+			post("result", id, true, got);
+		}
+		// A tool that throws tells the model its message only, as upstream does.
+		catch (error) { post("result", id, false, kind === "tool" || kind === "prepare" ? error?.message ?? String(error) : describe(error)); }
+	} });
+})"#;

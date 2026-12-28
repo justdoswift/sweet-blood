@@ -1,0 +1,86 @@
+namespace pi.ext
+
+// `ctx.executeTool` of a built-in or an MCP tool: it runs beside the loop that pumps the VM, so that the tool that
+// asked hears its updates and can stop it. Extension tools run in the VM itself, where both reach them anyway.
+
+/// A call under way. `n` is the promise that waits for it.
+struct Nested { n: u64, caller: str, id: str, place: Option<u64>, round: pi.host.Round }
+
+/// What a fork does for one such call.
+struct Apart { n: u64, jobs: Vec<pi.builtin.Job>, base: u64, live: bool, requests: Vec<(u64, pi.mcp.Request)> }
+
+/// Starts the call, or gives `.None` when it is not one to run beside.
+fn pi.host.Host.begin_nested(mut h: pi.host.Host, n: u64, raw: str) -> Option<Nested> needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(raw) ?? return .None
+    let caller = pi.tool.text_at(v, "caller")
+    let k = h.running.find_index({ f => f.id == caller }) ?? return .None
+    let d = h.locate(pi.tool.text_at(v, "name")) ?? return .None
+    if d.runner != pi.tool.Runner.Builtin && d.runner != pi.tool.Runner.Mcp { return .None }
+    let f = h.running[k].clone()
+    let before = std.mem.replace(mut h.caller, caller.clone())
+    let made = std.mem.replace(mut h.made, f.made)
+    let outer = std.mem.replace(mut h.record, f.record.clone())
+    let depth = std.mem.replace(mut h.ext.depth, 0)
+    let (named, places) = h.name_nested([pi.tool.Call { id: "ext", name: pi.tool.text_at(v, "name"), args: pi.tool.raw_at(v, "args") }])
+    f.made = std.mem.replace(mut h.made, made)
+    f.record = std.mem.replace(mut h.record, outer)
+    h.caller = before
+    if h.running.find_index({ x => x.id == caller }) is .Some(i) { h.running[i] = f }
+    if pi.tool.flag_at(v, "watched", false) { h.watched.push(named[0].id.clone()) }
+    let round = h.begin_batch(named, true, [0])
+    h.run_late(mut round)
+    h.ext.depth = depth
+    .Some(Nested { n, caller, id: named[0].id.clone(), place: places[0], round })
+}
+
+/// The result once the call is over, as the promise gets it.
+fn pi.host.Host.end_nested(mut h: pi.host.Host, c: Nested) -> Option<str> {
+    if h.in_flight(c.round, 0) { return .None }
+    let o = h.end_call(c.round, 0)
+    h.watched = h.watched.filter({ id => id != c.id })
+    if h.running.find_index({ f => f.id == c.caller }) is .Some(k) {
+        let f = h.running[k].clone()
+        f.record.finish(c.place, o.failed, o.text, o.ms)
+        f.record.usage.add(o.usage)
+        h.running[k] = f
+    }
+    .Some(whole_outcome(o))
+}
+
+/// Ends the wait for an MCP server's answer on its standard output. A fork ends what runs in one.
+fn pi.host.Host.stop_nested(mut h: pi.host.Host, c: Nested) needs { pi.World, std.tasks.Tasks } {
+    let key = c.round.base
+    if !h.flights.any({ f => f.key == key && f.kind is .Stdio { .. } }) { return }
+    let over = std.tasks.CancelSource.new()
+    over.cancel()
+    let own = std.mem.replace(mut h.stop, move over)
+    h.look(key, 1000)
+    std.tasks.CancelSource.close(move std.mem.replace(mut h.stop, move own))
+}
+
+/// An outcome as `ctx.executeTool` gives it.
+fn whole_outcome(o: pi.tool.Outcome) -> str {
+    let extra = "${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}"
+    "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}]$extra},\"isError\":${if o.failed { "true" } else { "false" }}}"
+}
+
+fn watch_stop(n: u64, stop: std.tasks.CancelSource, ended: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, over: std.sync.Atomic<bool>, own: std.tasks.CancelSource) needs { pi.Crew } {
+    while !over.load(std.sync.Ordering.Acquire) {
+        if stop.is_cancelled() || aborted(ended, n) { own.cancel(); return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Does the work in a fork; it stops with the run, or alone once `ended` has its promise.
+fn Apart.run(w: Apart, stop: std.tasks.CancelSource, ended: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, radio: std.sync.Sink<pi.host.Landing>) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let own = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move own)
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let watcher = fork { watch_stop(w.n, stop, ended, over, own) }
+        if w.jobs.len() > 0 { pi.host.fly(w.jobs, w.base, w.live, own, radio) }
+        for (key, q) in w.requests { pi.host.request(q, key, own, radio) }
+        over.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move watcher)
+    }
+}

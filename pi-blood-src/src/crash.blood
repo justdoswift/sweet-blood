@@ -1,0 +1,63 @@
+namespace pi.crash
+
+// `crashes.json` in the agent directory: what ended pi-blood unexpectedly, so the next start can say so
+// and a bug report can carry it. A trap cannot be caught, so only failures that reach `main` are here.
+
+const KEPT: u64 = 5
+const MAX_AGE_MS: u64 = 604800000
+
+fn path(dir: str) -> str { "$dir/crashes.json" }
+
+/// The stored records as JSON texts, oldest first.
+pub fn read(dir: str) -> Vec<str> needs { pi.Crew } {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path(dir)) ?? "[]") ?? return out
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(r) { if !pi.tool.text_at(r, "timestamp").is_empty() && !pi.tool.text_at(r, "message").is_empty() { out.push(r.encode()) } }
+    }
+    out
+}
+
+fn store(dir: str, records: Vec<str>) needs { pi.Crew } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic(path(dir), "[${std.text.join(records, ",")}]\n")
+}
+
+/// `kind` is `fatal_error`, or `terminal_lost` when pi-blood ended because its terminal went away.
+pub fn record(dir: str, kind: str, message: str, session: str, cwd: str) needs { pi.Crew } {
+    let entry = "{\"timestamp\":\"${pi.stamp()}\",\"atMs\":${pi.now_ms()},\"version\":\"${pi.VERSION}\",\"kind\":\"$kind\",\"message\":${pi.tool.quoted(message)},\"sessionFile\":${if session.is_empty() { "null" } else { pi.tool.quoted(session) }},\"cwd\":${pi.tool.quoted(cwd)}}"
+    let all = read(dir)
+    all.push(entry)
+    let kept: Vec<str> = []
+    let from = if all.len() > KEPT { all.len() - KEPT } else { 0 }
+    for i in from..all.len() { kept.push(all[i].clone()) }
+    store(dir, kept)
+}
+
+pub struct Crash { kind: str, message: str }
+
+/// The newest recent crash that was not announced yet; all are marked announced.
+pub fn take(dir: str) -> Option<Crash> needs { pi.Crew } {
+    let all = read(dir)
+    let now = pi.now_ms()
+    let found: Option<Crash> = .None
+    let marked: Vec<str> = []
+    for raw in all {
+        let v = std.json.Value.parse(raw) ?? continue
+        let seen = pi.tool.flag_at(v, "notified", false)
+        if !seen && now - std.num.min<u64>(now, pi.tool.count_at(v, "atMs", 0)) <= MAX_AGE_MS {
+            found = .Some(Crash { kind: pi.tool.text_at(v, "kind"), message: pi.tool.text_at(v, "message") })
+        }
+        marked.push(if seen { raw.clone() } else { pi.settings.set_in(raw, ["notified"], "true") })
+    }
+    if found.is_some() { store(dir, marked) }
+    found
+}
+
+/// What the next start says about `c`.
+pub fn notice(c: Crash) -> str {
+    if c.kind == "terminal_lost" { return "pi-blood exited last time because its terminal went away (${c.message})." }
+    "pi-blood stopped unexpectedly last time: ${c.message}\n/bug reports it."
+}
+
+pub fn clear(dir: str) needs { pi.Crew } { let _ = try std.sys.Fs.remove_tree(path(dir)) }

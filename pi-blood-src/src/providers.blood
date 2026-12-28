@@ -1,0 +1,28 @@
+namespace pi.providers
+
+const NAMES: str = "deepseek=DeepSeek";
+
+/// The names as a JSON object, for extensions.
+pub fn names_json() -> str {
+    let out: Vec<str> = []
+    for pair in NAMES.split("|") {
+        let at = pair.find("=") ?? continue
+        out.push("${pi.tool.quoted(pair[..at])}:${pi.tool.quoted(pair[at + 1..])}")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// What to call provider `id` in a message; the id itself when it has no name.
+pub fn display_name(id: str) -> str {
+    for pair in NAMES.split("|") { if pair.starts_with("$id=") { return pair[id.len() + 1..].clone() } }
+    id.clone()
+}
+
+/// The entries of `providers`, as (id, name), that `reference` names exactly, ignoring case and outer space.
+pub fn matching(providers: Vec<(str, str)>, reference: str) -> Vec<(str, str)> {
+    let want = std.text.lower(reference.trim())
+    let out: Vec<(str, str)> = []
+    if want.is_empty() { return out }
+    for (id, name) in providers { if std.text.lower(id) == want || std.text.lower(name) == want { out.push((id.clone(), name.clone())) } }
+    out
+}

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Runs the sweet-blood runtime with the Sweet JS harness extensions loaded.
+BASE="${SWEET_BLOOD_HOME:-$HOME/.local/share/sweet-blood}"
+args=()
+shopt -s nullglob
+for f in "$BASE"/harness/extensions/*.js; do
+  args+=(-e "$f")
+done
+exec "$BASE/pi-blood/pi-blood" "${args[@]}" "$@"

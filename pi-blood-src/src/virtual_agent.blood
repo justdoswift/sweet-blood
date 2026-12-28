@@ -1,0 +1,155 @@
+namespace pi.agent
+
+// Requests under a virtual model selection; see [[pi.virtual_models]].
+
+/// What one request is sent to.
+pub struct Routed { model: pi.model.Model, thinking: str }
+
+fn Agent.physical(a: Agent, provider: str, id: str) -> Option<pi.model.Model> {
+    for m in a.models.all() { if m.provider == provider && m.id == id && m.api != pi.virtual_models.API { return .Some(m.clone()) } }
+    .None
+}
+
+/// The model whose limits apply to `reply`: under a virtual selection the one that made it.
+fn Agent.maker(a: Agent, reply: pi.message.Reply) -> pi.model.Model {
+    if a.model.api != pi.virtual_models.API { return a.model.clone() }
+    a.physical(reply.provider, reply.model) ?? a.model.clone()
+}
+
+/// The model whose limits apply now: the selected one, or what answered last under a virtual selection.
+pub fn Agent.limits_model(a: Agent) -> pi.model.Model {
+    if a.model.api != pi.virtual_models.API { return a.model.clone() }
+    let reply = pi.virtual_models.latest(a.messages) ?? return a.model.clone()
+    a.maker(reply)
+}
+
+fn route_side(a: Agent, reply: pi.message.Reply) -> str {
+    let found = a.physical(reply.provider, reply.model) ?? return ""
+    "{\"provider\":${pi.tool.quoted(found.provider)},\"id\":${pi.tool.quoted(found.id)}${if reply.thinking.is_empty() { "" } else { ",\"thinkingLevel\":\"${reply.thinking}\"" }}}"
+}
+
+/// Asks the router of the selected virtual model for the model and thinking level of one request.
+/// `reason` is "user", "continuation", "retry" or "direct"; a direct request gets and stores no state.
+pub fn Agent.route(mut a: Agent, reason: str, failed: Option<pi.message.Reply>) -> Result<Routed, str> needs { pi.World, std.tasks.Tasks } {
+    let selected = a.model.clone()
+    let name = "${selected.provider}/${selected.id}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":{\"provider\":${pi.tool.quoted(selected.provider)},\"id\":${pi.tool.quoted(selected.id)}},\"thinkingLevel\":\"${a.thinking}\",\"reason\":\"$reason\"")
+    if pi.virtual_models.latest(a.messages) is .Some(reply) {
+        let side = route_side(a, reply)
+        if !side.is_empty() { out.push_str(",\"previous\":$side") }
+    }
+    if failed is .Some(reply) {
+        // A routing failure names the virtual model: there is no physical request to report.
+        let side = route_side(a, reply)
+        if !side.is_empty() {
+            let message = std.bytes.Bytes.new()
+            pi.message.Message.Assistant { reply: reply.clone() }.put(mut message)
+            out.push_str(",\"failed\":${side[0..side.len() - 1]},\"message\":${message.to_str() ?? "null"}}")
+        }
+    }
+    let state = if reason == "direct" { "" } else { pi.virtual_models.state(a.session, selected.provider, selected.id) }
+    if !state.is_empty() { out.push_str(",\"state\":$state") }
+    out.push_str(",\"messages\":[")
+    for i in 0..a.messages.len() {
+        if i > 0 { out.push_byte(',') }
+        a.messages[i].put(mut out)
+    }
+    out.push_str("]}")
+    a.sync()
+    let got = match a.host.route(name, out.to_str() ?? "{}") { .Ok(v) => v.clone(), .Err(why) => return .Err("Virtual model $name: $why") }
+    let to = got.get_view("model") ?? return .Err("Virtual model $name: the router returned no model")
+    let owned = to.to_owned()
+    let provider = pi.tool.text_at(owned.clone(), "provider")
+    let id = pi.tool.text_at(owned, "id")
+    let target = a.physical(provider, id) ?? return .Err("Virtual model $name routed to $provider/$id, which is not a physical model.")
+    let next = pi.tool.raw_at(got, "state")
+    if reason != "direct" && !next.is_empty() {
+        let entry = a.session.add("custom", "\"customType\":\"${pi.virtual_models.STATE}\",\"data\":{\"provider\":${pi.tool.quoted(selected.provider)},\"modelId\":${pi.tool.quoted(selected.id)},\"state\":$next}")
+        let _ = entry
+    }
+    let level = pi.tool.text_at(got, "thinkingLevel")
+    .Ok(Routed { thinking: target.clamp(if level.is_empty() { a.thinking.clone() } else { level }), model: target })
+}
+
+/// [[Agent.ask]] on the model the selection stands for.
+fn Agent.ask_routed(mut a: Agent, system: str, reason: str, failed: Option<pi.message.Reply>, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    if a.model.api != pi.virtual_models.API { return a.ask(system, io) }
+    match a.route(reason, failed) {
+        .Err(why) => {
+            let reply = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms(), stop: pi.message.Stop.Error, error: why.clone() }
+            a.message_event(io, "message_start", pi.message.Message.Assistant { reply: reply.clone() })
+            reply
+        }
+        .Ok(to) => {
+            // The request may go to a smaller window than the one the context was checked against.
+            if a.auto_compact && pi.compact.due(a.messages, to.model.context, a.compaction, to.model) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+            let selected = a.model.clone()
+            let chosen = a.thinking.clone()
+            a.model = to.model.clone()
+            a.thinking = to.thinking.clone()
+            let reply = a.ask(system, io)
+            a.model = selected
+            a.thinking = chosen
+            reply.thinking = to.thinking.clone()
+            reply
+        }
+    }
+}
+
+/// The model and thinking level for a request outside the conversation, such as a summary.
+pub fn Agent.summarizer(mut a: Agent) -> Result<Routed, str> needs { pi.World, std.tasks.Tasks } {
+    if a.model.api != pi.virtual_models.API { return .Ok(Routed { model: a.model.clone(), thinking: "" }) }
+    a.route("direct", .None)
+}
+
+/// The `model_change` a prompt needs: replies name the routed models, so a virtual selection is only in it.
+fn Agent.record_selection(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let virtual = a.model.api == pi.virtual_models.API
+    let path = a.session.branch()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let e = a.session.entries[path[i]]
+        if e.kind != "model_change" { continue }
+        let v = std.json.Value.parse(e.raw) ?? std.json.Value.Null
+        let provider = pi.tool.text_at(v.clone(), "provider")
+        let id = pi.tool.text_at(v, "modelId")
+        if provider == a.model.provider && id == a.model.id { return }
+        if !virtual && !a.models.virtuals.any({ m => m.provider == provider && m.id == id }) { return }
+        let _ = a.session.add_model(a.model.provider, a.model.id)
+        return
+    }
+    if virtual { let _ = a.session.add_model(a.model.provider, a.model.id) }
+}
+
+/// Takes up a virtual selection of the session once extensions registered it.
+pub fn Agent.restore_virtual(mut a: Agent) {
+    let found = pi.virtual_models.selection(a.session, a.session.leaf, a.models.virtuals)
+    let (provider, id) = found ?? return
+    for m in a.models.virtuals {
+        if m.provider != provider || m.id != id { continue }
+        a.model = m.clone()
+        a.thinking = m.clamp(a.thinking)
+        return
+    }
+}
+
+/// Adds or removes what `pi.registerVirtualModel` asked for.
+fn Agent.virtual_change(mut a: Agent, v: std.json.Value) {
+    let provider = pi.tool.text_at(v, "provider")
+    let id = pi.tool.text_at(v, "id")
+    if pi.tool.flag_at(v, "gone", false) {
+        a.models.virtuals.retain({ m => m.provider != provider || m.id != id })
+        return
+    }
+    match pi.virtual_models.entry(v) {
+        .Err(why) => a.host.notes.push(why.clone())
+        .Ok(model) => {
+            if a.physical(provider, id).is_some() { a.host.notes.push("Virtual model $provider/$id conflicts with a physical model.") } else {
+                a.models.virtuals.retain({ m => m.provider != provider || m.id != id })
+                a.models.virtuals.push(model.clone())
+            }
+        }
+    }
+}

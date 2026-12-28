@@ -1,0 +1,63 @@
+namespace pi.federation
+
+// Anthropic workload identity federation: an identity token from a file is exchanged at the API for a short-lived
+// access token (RFC 7523), as the Anthropic SDK does for upstream. It has nothing to do with Claude accounts.
+
+/// What stands for the key until the request is sent.
+pub const MARKER: str = "federation:anthropic";
+pub const TOKEN: str = "Federated ";
+
+struct Config { rule: str, organization: str, file: str, account: str, workspace: str }
+
+fn config() -> Option<Config> needs { std.sys.Env } {
+    let rule = std.sys.Env.var_non_empty("ANTHROPIC_FEDERATION_RULE_ID") ?? return .None
+    let organization = std.sys.Env.var_non_empty("ANTHROPIC_ORGANIZATION_ID") ?? return .None
+    let file = std.sys.Env.var_non_empty("ANTHROPIC_IDENTITY_TOKEN_FILE") ?? return .None
+    .Some(Config { rule, organization, file, account: std.sys.Env.var("ANTHROPIC_SERVICE_ACCOUNT_ID") ?? "", workspace: std.sys.Env.var("ANTHROPIC_WORKSPACE_ID") ?? "" })
+}
+
+pub fn configured() -> bool needs { std.sys.Env } { config().is_some() }
+
+fn cache() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("PI_BLOOD_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/.pi-blood"
+    "$dir/anthropic-federation.json"
+}
+
+/// Drops the kept token, so that the next request exchanges again.
+pub fn forget() needs { pi.World, std.tasks.Tasks } { let _ = try std.sys.Fs.remove(cache()) }
+
+/// An access token for the API at `base`, kept until two minutes before it ends.
+pub fn token(base: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let c = config() ?? return .Err("Anthropic workload identity federation is not configured")
+    let body = "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:jwt-bearer\""
+    let fields: Vec<(str, str)> = [("federation_rule_id", c.rule.clone()), ("organization_id", c.organization.clone()), ("service_account_id", c.account.clone()), ("workspace_id", c.workspace.clone())]
+    let named = ""
+    for (name, value) in fields { if !value.is_empty() { named.push(",\"$name\":${pi.tool.quoted(value)}") } }
+    let source = "$base $named ${c.file}"
+    let kept = std.json.Value.parse(std.sys.Fs.read_text(cache()) ?? "") ?? std.json.Value.Null
+    if pi.tool.text_at(kept, "source") == source && pi.tool.count_at(kept, "expires", 0) > pi.now_ms() + 120000 {
+        return .Ok(pi.tool.text_at(kept, "token"))
+    }
+    if !base.starts_with("https://") && !(base.starts_with("http://") && pi.mcp.policy(base).allow_http) {
+        return .Err("Token exchange needs an https address, not $base")
+    }
+    let jwt = std.sys.Fs.read_text(c.file) ?? return .Err("Failed to read identity token file at ${c.file}")
+    let jwt = jwt.trim()
+    if jwt.len() > 16384 { return .Err("Identity token exceeds the 16 KiB assertion limit") }
+    let url = "$base/v1/oauth/token"
+    let got: Option<(u16, str)> = try {
+        let req = http.ClientRequest.post(url).with_json_body("$body,\"assertion\":${pi.tool.quoted(jwt)}$named}")
+            .with_header("anthropic-beta", "oauth-2025-04-20,oidc-federation-2026-04-01")?
+        let s = http.HttpStream.open(req.with_timeout(http.ClientTimeout { headers_ms: 20000, total_ms: 30000, idle_ms: 20000 }), pi.mcp.policy(url))?
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    }
+    let .Some((status, text)) = got else { return .Err("Failed to reach token endpoint $url") }
+    if status >= 300 { return .Err("Token exchange failed with status $status: ${pi.ansi.clean(text[0..text.floor_char_boundary(std.num.min<u64>(500, text.len()))])}") }
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let access = pi.tool.text_at(v, "access_token")
+    let life = pi.tool.count_at(v, "expires_in", 0)
+    if access.is_empty() || life == 0 { return .Err("Token endpoint response is missing required fields") }
+    let _ = pi.settings.put(cache(), [], "{\"source\":${pi.tool.quoted(source)},\"token\":${pi.tool.quoted(access)},\"expires\":${pi.now_ms() + life * 1000}}")
+    .Ok(access)
+}

@@ -1,0 +1,116 @@
+/// How a session ends: on request, or because SIGTERM or SIGHUP asked for it.
+namespace pi.shutdown
+
+@derive(std.Eq, Copy)
+pub enum Step { Dispose, Restore, Hint }
+
+/// The command stands on a line of its own, so that a triple click selects just it.
+pub fn resume_hint(command: str) -> str { "\x1b[2mTo resume this session:\x1b[22m\r\n$command\r\n" }
+
+/// The order of the last three things. A signal must reach the extensions before anything writes to a terminal that
+/// may be gone, and prints no hint. A quit leaves the screen first, so cleanup cannot repaint the last frame.
+pub fn steps(signalled: bool) -> Vec<Step> {
+    if signalled { [Step.Dispose, Step.Restore] } else { [Step.Restore, Step.Dispose, Step.Hint] }
+}
+
+/// While the watcher is open, SIGTERM and SIGHUP no longer end the process.
+fn listen() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let got = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Hup])
+    match move got { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+/// Watches for SIGTERM and SIGHUP while a session runs: one task is in [[Watch.run]] until another calls [[Watch.end]].
+pub struct Watch {
+    /// Holds the poller until the watching task takes it.
+    priv hand: std.sync.Mutex<Vec<std.sys.Poller>>,
+    priv bell: std.sys.Waker,
+    priv over: std.sync.Atomic<bool>,
+    /// The signals are watched.
+    ready: std.sync.Atomic<bool>,
+}
+
+pub fn Watch.open() -> Watch needs { pi.Crew } fails { std.sys.IoError } { Watch.on(std.sys.Poll.open()?)? }
+
+/// A watch that waits on what `p` already watches.
+pub fn Watch.on(move p: std.sys.Poller) -> Watch needs { pi.Crew } fails { std.sys.IoError } {
+    let bell = std.sys.Poller.waker(mut p, std.sys.Token { raw: 1 })?
+    Watch { hand: std.sync.Mutex.new([move p]), bell: move bell, over: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false) }
+}
+
+/// Puts the exit status of the first SIGTERM or SIGHUP in `code`, and keeps them from ending the process. With
+/// `force`, a second one ends it at once; without it, the cleanup that runs is waited for. Once `code` holds a status,
+/// `heard` runs again and again: what should let go may not be waiting yet. Until then this sleeps.
+pub fn Watch.run(w: Watch, code: std.sync.Shared<std.sync.Atomic<u64>>, force: bool, heard: || -> ()) needs { pi.Crew, std.sys.Signals } {
+    let .Some(p) = w.take() else { return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let got = listen()
+    let wakes = false
+    if got is .Some(s) { if std.sys.Signals.poll_fd(s) is .Some(fd) { wakes = (try std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))) is .Ok(_) } }
+    w.ready.store(true, std.sync.Ordering.Release)
+    let .Some(signals) = move got else { return }
+    w.hear(mut p, signals, wakes, code, force, heard)
+    let _ = try std.sys.SignalWatcher.close(move signals)
+}
+
+fn Watch.hear(w: Watch, mut p: std.sys.Poller, signals: std.sys.SignalWatcher, wakes: bool, code: std.sync.Shared<std.sync.Atomic<u64>>, force: bool, heard: || -> ()) needs { pi.Crew, std.sys.Signals } {
+    let found: Vec<std.sys.PollEvent> = []
+    while !w.ended() {
+        let leaving = signalled(code) != 0
+        if leaving { heard() }
+        if (try std.sys.Poll.wait(mut p, mut found, if leaving || !wakes { .Some(20000000) } else { .None })) is .Err(_) { std.sys.Clock.sleep(std.time.millis(20)) }
+        while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(s)) {
+            let status: u64 = if s == std.sys.Signal.Hup { 129 } else { 143 }
+            if signalled(code) != 0 {
+                if force { std.os.exit(status.to_u8()) }
+            } else { keep(code, status) }
+        }
+    }
+}
+
+/// The poller, for the one task that waits on it.
+pub fn Watch.take(w: Watch) -> Option<std.sys.Poller> {
+    let taken = w.hand.with({ mut h => try h.pop() })
+    match move taken { .Ok(p) => .Some(move p), .Err(_) => .None }
+}
+
+pub fn Watch.ended(w: Watch) -> bool { w.over.load(std.sync.Ordering.Acquire) }
+
+pub fn Watch.end(w: Watch) {
+    w.over.store(true, std.sync.Ordering.Release)
+    w.bell.wake()
+}
+
+pub fn Watch.close(move w: Watch) needs { pi.Crew } {
+    let Watch { hand, bell, .. } = move w
+    // Still there when nobody watched.
+    let left = std.sync.Mutex.into_inner(move hand)
+    while (try left.pop()) is .Ok(p) { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Waker.release(move bell)
+}
+
+// Not inline in [[Watch.hear]]: Blood 0.0.23 refuses a second closure in a loop that calls `heard`.
+fn keep(code: std.sync.Shared<std.sync.Atomic<u64>>, status: u64) { code.with({ c => c.store(status, std.sync.Ordering.Release) }) }
+
+/// The exit status a signal asks for, 0 while none arrived.
+pub fn signalled(code: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { code.with({ c => c.load(std.sync.Ordering.Acquire) }) }
+
+/// Whether a failed read says that the terminal is gone: EPIPE, EIO, ENOTTY or ENOTCONN.
+pub fn dead_terminal(e: std.sys.IoError) -> bool {
+    match e.kind { .BrokenPipe => true, .Other { code } => code == 5 || code == 25 || code == 57 || code == 107, _ => false }
+}
+
+/// A failure nothing handled: the next start says what it was. Gives the exit status.
+pub fn crashed(dir: str, e: std.sys.IoError, session: str, cwd: str) -> u8 needs { pi.Crew } {
+    let why = pi.tools.why(e)
+    std.sys.Stdio.eprintln("pi-blood: $why")
+    pi.crash.record(dir, "fatal_error", why, session, cwd)
+    1
+}
+
+/// The terminal went away without anything asking pi to leave: the next start says why, and the session ends as for a
+/// hangup. A shutdown that a signal already runs records nothing.
+pub fn lost(dir: str, code: std.sync.Shared<std.sync.Atomic<u64>>, session: str, cwd: str) needs { pi.Crew } {
+    if signalled(code) != 0 { return }
+    pi.crash.record(dir, "terminal_lost", "the terminal stopped giving input", session, cwd)
+    code.with({ c => c.store(129, std.sync.Ordering.Release) })
+}

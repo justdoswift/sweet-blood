@@ -1,0 +1,142 @@
+namespace pi.agent
+
+// What the agent does for [[pi.goal]]: the clock, the session entries, what is shown, and the turns it asks for.
+
+fn Agent.goal_now(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    a.host.goal.now = pi.now_ms().to_i64() + a.host.goal.skew
+    a.host.goal.ui = a.ui_mode == "tui" || a.ui_mode == "rpc"
+}
+
+/// Reads the goal of the branch in front again.
+pub fn Agent.goal_restore(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    let entries: Vec<str> = []
+    for i in a.session.path_to(a.session.leaf) {
+        if a.session.entries[i].kind != "custom" { continue }
+        let v = a.session.value(i)
+        if pi.tool.text_at(v, "customType") == pi.goal.STATE { entries.push(pi.tool.raw_at(v, "data")) }
+    }
+    let session = a.session.id.clone()
+    a.host.goal.restore(session, entries)
+}
+
+/// Stores, shows and tells what the goal asked for.
+pub fn Agent.goal_flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    for effect in std.mem.replace(mut a.host.goal.out, []) {
+        match effect {
+            .Entry { data } => {
+                let id = a.session.add_custom(pi.goal.STATE, data)
+                if a.session.at(id) is .Some(i) { let line = "{\"type\":\"entry_appended\",\"entry\":${a.session.entries[i].raw}}"; a.tell(io, line) }
+            }
+            .Message { content } => a.custom_message("{\"customType\":\"${pi.goal.UI_MESSAGE}\",\"content\":${pi.tool.quoted(content)},\"display\":true}", io),
+            .Status { text } => io.emit(goal_status(text)),
+            .Notify { text, level } => io.emit("{\"type\":\"extension_ui_request\",\"id\":\"goal-notify\",\"method\":\"notify\",\"message\":${pi.tool.quoted(text)},\"notifyType\":\"$level\"}"),
+        }
+    }
+}
+
+/// Milliseconds until a goal has something to do.
+pub fn Agent.goal_due(mut a: Agent) -> Option<u64> needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    a.host.goal.due()
+}
+
+/// The next timer of an extension, of the goal or of the speed status.
+pub fn Agent.due(mut a: Agent) -> Option<u64> needs { pi.World, std.tasks.Tasks } {
+    let goal = a.goal_due()
+    let other = a.host.ext.due()
+    if a.tps_due() is .Some(t) { other = .Some(std.num.min<u64>(t, other ?? t)) }
+    if goal is .Some(g) { if g <= (other ?? g) { return .Some(g) } }
+    other
+}
+
+/// Runs the goal turn that is due.
+pub fn Agent.goal_tick(mut a: Agent, io: Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    let busy = a.pending() > 0 || a.host.ext.say.len() > 0
+    let next = a.host.goal.fire(busy)
+    a.flush(io)
+    let .Some(message) = next else { return }
+    if a.model.is_none() { a.host.goal.failed(pi.model.NONE_SELECTED) }
+    else if pi.provider.unsigned(a.models, a.model) { a.host.goal.failed("No API key found for ${a.model.provider}. Use /login to add one.") }
+    else { a.run("\x00$message", [], io, steer); return }
+    a.flush(io)
+}
+
+pub fn Agent.goal_command(mut a: Agent, args: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    a.host.goal.command(args)
+    a.flush(io)
+}
+
+pub fn Agent.goal_answer(mut a: Agent, value: Option<str>, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    a.host.goal.answer(value)
+    a.flush(io)
+}
+
+fn Agent.goal_before_start(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    a.host.goal.before_start()
+    a.goal_flush(io)
+}
+
+/// The end of one pass.
+fn Agent.goal_ended(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    let (tokens, stop, error) = pi.goal.run_outcome(a.ran)
+    a.host.goal.agent_end(tokens, stop, error)
+    a.goal_flush(io)
+}
+
+fn Agent.goal_settled(mut a: Agent, aborted: bool, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.goal_now()
+    a.host.goal.settled(aborted)
+    a.flush(io)
+}
+
+/// The model sees no goal notice, and of the continuations only the latest one of the active goal.
+fn Agent.goal_context(a: Agent, mut sent: Vec<pi.message.Message>) {
+    let hidden: Vec<str> = []
+    let latest = ""
+    let active = if a.host.goal.goal is .Some(g) { if g.status == "active" { g.id.clone() } else { "" } } else { "" }
+    for i in 0..a.session.entries.len() {
+        if a.session.entries[i].kind != "custom_message" { continue }
+        let v = a.session.value(i)
+        let kind = pi.tool.text_at(v, "customType")
+        if kind != pi.goal.UI_MESSAGE && kind != pi.goal.CONTINUATION { continue }
+        hidden.push(a.session.entries[i].id.clone())
+        let details = v.get_view("details") ?? continue
+        if kind == pi.goal.CONTINUATION && pi.tool.text_at(details.to_owned(), "goalId") == active && a.ids.contains(a.session.entries[i].id) { latest = a.session.entries[i].id.clone() }
+    }
+    if hidden.is_empty() { return }
+    let kept: Vec<pi.message.Message> = []
+    for i in 0..sent.len() {
+        if i < a.ids.len() && a.ids[i] != latest && hidden.contains(a.ids[i]) { continue }
+        kept.push(sent[i].clone())
+    }
+    sent = kept
+}
+
+fn goal_status(text: str) -> str {
+    "{\"type\":\"extension_ui_request\",\"id\":\"goal-status\",\"method\":\"setStatus\",\"statusKey\":\"goal\"${if text.is_empty() { "" } else { ",\"statusText\":${pi.tool.quoted(text)}" }}}"
+}
+
+const COMMAND: str = "\x00command";
+
+/// A `/goal` command typed during a run, as a line for `steer`: the run applies it at its next turn boundary.
+pub fn goal_steer(text: str) -> Option<str> {
+    if text == "/goal" || text.starts_with("/goal ") { .Some("$COMMAND$text") } else { .None }
+}
+
+/// The command in a line built by [[goal_steer]].
+pub fn goal_steered(line: str) -> Option<str> {
+    if line.starts_with(COMMAND) { .Some(line[COMMAND.len()..].clone()) } else { .None }
+}
+
+/// The status a command leads to, to show before the run gets to it. `.None` when it cannot be known yet.
+pub fn goal_preview(text: str, has_goal: bool) -> Option<str> {
+    if !has_goal { return .None }
+    let arg = std.text.lower(text["/goal".len()..].trim())
+    if arg == "pause" { .Some(goal_status("Goal paused (/goal resume)")) } else if arg == "clear" { .Some(goal_status("")) } else { .None }
+}

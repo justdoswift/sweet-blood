@@ -1,0 +1,170 @@
+namespace pi.tools
+
+fn refused(text: str) -> pi.tool.Outcome { pi.tool.bad(text) }
+
+pub fn why(e: std.sys.IoError) -> str {
+    let reason = match e.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .TimedOut => "timed out",
+        _ => "I/O error",
+    }
+    "${e.path}: $reason"
+}
+
+fn code(e: std.sys.IoError) -> (str, str) {
+    match e.kind {
+        .NotFound => ("ENOENT", "no such file or directory"),
+        .Denied => ("EACCES", "permission denied"),
+        .NotDir => ("ENOTDIR", "not a directory"),
+        .IsDir => ("EISDIR", "illegal operation on a directory"),
+        .Exists => ("EEXIST", "file already exists"),
+        .Other { code: 28 } => ("ENOSPC", "no space left on device"),
+        _ => ("EIO", "i/o error"),
+    }
+}
+
+/// The message Node gives for `e`, which is what upstream's tools show.
+pub fn node_error(e: std.sys.IoError, call: str, path: str) -> str {
+    let (name, about) = code(e)
+    if name == "EISDIR" && call == "read" { return "$name: $about, read" }
+    "$name: $about, $call '$path'"
+}
+
+pub fn resolve(path: str, cwd: str, home: str) -> str { pi.paths.resolve(path, cwd, home) }
+
+/// Metadata of what `path` leads to: `std.sys.Fs.stat` describes a link itself.
+pub fn followed(path: str) -> Option<std.sys.Stat> needs { pi.Crew } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .Symlink) { return .Some(st) }
+    let real = std.sys.Fs.stat(pi.paths.canonical(path)) ?? return .None
+    if real.kind is .Symlink { .None } else { .Some(real) }
+}
+
+/// `offset` is 1-based. `shown` names the file in the note of an image. An image that is resized, converted or
+/// left out says so in the text.
+pub fn read(path: str, offset: u64 = 0, limit: Option<u64> = .None, shown: str = "", shrink: bool = true, limits: pi.images.Limits = pi.images.Limits {}) -> pi.tool.Outcome needs { pi.Crew } {
+    pi.read_stream.read(path, offset, limit, shown, shrink, limits, { => false })
+}
+
+/// `shown` is the path as the caller wrote it.
+/// Writes in place, as Node does: the file keeps its mode, and a link stays a link.
+fn put(path: str, content: str) needs { pi.Crew } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+}
+
+pub fn write(path: str, content: str, shown: str = "") -> pi.tool.Outcome needs { pi.Crew } {
+    let dir = std.path.parent(path) ?? "/"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => return refused(node_error(e, "mkdir", dir)) }
+    try { put(path, content)? } catch { e => return refused(node_error(e, "open", path)) }
+    pi.tool.ok("Successfully wrote to ${if shown.is_empty() { path } else { shown }}")
+}
+
+/// Read and write permission, asked without changing the file.
+fn access(path: str) needs { pi.Crew } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWrite, 0o600)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The new content of `src` and what changes.
+pub fn edit_content(src: str, edits: Vec<pi.edit.Edit>, name: str) -> Result<(str, pi.edit.Diff), str> {
+    let (after, applied) = try { pi.edit.apply_file(src, edits)? } catch { r => return .Err(r.explain(name)) }
+    let d = pi.edit.diff(name, applied)
+    .Ok((after, d))
+}
+
+pub const NO_EDITS: str = "Edit tool input is invalid. edits must contain at least one replacement.";
+
+pub fn edited(count: u64, name: str, d: pi.edit.Diff) -> pi.tool.Outcome {
+    let line = if d.first == 0 { "" } else { ",\"firstChangedLine\":${d.first}" }
+    pi.tool.Outcome { text: "Successfully replaced $count block(s) in $name.", details: "{\"diff\":${pi.tool.quoted(d.diff)},\"patch\":${pi.tool.quoted(d.patch)}$line}" }
+}
+
+/// The new content of an edited file and what changes, without writing it.
+pub fn edit_plan(path: str, edits: Vec<pi.edit.Edit>, name: str) -> Result<(str, pi.edit.Diff), str> needs { pi.Crew } {
+    if edits.len() == 0 { return .Err(NO_EDITS) }
+    try { access(path)? } catch { e => return .Err("Could not edit file: $name. Error code: ${code(e).0}.") }
+    let src = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => return .Err("Could not edit file: $name. Error code: ${code(std.sys.IoError { kind, path: p }).0}."),
+        std.Malformed { .. } => return .Err("$name is not UTF-8 text."),
+    }
+    edit_content(src, edits, name)
+}
+
+pub fn edit(path: str, edits: Vec<pi.edit.Edit>, shown: str = "") -> pi.tool.Outcome needs { pi.Crew } {
+    let name = if shown.is_empty() { path.clone() } else { shown.clone() }
+    // Planned before the write, so a failure to diff leaves the file as it was.
+    let (after, d) = match edit_plan(path, edits.clone(), name) { .Ok(p) => p, .Err(why) => return refused(why) }
+    try { put(path, after)? } catch { e => return refused(node_error(e, "open", path)) }
+    edited(edits.len(), name, d)
+}
+
+/// Where ASCII punctuation and digits sort under the root collation that `localeCompare` uses.
+const ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789abcdefghijklmnopqrstuvwxyz";
+
+fn rank(c: std.text.Char) -> u64 {
+    for i in 0..ORDER.len() { if ORDER.byte(i).to_u64() == c.to_u64() { return i } }
+    1000 + c.to_u64()
+}
+
+fn collate(a: str, b: str) -> Ordering {
+    let x: Vec<u64> = []
+    for c in std.text.lower(a).chars() { x.push(rank(c)) }
+    let y: Vec<u64> = []
+    for c in std.text.lower(b).chars() { y.push(rank(c)) }
+    for i in 0..std.num.min<u64>(x.len(), y.len()) { if x[i] != y[i] { return x[i].cmp(y[i]) } }
+    x.len().cmp(y.len())
+}
+
+pub fn ls(path: str, limit: u64 = 500) -> pi.tool.Outcome needs { pi.Crew } {
+    let st = followed(path) ?? return refused("Path not found: $path")
+    if !(st.kind is .Dir) { return refused("Not a directory: $path") }
+    let entries = try { std.sys.Fs.list(path)? } catch { e => return refused("Cannot read directory: ${node_error(e, "scandir", path)}") }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    listing(names, limit, { name => if followed(std.path.join(path, name)) is .Some(st) { .Some(st.kind is .Dir) } else { .None } })
+}
+
+/// `is_dir` answers `.None` for an entry that cannot be asked about, which is left out.
+pub fn listing(names: Vec<str>, limit: u64, is_dir: |str| -> Option<bool>) -> pi.tool.Outcome {
+    let sorted = names.clone()
+    sorted.sort_by({ (a: str, b: str) -> Ordering => collate(a, b) })
+    let max = std.num.max<u64>(limit, 1)
+    let out = ""
+    let n: u64 = 0
+    let more = false
+    for name in sorted {
+        if n == max { more = true; break }
+        let dir = is_dir(name) ?? continue
+        if n > 0 { out.push("\n") }
+        out.push(name)
+        if dir { out.push("/") }
+        n += 1
+    }
+    if n == 0 { return pi.tool.ok("(empty directory)") }
+    let notes: Vec<str> = []
+    let details: Vec<str> = []
+    if more {
+        notes.push("$max entries limit reached. Use limit=${max * 2} for more")
+        details.push("\"entryLimitReached\":$max")
+    }
+    listed(out, notes, details)
+}
+
+/// Cuts a listing at the byte limit and says why it is short.
+pub fn listed(text: str, notes: Vec<str>, details: Vec<str>) -> pi.tool.Outcome {
+    let cut = pi.truncate.head(text, 18446744073709551615)
+    let out = text[..cut.end].clone()
+    let said = notes.clone()
+    let kept = details.clone()
+    if cut.truncated() {
+        said.push("${pi.truncate.size(pi.truncate.MAX_BYTES)} limit reached")
+        kept.push("\"truncation\":${cut.json(out, 18446744073709551615)}")
+    }
+    if said.len() > 0 { out.push("\n\n[${std.text.join(said, ". ")}]") }
+    pi.tool.Outcome { text: out, details: if kept.len() == 0 { "" } else { "{${std.text.join(kept, ",")}}" } }
+}

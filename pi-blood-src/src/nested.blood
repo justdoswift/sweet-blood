@@ -1,0 +1,66 @@
+/// The record of the calls a tool makes while it runs, as upstream's nested-tool-calls.ts (MIT). It goes on the
+/// tool result of the call the model made, as `nestedCalls`.
+namespace pi.nested
+
+pub const MAX_CALLS: u64 = 256;
+pub const MAX_ARGUMENT_BYTES: u64 = 8192;
+pub const MAX_ARGUMENT_BYTES_TOTAL: u64 = 32768;
+pub const MAX_ERROR_CHARS: u64 = 500;
+
+/// `args` is JSON text, "" when it was too large and `bytes` says how large. `status` is `unfinished`, `ok` or `error`.
+pub struct Call { id: str, name: str, args: str = "", bytes: u64 = 0, status: str = "unfinished", ms: u64 = 0, error: str = "" }
+
+/// `usage` sums every nested result, also of calls the record had no room for.
+pub struct Record { calls: Vec<Call> = [], dropped: bool = false, argument_bytes: u64 = 0, usage: pi.message.Usage = pi.message.Usage {} }
+
+/// Records a call as it starts; returns its place, or `.None` when it is dropped.
+pub fn Record.start(mut r: Record, id: str, name: str, args: str) -> Option<u64> {
+    if r.calls.len() >= MAX_CALLS { r.dropped = true; return .None }
+    let parsed = std.json.Value.parse(args) ?? std.json.Value.Null
+    let json: str = if parsed.is_null() { "{}" } else { parsed.encode() }
+    let call = Call { id: id.clone(), name: name.clone() }
+    if json.len() > MAX_ARGUMENT_BYTES || r.argument_bytes + json.len() > MAX_ARGUMENT_BYTES_TOTAL {
+        call.bytes = json.len()
+        r.dropped = true
+    } else {
+        r.argument_bytes += json.len()
+        call.args = json
+    }
+    r.calls.push(move call)
+    .Some(r.calls.len() - 1)
+}
+
+pub fn Record.finish(mut r: Record, at: Option<u64>, failed: bool, error: str, ms: u64) {
+    let .Some(i) = at else { return }
+    r.calls[i].status = if failed { "error" } else { "ok" }
+    r.calls[i].ms = ms
+    if failed { r.calls[i].error = pi.discovery.take(error, MAX_ERROR_CHARS) }
+}
+
+/// `details` for a running script's `tool_execution_update`: unfinished calls are "running".
+pub fn Record.updates(r: Record) -> str {
+    let out: Vec<str> = []
+    for c in r.calls {
+        let status = if c.status == "unfinished" { "running" } else { c.status.clone() }
+        let args = if c.bytes > 0 { "\"argumentsBytes\":${c.bytes}" } else { "\"args\":${pi.tool.quoted(c.args)}" }
+        let ran = if c.status == "unfinished" { "" } else { ",\"durationMs\":${c.ms}" }
+        let error = if c.error.is_empty() { "" } else { ",\"error\":${pi.tool.quoted(c.error)}" }
+        out.push("{\"id\":${pi.tool.quoted(c.id)},\"name\":${pi.tool.quoted(c.name)},$args,\"status\":\"$status\"$ran$error}")
+    }
+    "{\"calls\":[${std.text.join(out, ",")}]}"
+}
+
+/// `nestedCalls` as JSON text, or "" when no nested call was made.
+pub fn Record.json(r: Record) -> str {
+    if r.calls.len() == 0 && !r.dropped { return "" }
+    let complete = !r.dropped
+    let out: Vec<str> = []
+    for c in r.calls {
+        let args = if c.bytes > 0 { "\"argumentsBytes\":${c.bytes}" } else { "\"arguments\":${c.args}" }
+        let ran = if c.status == "unfinished" { "" } else { ",\"durationMs\":${c.ms}" }
+        let error = if c.error.is_empty() { "" } else { ",\"error\":${pi.tool.quoted(c.error)}" }
+        if c.status == "unfinished" { complete = false }
+        out.push("{\"id\":${pi.tool.quoted(c.id)},\"name\":${pi.tool.quoted(c.name)},$args,\"status\":\"${c.status}\"$ran$error}")
+    }
+    "{\"calls\":[${std.text.join(out, ",")}],\"complete\":$complete}"
+}

@@ -1,0 +1,213 @@
+namespace pi.remote_catalog
+
+// Newer model lists from pi.dev over the ones shipped, upstream's `core/remote-catalog-provider.ts`.
+
+/// When the data behind `src/catalog.blood` was generated (pi-ai's data manifest): a list older than this is not used.
+pub const GENERATED_MS: u64 = 1798223509425;
+
+const FRESH_MS: u64 = 14400000;
+
+fn file_of(dir: str) -> str { "$dir/models-store.json" }
+
+pub fn base_url() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("PI_CATALOG_URL") ?? "https://pi.dev" }
+
+pub fn stored(dir: str, provider: str) -> Option<std.json.Value> needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(file_of(dir)) ?? return .None
+    let v = std.json.Value.parse(text) ?? return .None
+    let found = v.get_view(provider) ?? return .None
+    .Some(found.to_owned())
+}
+
+/// The saved lists as written, to see that they changed.
+pub fn saved_text(dir: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(file_of(dir)) ?? "" }
+
+/// The providers with a saved list.
+pub fn saved(dir: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let text = std.sys.Fs.read_text(file_of(dir)) ?? return out
+    if (try std.json.Value.parse(text)) is .Ok(.Object { keys, .. }) { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// `shipped` with the chat models of `provider`'s saved list over it, when that list is newer than `generated`.
+pub fn overlaid(dir: str, provider: str, move shipped: Vec<pi.model.Model>, generated: u64) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    let entry = stored(dir, provider) ?? return shipped
+    if pi.tool.count_at(entry, "lastModified", 0) <= generated { return shipped }
+    let .Some(models) = entry.get_view("models") else { return shipped }
+    let chat: Vec<str> = []
+    for i in 0..models.len() {
+        let .Some(x) = models.at_view(i) else { break }
+        let x = x.to_owned()
+        let kind = pi.tool.text_at(x, "type")
+        if kind.is_empty() || kind == "chat" { chat.push(x.encode()) }
+    }
+    if chat.len() == 0 { return shipped }
+    let config = std.json.Value.parse("{\"models\":[${std.text.join(chat, ",")}]}") ?? return shipped
+    match pi.models_config.compose(provider, config, shipped.clone()) {
+        .Ok(all) => all.clone()
+        .Err(_) => shipped
+    }
+}
+
+/// The models of a catalog response: an array, `{"models": [...]}` or an object keyed by id. `.None` for anything else.
+fn parsed(provider: str, text: str) -> Option<Vec<str>> {
+    let v = std.json.Value.parse(text) ?? return .None
+    let list = if v.get_view("models") is .Some(m) { m.to_owned() } else { v.clone() }
+    let entries: Vec<std.json.Value> = []
+    if list.is_array() {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { entries.push(x.to_owned()) } }
+    } else if list is .Object { values, .. } {
+        for i in 0..values.len() { entries.push(values[i].clone()) }
+    } else { return .None }
+    // A list from before upstream's rename says `openrouter-images` for the chat completions image API, which
+    // means `POST /images` now. A newer list always holds some `openrouter-chat-images`.
+    let old = !entries.any({ x => pi.tool.text_at(x, "api") == "openrouter-chat-images" })
+    let out: Vec<str> = []
+    for x in entries {
+        if !x.is_object() || x.get_view("id").is_none() { continue }
+        let kind = pi.tool.text_at(x, "type")
+        if x.get_view("type").is_some() && kind != "chat" && kind != "image" && kind != "classifier" { continue }
+        let fields: Vec<str> = ["\"provider\":${pi.tool.quoted(provider)}"]
+        if x is .Object { keys, values } {
+            for i in 0..values.len() {
+                let renamed = old && keys[i] == "api" && pi.tool.text_at(x, "api") == "openrouter-images"
+                if keys[i] != "provider" { fields.push("${pi.tool.quoted(keys[i])}:${if renamed { "\"openrouter-chat-images\"" } else { values[i].encode() }}") }
+            }
+        }
+        out.push("{${std.text.join(fields, ",")}}")
+    }
+    .Some(out)
+}
+
+const MONTHS: str = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec";
+
+/// An HTTP date (`Tue, 01 Dec 2026 12:00:00 GMT`) in milliseconds, 0 for anything else.
+pub fn http_date(text: str) -> u64 {
+    let parts = text.split(" ")
+    if parts.len() != 6 { return 0 }
+    let names = MONTHS.split(" ")
+    let month = (names.find_index({ n => n == parts[2] }) ?? return 0) + 1
+    let two = if month < 10 { "0$month" } else { "$month" }
+    let at = std.time.parse_rfc3339("${parts[3]}-$two-${parts[1]}T${parts[4]}Z") ?? return 0
+    (at.ns / 1000000).to_u64()
+}
+
+struct Got { status: u16, etag: str, modified: str, body: str }
+
+fn request(url: str, validator: str, stop: Option<std.tasks.CancelToken>) -> Option<Got> needs { pi.World, std.tasks.Tasks } {
+    try {
+        let req = http.ClientRequest.get(url).with_header("accept", "application/json")?.with_header("user-agent", pi.user_agent.detailed(pi.VERSION))?
+        if !validator.is_empty() { req = req.with_header("if-none-match", validator)? }
+        let timed = req.with_timeout(http.ClientTimeout { headers_ms: 4000, total_ms: 8000, idle_ms: 4000 })
+        let s = if stop is .Some(t) { http.HttpStream.open_with_cancel(timed, pi.mcp.policy(url), t)? } else { http.HttpStream.open(timed, pi.mcp.policy(url))? }
+        defer http.HttpStream.close(move s)
+        let got = Got { status: s.status(), etag: s.header("etag") ?? "", modified: s.header("last-modified") ?? "", body: s.read_all_text()? }
+        Option<Got>.Some(move got)
+    } catch { _ => Option.None }
+}
+
+fn keep(dir: str, provider: str, models: str, checked: u64, modified: u64, etag: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    keep_unless(dir, provider, models, checked, modified, etag, stop)
+}
+
+/// Writes one provider's entry, one process at a time, so that another's entry is not lost.
+fn keep_unless(dir: str, provider: str, models: str, checked: u64, modified: u64, etag: str, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } {
+    let tag = if etag.is_empty() { "" } else { ",\"etag\":${pi.tool.quoted(etag)}" }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let done = pi.locked("${file_of(dir)}.lock", stop, { =>
+        if pi.tool.count_at(stored(dir, provider) ?? std.json.Value.Null, "checkedAt", 0) > checked { return "" }
+        pi.settings.put(file_of(dir), [provider.clone()], "{\"models\":$models,\"checkedAt\":$checked,\"lastModified\":$modified$tag}")
+    })
+    done ?? "could not lock ${file_of(dir)}"
+}
+
+/// The pi whose catalog format this port reads. pi.dev serves the newest list that version understands.
+const CATALOG_VERSION: str = "1.12.0";
+
+/// Asks pi.dev for `provider`'s list and saves it; returns "" or what went wrong. A list checked in the last four
+/// hours is kept unless `force`.
+pub fn refresh(dir: str, provider: str, force: bool, stop: Option<std.tasks.CancelToken> = .None) -> str needs { pi.World, std.tasks.Tasks } {
+    let had = stored(dir, provider) ?? std.json.Value.Null
+    let checked = pi.tool.count_at(had, "checkedAt", 0)
+    if !force && checked > 0 && had.get_view("lastModified").is_some() && pi.now_ms() - checked < FRESH_MS { return "" }
+    let models = if had.get_view("models") is .Some(m) { m.encode() } else { "[]" }
+    let modified = pi.tool.count_at(had, "lastModified", 0)
+    let etag = pi.tool.text_at(had, "etag")
+    // Only a saved list backs the validator, so a 304 cannot leave the list empty.
+    let validator = if models == "[]" { "" } else { etag.clone() }
+    // Stamped with the start of the request: an answer to an older request must not replace a newer one.
+    let now = pi.now_ms()
+    let url = "${base_url()}/api/models/providers/$provider?types=chat,image,classifier&pi-version=$CATALOG_VERSION"
+    let failed = "Model catalog request failed for $provider"
+    let got: Option<Got> = .None
+    for _ in 0..3 {
+        got = request(url, validator, stop)
+        if stop is .Some(t) && t.is_cancelled() { return failed }
+        let again = if got is .Some(g) { g.status == 429 || (g.status >= 500 && g.status != 501) } else { true }
+        if !again { break }
+    }
+    let answer = got ?? return failed
+    if answer.status == 304 && had.is_object() { return keep(dir, provider, models, now, modified, etag) }
+    if answer.status == 404 || answer.status == 501 { return keep(dir, provider, models, now, 0, "") }
+    if answer.status < 200 || answer.status >= 300 {
+        let _ = keep(dir, provider, models, now, modified, etag)
+        return "$failed: ${answer.status}"
+    }
+    let list = parsed(provider, answer.body) ?? return "Invalid model catalog for provider \"$provider\""
+    keep(dir, provider, "[${std.text.join(list, ",")}]", now, http_date(answer.modified), answer.etag)
+}
+
+/// Why a provider was not asked once [[refresh_all]] was past its `until`.
+pub const LATE: str = "timed out"
+
+/// Renews the lists of every provider with a credential, lately checked ones too when `force`; returns those
+/// that failed and why.
+pub fn refresh_all(dir: str, force: bool, until: u64 = 0) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let failed: Vec<(str, str)> = []
+    let radius = pi.radius.refresh(dir)
+    if !radius.is_empty() { failed.push(("radius", radius)) }
+    let models = pi.model.Registry.offline(dir)
+    let seen: Set<str> = Set.new<str>()
+    for m in models.all() {
+        if m.provider == "radius" || !seen.insert(m.provider.clone()) || pi.model.builtin(m.provider, m.id).is_none() || !models.configured(m.provider) { continue }
+        let why = if until > 0 && std.sys.Clock.now() >= until { LATE.clone() } else { refresh(dir, m.provider, force) }
+        if !why.is_empty() { failed.push((m.provider.clone(), why)) }
+    }
+    let names: Vec<str> = []
+    for (name, _) in failed { names.push(name.clone()) }
+    let _ = try std.sys.Fs.write("${dir}/models-refresh-failed", std.bytes.of_str(std.text.join(names, ", ")))
+    failed
+}
+
+/// What the last [[refresh_all]] could not renew, as a chooser says it, or "".
+pub fn warning(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let names = (std.sys.Fs.read_text("$dir/models-refresh-failed") ?? "").trim().clone()
+    if names.is_empty() { return "" }
+    let count = names.split(", ").len()
+    let what = if count == 1 { names } else { "$count model catalogs ($names)" }
+    "Could not refresh $what; showing cached models."
+}
+
+/// Starts `program update --models` and leaves it: a session does not wait for the network, and reads the
+/// new lists from disk when it next offers models. `dir` is passed on, so that both use one directory.
+pub fn in_background(program: str, dir: str) needs { pi.World, std.tasks.Tasks } {
+    if program.is_empty() || std.sys.Env.var("PI_OFFLINE").is_some() { return }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "PI_CATALOG_BACKGROUND=1 PI_BLOOD_DIR=\"$$1\" \"$$0\" update --models >/dev/null 2>&1 </dev/null &", program.clone(), dir.clone()]
+    cmd.timeout_ns = 10000000000
+    let _ = try std.sys.run_bytes(cmd, 1000)
+}
+
+/// Renews the lists of the providers that have credentials.
+pub fn keep_fresh(dir: str) needs { pi.World, std.tasks.Tasks } {
+    if std.sys.Env.var("PI_OFFLINE").is_some() { return }
+    let models = pi.model.Registry.offline(dir)
+    let seen: Set<str> = Set.new<str>()
+    for m in models.all() {
+        if !seen.insert(m.provider.clone()) || pi.model.builtin(m.provider, m.id).is_none() || !models.configured(m.provider) { continue }
+        let _ = refresh(dir, m.provider, false)
+        if m.provider == "openrouter" { let _ = pi.openrouter.refresh(dir) }
+    }
+}

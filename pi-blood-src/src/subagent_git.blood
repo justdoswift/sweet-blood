@@ -1,0 +1,247 @@
+/// Git worktrees of write tasks: one branch per task under `pi-blood/subagents/`, kept until it is merged. Nothing here
+/// may drop a change that is not committed, and nothing here touches what pi-blood did not make: pi's own subagent
+/// extension works in the same repositories, under `subagents/`.
+namespace pi.subagent
+
+const BRANCHES: str = "pi-blood/subagents/";
+
+pub struct Worktree { root: str, path: str, branch: str, base: str }
+
+fn git(dir: str, args: Vec<str>) -> Result<str, str> needs { pi.Crew } {
+    let all: Vec<str> = ["-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let ran = pi.tools.exec("git", all, "/", stop, 120000, 33554432)
+    if ran.code != 0 { return .Err("git ${args[0]}: ${ran.stderr.trim()}") }
+    .Ok(ran.stdout.trim().clone())
+}
+
+fn exists(path: str) -> bool needs { pi.Crew } { std.sys.Fs.exists(path) ?? false }
+
+fn real(path: str) -> str needs { pi.Crew } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+pub fn repo_root(cwd: str) -> Option<str> needs { pi.Crew } {
+    if !exists(cwd) { return .None }
+    match git(cwd, ["rev-parse", "--show-toplevel"]) { .Ok(root) => .Some(root.clone()), .Err(_) => .None }
+}
+
+/// `<git common dir>/pi-blood/subagents`.
+fn container(root: str) -> Option<str> needs { pi.Crew } {
+    match git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+        .Ok(dir) => .Some("$dir/pi-blood/subagents"),
+        .Err(_) => .None,
+    }
+}
+
+fn link_modules(root: str, path: str) needs { pi.Crew } {
+    if exists("$root/node_modules") && !exists("$path/node_modules") { let _ = try std.sys.Fs.symlink("$root/node_modules", "$path/node_modules") }
+}
+
+/// A new branch at `base_ref`, or at HEAD. `.Ok(.None)` outside a repository with a commit.
+pub fn create_worktree(cwd: str, run: str, task: str, base_ref: str) -> Result<Option<Worktree>, str> needs { pi.Crew } {
+    let .Some(root) = repo_root(cwd) else { return .Ok(.None) }
+    let .Some(dir) = container(root) else { return .Ok(.None) }
+    let base = match git(root, ["rev-parse", if base_ref.is_empty() { "HEAD" } else { base_ref.clone() }]) {
+        .Ok(found) => found.clone(),
+        .Err(_) => {
+            if base_ref.is_empty() { return .Ok(.None) }
+            match git(root, ["rev-parse", "HEAD"]) { .Ok(head) => head.clone(), .Err(_) => return .Ok(.None) }
+        }
+    }
+    let path = "$dir/$run/$task"
+    let branch = "$BRANCHES$run/$task"
+    claim(path)
+    if git(root, ["worktree", "add", "-b", branch.clone(), path.clone(), base.clone()]) is .Err(why) {
+        let _ = try std.sys.Fs.remove(owner_file(path))
+        return .Err(why.clone())
+    }
+    link_modules(root, path)
+    .Ok(.Some(Worktree { root, path, branch, base }))
+}
+
+/// The worktree of a branch a task left behind, made again when it is gone.
+pub fn attach_worktree(cwd: str, branch: str) -> Result<Option<Worktree>, str> needs { pi.Crew } {
+    if !branch.starts_with(BRANCHES) { return .Ok(.None) }
+    let .Some(root) = repo_root(cwd) else { return .Ok(.None) }
+    let .Some(dir) = container(root) else { return .Ok(.None) }
+    if git(root, ["rev-parse", "--verify", "--quiet", "refs/heads/$branch"]) is .Err(_) { return .Ok(.None) }
+    let path = "$dir/${branch[BRANCHES.len()..]}"
+    let there = match listing(root) { .Some(lines) => lines.any({ l => l.starts_with("worktree ") && real(l[9..].clone()) == real(path) }), .None => false }
+    let mine = (std.sys.Fs.read_text(owner_file(path)) ?? "").starts_with("${pi.tools.Posix.getpid()}\n")
+    if there && exists(path) && !mine && !gone(path) { return .Err("another session may still use $path") }
+    claim(path)
+    if !there {
+        // A directory git does not know may hold work: move it aside, never delete it.
+        if exists(path) { let _ = try std.sys.Fs.rename(path, "$path.stale-${pi.random_hex(4)}") }
+        if git(root, ["worktree", "add", path.clone(), branch.clone()]) is .Err(why) { return .Err(why.clone()) }
+    }
+    let base = match git(root, ["merge-base", "HEAD", branch.clone()]) {
+        .Ok(found) => found.clone(),
+        .Err(_) => match git(root, ["rev-parse", "HEAD"]) { .Ok(head) => head.clone(), .Err(why) => return .Err(why.clone()) },
+    }
+    link_modules(root, path)
+    .Ok(.Some(Worktree { root, path, branch: branch.clone(), base }))
+}
+
+/// Commits everything but `node_modules`. `.Ok(false)` when there is nothing to commit.
+fn commit_in(dir: str, message: str, branch: str) -> Result<bool, str> needs { pi.Crew } {
+    if !branch.is_empty() {
+        let head: str = match git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]) { .Ok(h) => h.clone(), .Err(_) => "detached" }
+        if head != branch { return .Err("worktree HEAD is \"$head\", expected $branch") }
+    }
+    if git(dir, ["add", "-A", "--", ".", ":(exclude,glob)**/node_modules", ":(exclude,glob)**/node_modules/**"]) is .Err(why) { return .Err(why.clone()) }
+    let staged = match git(dir, ["diff", "--cached", "--name-only"]) { .Ok(s) => s.clone(), .Err(why) => return .Err(why.clone()) }
+    if staged.is_empty() { return .Ok(false) }
+    match git(dir, ["-c", "commit.gpgsign=false", "-c", "user.name=pi subagent", "-c", "user.email=subagent@local", "commit", "-m", message.clone(), "--no-verify"]) {
+        .Ok(_) => .Ok(true),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+pub fn commit_worktree(w: Worktree, message: str) -> Result<bool, str> needs { pi.Crew } { commit_in(w.path, message, w.branch) }
+
+/// The stat and the changed files of the branch against where it started.
+pub fn branch_diff(w: Worktree) -> Result<(str, Vec<str>), str> needs { pi.Crew } {
+    let range = "${w.base}...${w.branch}"
+    let names = match git(w.root, ["diff", "--name-only", range.clone()]) { .Ok(s) => s.clone(), .Err(why) => return .Err(why.clone()) }
+    let stat = match git(w.root, ["diff", "--stat", range.clone()]) { .Ok(s) => s.clone(), .Err(why) => return .Err(why.clone()) }
+    let files: Vec<str> = []
+    for f in names.split("\n") { if !f.is_empty() { files.push(f.clone()) } }
+    .Ok((stat, files))
+}
+
+fn owner_file(path: str) -> str { "$path.owner" }
+
+/// Whether `ps` lists process `pid`, of any user; `.None` when it cannot tell.
+fn listed(pid: u64) -> Option<bool> needs { pi.Crew } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let ran = pi.tools.exec("ps", ["-o", "pid=", "-p", "$pid"], "/", stop, 10000, 4096)
+    if ran.code != 0 && ran.code != 1 { return .None }
+    .Some(!ran.stdout.trim().is_empty())
+}
+
+fn host() -> str needs { pi.Crew } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let ran = pi.tools.exec("uname", ["-n"], "/", stop, 10000, 4096)
+    if ran.code != 0 { "" } else { ran.stdout.trim().clone() }
+}
+
+/// Records that this process uses the worktree at `path`: its id and the host.
+fn claim(path: str) needs { pi.Crew } {
+    let parent = path[..path.rfind("/") ?? 0].clone()
+    let _ = try std.sys.Fs.make_dir_all(parent)
+    let _ = try std.sys.Fs.write_atomic(owner_file(path), std.bytes.of_str("${pi.tools.Posix.getpid()}\n${host()}").view_of())
+}
+
+/// Whether the process that claimed the worktree is proven gone. A marker that is missing or not ours, another host, or
+/// anything that cannot be told says it is not. A live id keeps the worktree even if another process reuses it: that
+/// only leaves a directory behind, while a start time read from `ps` can shift and lose a live one.
+fn gone(path: str) -> bool needs { pi.Crew } {
+    let text = std.sys.Fs.read_text(owner_file(path)) ?? return false
+    let lines = text.split("\n")
+    if lines.len() != 2 || lines[1].is_empty() || lines[1] != host() { return false }
+    let pid = std.text.parse_u64(lines[0]) ?? return false
+    if pid == 0 || pi.tools.Posix.kill(pid.to_i32(), 0) == 0 { return false }
+    // `kill` also fails for a process of another user. `ps` must see this very process, or its silence means nothing.
+    (listed(pi.tools.Posix.getpid().to_u64()) ?? false) && !(listed(pid) ?? true)
+}
+
+/// Whether the worktree holds anything that no commit has, or git cannot say.
+pub fn uncommitted(path: str) -> bool needs { pi.Crew } {
+    match git(path, ["status", "--porcelain", "--", ".", ":(exclude,glob)**/node_modules", ":(exclude,glob)**/node_modules/**"]) {
+        .Ok(out) => !out.is_empty(),
+        .Err(_) => true,
+    }
+}
+
+/// Removes the directory, never the branch. Call it only when nothing uncommitted is left.
+pub fn remove_worktree(root: str, path: str) needs { pi.Crew } {
+    let .Some(dir) = container(root) else { return }
+    if !real(path).starts_with("${real(dir)}/") { return }
+    // Never `git worktree prune`: it would forget worktrees of others whose directory is away.
+    if git(root, ["worktree", "remove", "--force", path.clone()]) is .Ok(_) { let _ = try std.sys.Fs.remove(owner_file(path)) }
+}
+
+fn listing(root: str) -> Option<Vec<str>> needs { pi.Crew } {
+    match git(root, ["worktree", "list", "--porcelain"]) {
+        .Ok(text) => {
+            let lines: Vec<str> = []
+            for l in text.split("\n") { lines.push(l.clone()) }
+            .Some(lines)
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Deletes merged branches of finished tasks that nothing has checked out, and empty run directories.
+pub fn cleanup_merged(root: str, keep: Vec<str>) -> u64 needs { pi.Crew } {
+    let top = real(root)
+    let merged = match git(top, ["branch", "--merged", "HEAD"]) { .Ok(s) => s.clone(), .Err(_) => return 0 }
+    let .Some(dir) = container(top) else { return 0 }
+    let cleaned: u64 = 0
+    for line in merged.split("\n") {
+        let name = line.trim()
+        let branch = if name.starts_with("+ ") || name.starts_with("* ") { name[2..].clone() } else { name.clone() }
+        if !branch.starts_with(BRANCHES) || keep.contains(branch) { continue }
+        let out = match listing(top) { .Some(lines) => lines.contains("branch refs/heads/$branch"), .None => true }
+        let path = "$dir/${branch[BRANCHES.len()..]}"
+        // A directory that is still there is someone's to save first.
+        if out || exists(path) { continue }
+        if git(top, ["branch", "-d", branch.clone()]) is .Err(_) { continue }
+        let _ = try std.sys.Fs.remove(owner_file(path))
+        cleaned += 1
+    }
+    prune_empty(dir)
+    cleaned
+}
+
+fn prune_empty(dir: str) needs { pi.Crew } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        let path = "$dir/${e.name}"
+        let inside = std.sys.Fs.list(path) ?? continue
+        if inside.is_empty() { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// What a session does with the worktrees of the repository around `cwd` when it begins. Without any, it only looks:
+/// no `git` runs.
+pub fn tidy(cwd: str) needs { pi.Crew } {
+    let at = cwd.clone()
+    while !at.is_empty() && !exists("$at/.git") { at = at[..at.rfind("/") ?? 0].clone() }
+    if at.is_empty() { return }
+    // A linked worktree has a file there, and its repository elsewhere.
+    let linked = (std.sys.Fs.read_text("$at/.git") ?? "").starts_with("gitdir:")
+    if !linked {
+        let runs = std.sys.Fs.list("$at/.git/pi-blood/subagents") ?? return
+        if runs.is_empty() { return }
+    }
+    let root = repo_root(at) ?? return
+    let _ = reap_dead(root, [])
+    let _ = cleanup_merged(root, [])
+}
+
+/// Worktrees of ours whose process is gone: their work is committed to their branch, then the directory goes.
+pub fn reap_dead(root: str, live: Vec<str>) -> u64 needs { pi.Crew } {
+    let top = real(root)
+    let .Some(dir) = container(top) else { return 0 }
+    if !exists(dir) { return 0 }
+    let .Some(lines) = listing(top) else { return 0 }
+    let reaped: u64 = 0
+    for line in lines {
+        if !line.starts_with("worktree ") { continue }
+        let path = line[9..].clone()
+        if !real(path).starts_with("${real(dir)}/") || live.contains(path) || !gone(path) { continue }
+        // A directory that is away has nothing to save here; a commit that fails keeps the directory.
+        let branch = "$BRANCHES${real(path)[real(dir).len() + 1..]}"
+        if exists(path) && commit_in(path, "subagent (recovered after interrupted session)", branch) is .Err(_) { continue }
+        // A child that outlived its leader for a moment may have written since: the next start tries again.
+        if exists(path) && uncommitted(path) { continue }
+        remove_worktree(top, path)
+        reaped += 1
+    }
+    reaped
+}

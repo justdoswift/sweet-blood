@@ -1,0 +1,65 @@
+namespace pi.config_value
+
+/// A configured secret or header value: `!command` is its trimmed output; otherwise `$NAME` and `${NAME}`
+/// take environment variables, `$$` is a dollar and `$!` an exclamation mark.
+/// `.None` when the command fails or prints nothing, or a variable is unset. `scoped` wins over the environment.
+pub fn resolve(config: str, scoped: Vec<(str, str)>) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    if config.starts_with("!") { return command(config[1..].clone()) }
+    let out = ""
+    let i: u64 = 0
+    let done: u64 = 0
+    while i < config.len() {
+        if config.byte(i) != '$' { i += 1; continue }
+        out.push(config[done..i])
+        let next = if i + 1 < config.len() { config.byte(i + 1) } else { 0u8 }
+        let name = ""
+        let end = i + 1
+        if next == '$' { out.push("$$"); end = i + 2 }
+        else if next == '!' { out.push("!"); end = i + 2 }
+        else if next == '{' {
+            let close = try config.find_from("}", i + 2)
+            if close is .Ok(c) {
+                let inside = config[i + 2..c].clone()
+                if is_name(inside) { name = inside } else { out.push(config[i..c + 1]) }
+                end = c + 1
+            } else { out.push("$$") }
+        } else {
+            while end < config.len() && name_byte(config.byte(end), end == i + 1) { end += 1 }
+            if end > i + 1 { name = config[i + 1..end].clone() } else { out.push("$$") }
+        }
+        if !name.is_empty() {
+            let value = lookup(name, scoped)
+            if value.is_empty() { return .None }
+            out.push(value)
+        }
+        i = end
+        done = end
+    }
+    out.push(config[done..])
+    .Some(out)
+}
+
+fn name_byte(b: u8, first: bool) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (!first && b >= '0' && b <= '9')
+}
+
+fn is_name(s: str) -> bool {
+    for i in 0..s.len() { if !name_byte(s.byte(i), i == 0) { return false } }
+    !s.is_empty()
+}
+
+fn lookup(name: str, scoped: Vec<(str, str)>) -> str needs { pi.World } {
+    for (k, v) in scoped { if k == name && !v.is_empty() { return v.clone() } }
+    std.sys.Env.var(name) ?? ""
+}
+
+fn command(text: str) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", text.clone()]
+    cmd.timeout_ns = 10000000000
+    let out = std.sys.run_bytes(cmd, 1000000) ?? return .None
+    let done = match out.status { .Code { code } => code == 0, _ => false }
+    if out.timed_out || !done { return .None }
+    let got = std.text.from_utf8_lossy(out.stdout.view_of()).trim()
+    if got.is_empty() { .None } else { .Some(got) }
+}

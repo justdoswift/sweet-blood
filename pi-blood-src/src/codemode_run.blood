@@ -1,0 +1,433 @@
+namespace pi.codemode
+
+// The scripts of one reply run side by side: each in a task of its own with its own VM, so that no script waits for
+// another one's computation. This task owns the host: it starts the calls of all of them without waiting for any, and
+// gives each script its answers once all it waits for has arrived. Extension tools and the host's own tools run on
+// this task, so while one runs, the other scripts' new calls wait.
+
+const WORKERS: u64 = 4;
+/// Calls to models one script runs at once, as upstream does.
+const MODELS: u64 = 4;
+const MODEL_CALLS: str = "models.classify models.generateImages";
+
+/// What a script's task tells the host's.
+enum Up {
+    Asks { at: u64, asks: Vec<Ask> },
+    Modeled { at: u64, slot: u64, outcome: pi.classify.Outcome, ms: u64 },
+    Ended { at: u64, report: Report, ended: u64 },
+}
+
+/// `held`: calls are held back, so a script that sends nothing new is still waiting for them.
+struct Down { answers: Vec<Answer>, held: bool }
+
+fn drive(at: u64, setup: Setup, code: str, limit_ms: u64, up: std.sync.Channel<Up>, down: std.sync.Channel<Down>, stop: std.tasks.CancelSource) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+    let s = Script.new(limit_ms)
+    defer s.close()
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let vm = s.vm
+        let watcher = fork { watch(vm, stop, done) }
+        s.begin(setup, code)
+        let held = false
+        loop {
+            let asks = if held { s.collect() } else { s.next() }
+            if asks.len() == 0 && !held { break }
+            if up.try_send(Up.Asks { at, asks }) is .Err(_) { break }
+            let got = try down.recv()
+            let .Ok(d) = got else { break }
+            if stop.is_cancelled() { s.abort(); break }
+            held = d.held
+            s.answer(d.answers)
+        }
+        done.notify_all()
+        std.tasks.Task.join_ok(move watcher)
+    }
+    std.sync.WaitFlag.close(move done)
+    // A loop interrupted by the user reads as a thrown "interrupted".
+    if stop.is_cancelled() && !s.report.failure.kind.is_empty() {
+        s.report.failure = Failure { kind: "aborted", message: "Execution aborted" }
+    }
+    let report = std.mem.replace(mut s.report, Report {})
+    let _ = up.try_send(Up.Ended { at, report, ended: std.sys.Clock.now() })
+}
+
+/// Work that runs beside the host's task: a batch's built-in jobs, an HTTP request or a call to a model.
+enum Work {
+    Jobs { jobs: Vec<pi.builtin.Job>, base: u64, live: bool },
+    Http { q: pi.mcp.Request, key: u64 },
+    Model { at: u64, slot: u64, call: pi.codemode_models.Checked },
+}
+
+/// Takes one piece of work and does it.
+fn work(queue: std.sync.Channel<Work>, up: std.sync.Channel<Up>, radio: std.sync.Sink<pi.host.Landing>, stop: std.tasks.CancelSource) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let got = try queue.recv()
+    let .Ok(w) = got else { return }
+    match w {
+        .Jobs { jobs, base, live } => pi.host.fly(jobs.clone(), base, live, stop, radio),
+        .Http { q, key } => pi.host.request(q.clone(), key, stop, radio),
+        .Model { at, slot, call } => {
+            let (outcome, ms) = call.run(stop)
+            let _ = up.try_send(Up.Modeled { at, slot, outcome, ms })
+        }
+    }
+}
+
+/// A call a script waits for, not started yet.
+struct Wanted { ask: u64, call: pi.tool.Call, place: Option<u64>, sequential: bool, files: Vec<str> }
+
+/// One script, seen from the host's task.
+struct Lane {
+    id: str,
+    src: Source,
+    setup: Setup,
+    began: u64 = 0,
+    ended: u64 = 0,
+    made: u64 = 0,
+    record: pi.nested.Record = pi.nested.Record {},
+    /// The script waits for an answer.
+    waiting: bool = false,
+    held: Vec<Ask> = [],
+    queue: Vec<Wanted> = [],
+    /// Calls started and not answered.
+    flying: u64 = 0,
+    models: Vec<(u64, pi.codemode_models.Checked)> = [],
+    /// Models that run, and those that have been started at all.
+    modeling: u64 = 0,
+    next_model: u64 = 0,
+    answers: Vec<Answer> = [],
+    ran: Vec<pi.codemode_models.Ran> = [],
+    report: Option<Report> = .None,
+    /// Whose call it is, when the model made it.
+    owner: Option<pi.host.Owner> = .None,
+    outcome: pi.tool.Outcome = pi.tool.Outcome { text: "Tool did not run", failed: true },
+}
+
+/// The script has ended: its result, and for a call of the model the end of the call, told now.
+fn finished(mut h: pi.host.Host, mut lane: Lane, move report: Report, when: u64) needs { pi.World, std.tasks.Tasks } {
+    lane.report = .Some(report.clone())
+    lane.ended = when
+    let o = result(lane.src, move report, lane.began, when)
+    o.ended = when
+    o.ms = (when - lane.began) / 1000000
+    if lane.owner is .Some(by) {
+        o.calls = lane.record.json()
+        o.usage.add(lane.record.usage)
+        o = h.finish(by.clone(), true, o.clone())
+    }
+    lane.outcome = o
+}
+
+/// The calls started together, whose they are, and which have not ended.
+struct Flying { round: pi.host.Round, owners: Vec<(u64, u64, Option<u64>, bool)>, open: Vec<u64> }
+
+fn workers() -> u64 needs { std.sys.Env } {
+    let n = std.text.parse_u64(std.sys.Env.var_non_empty("PI_CODEMODE_MAX_WORKERS") ?? "") ?? WORKERS
+    std.num.max<u64>(n, 1)
+}
+
+/// Sorts what a script asked for: tools are queued, lookups answered, models queued.
+fn take(mut h: pi.host.Host, mut lane: Lane, new: Vec<Ask>, mut cat: pi.discovery.Catalog, stop: std.tasks.CancelSource) needs { pi.World, std.tasks.Tasks } {
+    // Calls held back for a pending namespace go once the script sends nothing else.
+    let quiet = new.len() == 0
+    let asks: Vec<Ask> = []
+    let later: Vec<Ask> = []
+    for a in lane.held { if h.awaits(a) && !quiet { later.push(a.clone()) } else { asks.push(a.clone()) } }
+    for a in new { if h.awaits(a) { later.push(a.clone()) } else { asks.push(a.clone()) } }
+    lane.held = move later
+    lane.waiting = true
+    let calls: Vec<pi.tool.Call> = []
+    let ids: Vec<u64> = []
+    for a in asks {
+        if a.global { continue }
+        ids.push(a.id)
+        calls.push(pi.tool.Call { id: "${a.id}", name: a.name.clone(), args: a.args.clone() })
+    }
+    if calls.len() > 0 {
+        let caller = std.mem.replace(mut h.caller, lane.id.clone())
+        let made = std.mem.replace(mut h.made, lane.made)
+        let record = std.mem.replace(mut h.record, lane.record.clone())
+        let (named, places) = h.name_nested(calls)
+        lane.made = h.made
+        lane.record = std.mem.replace(mut h.record, record)
+        h.caller = caller
+        h.made = made
+        for i in 0..named.len() {
+            let files: Vec<str> = []
+            if h.locate(named[i].name) is .Some(d) {
+                if d.runner == pi.tool.Runner.Builtin { files = pi.builtin.files(pi.builtin.Job { at: 0, name: d.name.clone(), args: named[i].args.clone(), cwd: h.cwd.clone(), home: h.home.clone(), limit_ns: 0 }) }
+            }
+            lane.queue.push(Wanted { ask: ids[i], call: named[i].clone(), place: places[i], sequential: h.sequential(named[i].name), files })
+        }
+    }
+    if asks.find_index({ a => a.global && !pi.segment.runs(a.args).is_empty() }) is .Some(_) {
+        let all: Vec<str> = [pi.discovery.texts(cat)]
+        for a in asks { if a.global { all.push(a.args.clone()) } }
+        cat.words = pi.segment.dictionary(std.text.join(all, " "))
+    }
+    for a in asks {
+        if !a.global { continue }
+        if MODEL_CALLS.split(" ").contains(a.name) {
+            match pi.codemode_models.check(h.dir, h.session, a.name, a.args, stop, h.label_tokens, h.ext.provided) {
+                .Ok(c) => {
+                    let ready = c.clone()
+                    // The extension's implementation runs here: only this task reaches its VM.
+                    if !ready.own.is_empty() && !stop.is_cancelled() { ready.ready = .Err(h.own_outcome(ready)) }
+                    lane.models.push((a.id, move ready))
+                }
+                .Err(why) => lane.answers.push(Answer { id: a.id, ok: false, value: why.clone() })
+            }
+            continue
+        }
+        if pi.codemode_models.NAMES.split(" ").contains(a.name) {
+            lane.answers.push(match pi.codemode_models.call(h.dir, a.name, a.args, h.ext.provided) {
+                .Ok(done) => Answer { id: a.id, value: done.value.clone() }
+                .Err(why) => Answer { id: a.id, ok: false, value: why.clone() }
+            })
+            continue
+        }
+        let args = std.json.Value.parse(a.args) ?? std.json.Value.Null
+        let reply = if LOOKUPS.split(" ").contains(a.name) {
+            pi.discovery.answer(cat, a.name, args)
+        } else {
+            pi.discovery.Reply { error: "${a.name} is not available" }
+        }
+        lane.answers.push(if reply.error.is_empty() { Answer { id: a.id, value: reply.value.clone() } } else { Answer { id: a.id, ok: false, value: reply.error.clone() } })
+    }
+}
+
+fn modeled(mut h: pi.host.Host, mut lane: Lane, slot: u64, outcome: pi.classify.Outcome, ms: u64) needs { pi.World, std.tasks.Tasks } {
+    for (key, token) in outcome.label_tokens {
+        if !h.label_tokens.any({ known => known.0 == key }) { h.label_tokens.push((key.clone(), token.clone())) }
+    }
+    let (id, call) = lane.models[slot].clone()
+    let done = call.done(outcome, ms)
+    if done.ran is .Some(ran) { lane.ran.push(ran.clone()) }
+    lane.modeling -= 1
+    lane.answers.push(Answer { id, value: done.value.clone() })
+}
+
+/// The calls that may start now, of every script: all of them, but only one `sequential` call at a time. A script
+/// that would change a file another one is changing waits with all its calls, which keeps their order.
+fn ready(h: pi.host.Host, mut lanes: Vec<Lane>, sequential_flies: bool) -> Vec<(u64, Wanted)> {
+    let out: Vec<(u64, Wanted)> = []
+    let taken = sequential_flies
+    let changing: Vec<str> = []
+    for n in 0..lanes.len() {
+        if lanes[n].queue.any({ w => h.changing(w.files) || w.files.any({ f => changing.contains(f) }) }) { continue }
+        for w in lanes[n].queue { for f in w.files { changing.push(f.clone()) } }
+        let later: Vec<Wanted> = []
+        for w in lanes[n].queue {
+            if w.sequential && taken { later.push(w.clone()); continue }
+            if w.sequential { taken = true }
+            lanes[n].flying += 1
+            out.push((n, w.clone()))
+        }
+        lanes[n].queue = move later
+    }
+    out
+}
+
+/// What the script's model calls did goes into its report, and what they cost into the session.
+fn closed(mut h: pi.host.Host, lane: Lane, move report: Report) -> Report {
+    let r = report
+    for ran in lane.ran {
+        r.calls.push(Called { id: 0, name: ran.name.clone(), status: ran.status.clone(), args: "${ran.provider}/${ran.model}", error: pi.discovery.take(ran.error, 500), cost: ran.usage.cost(), ms: ran.ms })
+        r.images_made += ran.images
+        if !ran.usage_json.is_empty() { h.spent.push((ran.provider.clone(), ran.model.clone(), ran.usage_json.clone(), ran.usage)) }
+    }
+    r
+}
+
+fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Catalog) needs { pi.World, std.tasks.Tasks } {
+    let max = workers()
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    let radio = h.radio.share()
+    defer std.sync.Sink.release(move radio)
+    let up = std.sync.Channel.new<Up>(0)
+    let downs = Vec.new_linear<std.sync.Channel<Down>>()
+    for _ in 0..lanes.len() { downs.push_linear(std.sync.Channel.new<Down>(0)) }
+    let starts: Vec<(Setup, str, u64)> = []
+    for l in lanes { starts.push((l.setup.clone(), l.src.code.clone(), l.src.timeout_ms)) }
+    let queue = std.sync.Channel.new<Work>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let started: u64 = 0
+        let ended: u64 = 0
+        let flying: Vec<Flying> = []
+        let sequential_flies = false
+        while ended < lanes.len() {
+            let moved = false
+            while started < lanes.len() && started - ended < max {
+                let at = started
+                started += 1
+                lanes[at].began = std.sys.Clock.now()
+                if lanes[at].owner is .Some(by) { h.codemode_update(by.clone(), pi.nested.Record.updates(lanes[at].record.clone())) }
+                if stop.is_cancelled() {
+                    finished(mut h, mut lanes[at], Report { failure: Failure { kind: "aborted", message: "Execution aborted" } }, lanes[at].began)
+                    ended += 1
+                    continue
+                }
+                tasks.push_linear(fork { drive(at, starts[at].0, starts[at].1, starts[at].2, up, downs[at], stop) })
+            }
+            while up.try_recv() is .Ok(m) {
+                moved = true
+                match m {
+                    .Asks { at, asks } => {
+                        let before = lanes[at].record.calls.len()
+                        take(mut h, mut lanes[at], asks.clone(), mut cat, stop)
+                        if lanes[at].record.calls.len() != before {
+                            if lanes[at].owner is .Some(by) { h.codemode_update(by.clone(), pi.nested.Record.updates(lanes[at].record.clone())) }
+                        }
+                    },
+                    .Modeled { at, slot, outcome, ms } => modeled(mut h, mut lanes[at], slot, outcome.clone(), ms),
+                    .Ended { at, report, ended: when } => {
+                        let closing = report.clone()
+                        let report = closed(mut h, lanes[at], move closing)
+                        finished(mut h, mut lanes[at], move report, when)
+                        ended += 1
+                    }
+                }
+            }
+            for n in 0..lanes.len() {
+                while lanes[n].modeling < MODELS && lanes[n].next_model < lanes[n].models.len() {
+                    let slot = lanes[n].next_model
+                    lanes[n].next_model += 1
+                    lanes[n].modeling += 1
+                    let call = lanes[n].models[slot].1.clone()
+                    let _ = queue.try_send(Work.Model { at: n, slot, call })
+                    tasks.push_linear(fork { work(queue, up, radio, stop) })
+                }
+            }
+            let now = ready(h, mut lanes, sequential_flies)
+            if now.len() > 0 {
+                moved = true
+                let calls: Vec<pi.tool.Call> = []
+                let limits: Vec<u64> = []
+                let owners: Vec<(u64, u64, Option<u64>, bool)> = []
+                for (n, w) in now {
+                    let limit = lanes[n].src.timeout_ms
+                    let spent = (std.sys.Clock.now() - lanes[n].began) / 1000000
+                    limits.push(if limit > spent { (limit - spent) * 1000000 } else if limit > 0 { 1 } else { 0 })
+                    calls.push(w.call.clone())
+                    owners.push((n, w.ask, w.place, w.sequential))
+                    if w.sequential { sequential_flies = true }
+                }
+                let round = h.begin_batch(calls, true, limits)
+                // Each script's jobs run on their own, so that none waits for another's.
+                for n in 0..lanes.len() {
+                    let jobs: Vec<pi.builtin.Job> = []
+                    for job in round.jobs { if owners[job.at].0 == n { jobs.push(job.clone()) } }
+                    if jobs.len() == 0 { continue }
+                    let _ = queue.try_send(Work.Jobs { jobs, base: round.base, live: round.live })
+                    tasks.push_linear(fork { work(queue, up, radio, stop) })
+                }
+                for (key, q) in round.requests {
+                    let _ = queue.try_send(Work.Http { q: q.clone(), key })
+                    tasks.push_linear(fork { work(queue, up, radio, stop) })
+                }
+                h.run_late(mut round)
+                let open: Vec<u64> = []
+                for i in 0..owners.len() { open.push(i) }
+                flying.push(Flying { round, owners, open })
+            }
+            h.land(0)
+            let still: Vec<Flying> = []
+            for f in flying {
+                // Each call ends as it lands, so that no script waits for another's.
+                let open: Vec<u64> = []
+                for i in f.open {
+                    if h.in_flight(f.round, i) { open.push(i); continue }
+                    moved = true
+                    let got = h.end_call(f.round, i)
+                    let (n, ask, place, sequential) = f.owners[i].clone()
+                    if sequential { sequential_flies = false }
+                    let call = f.round.calls[i]
+                    if place.is_some() {
+                        lanes[n].record.finish(place, got.failed, got.text, got.ms)
+                        lanes[n].record.usage.add(got.usage)
+                        if lanes[n].owner is .Some(by) { h.codemode_update(by.clone(), pi.nested.Record.updates(lanes[n].record.clone())) }
+                    }
+                    let answer = said(got, ask, call.name)
+                    answer.ms = got.ms
+                    lanes[n].answers.push(move answer)
+                    lanes[n].flying -= 1
+                }
+                if open.len() > 0 { still.push(Flying { round: f.round.clone(), owners: f.owners.clone(), open }) }
+            }
+            flying = move still
+            for n in 0..lanes.len() {
+                let l = lanes[n]
+                if !l.waiting || l.flying > 0 || l.queue.len() > 0 || l.modeling > 0 || l.next_model < l.models.len() { continue }
+                lanes[n].waiting = false
+                moved = true
+                let answers = std.mem.replace(mut lanes[n].answers, [])
+                let _ = downs[n].try_send(Down { answers, held: lanes[n].held.len() > 0 })
+            }
+            if moved || ended == lanes.len() { continue }
+            if flying.len() > 0 { h.land(pi.host.HOVER_NS) }
+            else if up.recv_timeout(pi.host.HOVER_NS) is .Ok(m) {
+                // Back in line: the loop above takes it.
+                let _ = up.try_send(m.clone())
+            }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    downs.drain_with { move c => std.sync.Channel.release(move c) }
+    std.sync.Channel.release(move up)
+    std.sync.Channel.release(move queue)
+}
+
+/// Runs the scripts of one reply side by side, each with the id of its call, and returns their results in order.
+/// Each sees `store()` as it was before the first of them; the writes of those that succeed are applied in order.
+/// `owners` has each call of the model, which ends as soon as its script does.
+pub fn run_all(mut h: pi.host.Host, scripts: Vec<(str, str)>, owners: Vec<pi.host.Owner>) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<pi.tool.Outcome> = []
+    let lanes: Vec<Lane> = []
+    let at: Vec<u64> = []
+    let store = h.store_json()
+    let cat = pi.discovery.Catalog {}
+    for n in 0..scripts.len() {
+        let (id, input) = scripts[n].clone()
+        out.push(pi.tool.bad("Tool did not run"))
+        let owner: Option<pi.host.Owner> = if n < owners.len() { .Some(owners[n].clone()) } else { .None }
+        let parsed = try parse(input)
+        let src = match parsed {
+            .Ok(s) => s.clone(),
+            .Err(e) => {
+                out[n] = pi.tool.bad(e.text)
+                if owner is .Some(by) { out[n] = h.finish(by.clone(), true, out[n].clone()) }
+                continue
+            }
+        }
+        let pending = h.connect_for(src.code)
+        cat = catalog(h)
+        at.push(n)
+        lanes.push(Lane { id: id.clone(), setup: Setup { store: store.clone(), pending }, src, owner })
+    }
+    if lanes.len() == 0 { return out }
+    let tools: Vec<Declared> = []
+    for t in cat.tools {
+        let declared = pi.declare.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() }
+        tools.push(Declared { name: t.name.clone(), about: pi.declare.sample(declared) })
+    }
+    let globals: Vec<Global> = []
+    for name in LOOKUPS.split(" ") { globals.push(Global { name: name.clone() }) }
+    for name in pi.codemode_models.NAMES.split(" ") { globals.push(Global { name: name.clone() }) }
+    for i in 0..lanes.len() {
+        lanes[i].setup.tools = tools.clone()
+        lanes[i].setup.globals = globals.clone()
+    }
+    run_lanes(mut h, mut lanes, mut cat)
+    for i in 0..lanes.len() {
+        if lanes[i].report is .Some(r) { if r.failure.kind.is_empty() { h.keep(r.writes) } }
+        out[at[i]] = lanes[i].outcome.clone()
+    }
+    out
+}
+
+/// One script. Calls it makes together also run together.
+pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let caller = h.caller.clone()
+    run_all(mut h, [(caller, input.clone())], [])[0].clone()
+}

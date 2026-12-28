@@ -1,0 +1,104 @@
+namespace pi.protocols
+
+// What pi-tui tells the terminal about the program: title, status (OSC 7501) and how long a lone Escape
+// may wait.
+
+/// Each run of control characters as a space: one in a title or status would end the sequence early.
+pub fn printable(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let run = false
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let control = d.c < 32 || (d.c >= 127 && d.c < 160)
+        if control && !run { out.push(" ") }
+        if !control { out.push(text[at..at + d.len]) }
+        run = control
+        at += d.len
+    }
+    out
+}
+
+pub fn title(text: str) -> str { "\x1b]0;${printable(text)}\x07" }
+
+/// Milliseconds a lone Escape waits for the rest of a sequence; slow links need longer.
+pub fn escape_timeout(configured: str, ssh: bool) -> u64 {
+    let n = std.num.parse_u64(configured) ?? 0
+    if n > 0 { n } else if ssh { 100 } else { 10 }
+}
+
+pub const QUERY: str = "\x1b]7501;?\x1b\\";
+const CLEAR: str = "\x1b]7501;state=clear\x1b\\";
+
+pub fn is_status_reply(sequence: str) -> bool {
+    if !sequence.starts_with("\x1b]7501;?") { return false }
+    let end: u64 = if sequence.ends_with("\x07") { 1 } else if sequence.ends_with("\x1b\\") { 2 } else { return false }
+    let body = sequence[8..sequence.len() - end].clone()
+    !body.contains("\x07") && !body.contains("\x1b")
+}
+
+/// `state` is idle, working, blocked, done, error or clear; `kind` counts only for blocked.
+pub struct Status { state: str, app: str = "", kind: str = "", message: str = "" }
+
+fn app_name(app: str) -> bool {
+    if app.is_empty() || app.len() > 32 { return false }
+    for i in 0..app.len() {
+        let c = app.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '.' || c == '+' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn status(s: Status) -> str {
+    let out = "\x1b]7501;state=${s.state}"
+    if app_name(s.app) { out.push(":app=${s.app}") }
+    if s.state == "blocked" && !s.kind.is_empty() { out.push(":kind=${s.kind}") }
+    let message = printable(s.message).trim()
+    if message.len() > 2048 { message = message[0..message.floor_char_boundary(2048)].clone() }
+    if !message.is_empty() { out.push(":msg=${std.enc.base64_str(message, std.enc.Base64.Standard)}") }
+    "$out\x1b\\"
+}
+
+/// Reports go only to a terminal that answered the query before its device attributes, or that
+/// `PI_PROGRAM_STATUS=1` names. Every method returns what to write; the
+/// device attributes query goes after what `start` returns.
+pub struct Reporter { supported: bool = false, pending: bool = false, owed: u64 = 0, latest: str = "" }
+
+fn Reporter.current(r: Reporter) -> str { if r.supported { r.latest.clone() } else { "" } }
+
+pub fn Reporter.start(mut r: Reporter, setting: str) -> str {
+    r.supported = setting == "1"
+    r.pending = setting != "1" && setting != "0"
+    if !r.pending { return r.current() }
+    r.owed += 1
+    QUERY.clone()
+}
+
+pub fn Reporter.set(mut r: Reporter, s: Status) -> str { r.send(status(s)) }
+
+/// Like `set`, for a report that is already a sequence.
+pub fn Reporter.send(mut r: Reporter, next: str) -> str {
+    if next == r.latest { return "" }
+    r.latest = next.clone()
+    r.current()
+}
+
+pub fn Reporter.answered(mut r: Reporter) -> str {
+    if !r.pending { return "" }
+    r.pending = false
+    r.supported = true
+    r.current()
+}
+
+/// Earlier device attribute replies belong to queries from before a restart.
+pub fn Reporter.attributes(mut r: Reporter) {
+    if r.owed > 0 { r.owed -= 1 }
+    if r.owed == 0 { r.pending = false }
+}
+
+pub fn Reporter.stop(mut r: Reporter) -> str {
+    let out = if r.supported && !r.latest.is_empty() { CLEAR.clone() } else { "" }
+    r.supported = false
+    r.pending = false
+    out
+}

@@ -1,0 +1,157 @@
+namespace pi.speed_tier
+
+// `/fast` and `/ultrafast`: OpenAI's paid speed tiers, chosen per provider and model.
+
+const FAST: str = "gpt-5.5 gpt-5.6-luna gpt-5.6-sol gpt-5.6-terra gpt-6-astra gpt-6-luna gpt-6-sol gpt-6.1-sol gpt-6.1-terra gpt-6.2-astra gpt-6.2-sol"
+const ULTRAFAST: str = "gpt-6.1-sol gpt-6.2-astra gpt-6.2-sol gpt-6-astra"
+
+pub struct Speed {
+    /// The only addresses that honor a tier.
+    codex: str = "https://chatgpt.com/backend-api",
+    openai: str = "https://api.openai.com/v1",
+    /// What was looked up, by `provider/model`: "fast", "ultrafast" or "".
+    tiers: Map<str, str> = Map.new<str, str>(),
+    /// Saved tiers whose account lookup failed; they are tried again with the next prompt.
+    unverified: Vec<str> = [],
+    session: str = "",
+}
+
+/// What decides about a tier: where pi-blood's files are, the model, and the account signed in with.
+pub struct Who {
+    dir: str,
+    model: pi.model.Model,
+    signed_in: bool = false,
+    /// The access token of a ChatGPT sign-in, "" when it cannot be had.
+    token: str = "",
+}
+
+pub fn key(m: pi.model.Model) -> str { if m.provider == "openai" || m.provider == "openai-codex" { "${m.provider}/${m.id}" } else { "" } }
+
+pub fn who(dir: str, model: pi.model.Model) -> Who needs { pi.World, std.tasks.Tasks } {
+    let signed_in = false
+    if !key(model).is_empty() { for (id, kind) in pi.login.list(dir) { if id == model.provider && kind == "oauth" { signed_in = true } } }
+    let token = ""
+    if signed_in && model.provider == "openai-codex" { if pi.login.token(dir, "openai-codex", "") is .Ok(got) { token = got.clone() } }
+    Who { dir: dir.clone(), model: model.clone(), signed_in, token }
+}
+
+fn wire(tier: str) -> str { if tier == "fast" { "priority" } else { "ultrafast" } }
+
+/// A new session looks everything up again.
+pub fn Speed.enter(mut s: Speed, session: str) {
+    if s.session == session { return }
+    s.session = session.clone()
+    s.tiers = Map.new<str, str>()
+    s.unverified.clear()
+}
+
+pub fn Speed.selected(s: Speed, m: pi.model.Model) -> str { s.tiers.get(key(m)) ?? "" }
+
+fn file(dir: str, key: str) -> str { "$dir/fast-mode/${std.enc.hex_32(std.crypto.sha256(key))}" }
+
+fn saved(dir: str, key: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(file(dir, key)) ?? return ""
+    let tier = text.trim()
+    if tier == "fast" || tier == "ultrafast" { tier.clone() } else { "" }
+}
+
+/// The `service_tier` values the account's model list gives this model, or why there are none.
+fn listed(s: Speed, w: Who, tier: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if w.token.is_empty() { return "unverified" }
+    let url = "${s.codex}/codex/models?client_version=0.166.0"
+    let req = try {
+        http.ClientRequest.get(url).with_header("authorization", "Bearer ${w.token}")?.with_header("chatgpt-account-id", pi.codex.account_id(w.token))?
+    } catch { _ => return "unverified" }
+    let timed = req.with_timeout(http.ClientTimeout { headers_ms: 5000, total_ms: 5000, idle_ms: 5000 })
+    let stream = try { http.HttpStream.open(timed, pi.mcp.policy(url))? } catch { _ => return "unverified" }
+    defer http.HttpStream.close(move stream)
+    if stream.status().to_u64() / 100 != 2 { return "unverified" }
+    let body = try { stream.read_all_text()? } catch { _ => return "unverified" }
+    let v = std.json.Value.parse(body) ?? return "unverified"
+    if v.get_view("models") is .None { return "unverified" }
+    for m in pi.schema.elements(v, "models") {
+        if pi.tool.text_at(m, "slug") != w.model.id { continue }
+        let tiers: Vec<str> = []
+        if m.get_view("service_tiers") is .Some(_) { for t in pi.schema.elements(m, "service_tiers") { tiers.push(pi.tool.text_at(t, "id")) } }
+        else if m.get_view("additional_speed_tiers") is .Some(_) { tiers = pi.tool.strings_at(m, "additional_speed_tiers") }
+        else { return "unverified" }
+        return if tiers.contains(wire(tier)) || tiers.contains(tier) { "" } else { "unsupported" }
+    }
+    "unsupported"
+}
+
+/// "" when the tier can be had, else "unsupported" or "unverified".
+fn issue(s: Speed, w: Who, tier: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let codex = w.model.provider == "openai-codex"
+    let base = if codex { s.codex.clone() } else { s.openai.clone() }
+    let at = w.model.base.clone()
+    if at.ends_with("/") { at = at[0..at.len() - 1].clone() }
+    if at != base { return "unsupported" }
+    if codex && w.signed_in { return listed(s, w, tier) }
+    let known = if tier == "fast" { FAST.clone() } else { ULTRAFAST.clone() }
+    if known.split(" ").contains(w.model.id) { "" } else { "unsupported" }
+}
+
+fn warning(why: str, key: str, tier: str) -> str {
+    if why == "unsupported" { "$tier: not supported for $key" } else { "Cannot verify $tier for $key; not enabled." }
+}
+
+/// Takes up the tier saved for the model, once. `retry` asks again after a failed lookup. Returns a warning or "".
+pub fn Speed.restore(mut s: Speed, w: Who, retry: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let k = key(w.model)
+    if k.is_empty() || s.tiers.contains(k) { return "" }
+    let failed_before = s.unverified.contains(k)
+    if failed_before && !retry { return "" }
+    let tier = saved(w.dir, k)
+    let why = if tier.is_empty() { "" } else { issue(s, w, tier) }
+    s.unverified.retain({ x => x != k })
+    if why == "unverified" { s.unverified.push(k.clone()) }
+    else { let _ = s.tiers.insert(k.clone(), if why.is_empty() { tier.clone() } else { "" }) }
+    if why.is_empty() || (why == "unverified" && failed_before) { "" } else { warning(why, k, tier) }
+}
+
+/// The `service_tier` of a request: "" for none. A tier the model's own parameters set wins.
+pub fn Speed.wanted(s: Speed, m: pi.model.Model) -> str {
+    let tier = s.selected(m)
+    if tier.is_empty() || m.sampling.contains("\"service_tier\"") { "" } else { wire(tier) }
+}
+
+fn write(dir: str, key: str, tier: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    if tier.is_empty() {
+        if !(std.sys.Fs.exists(file(dir, key)) ?? false) { return true }
+        return (try std.sys.Fs.remove(file(dir, key))) is .Ok(_)
+    }
+    if (try std.sys.Fs.make_dir_all("$dir/fast-mode")) is .Err(_) { return false }
+    (try std.sys.Fs.write(file(dir, key), std.bytes.of_str("$tier\n"))) is .Ok(_)
+}
+
+/// `/fast <arg>` or `/ultrafast <arg>`: what to say and in which color.
+pub fn Speed.command(mut s: Speed, w: Who, tier: str, arg: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let k = key(w.model)
+    let now = s.selected(w.model)
+    let on = std.text.lower(arg.trim())
+    if on != "on" && on != "off" { return (if now.is_empty() { "Fast and Ultrafast are off" } else { now.clone() }, "muted") }
+    if k.is_empty() { return ("Speed tiers require an OpenAI model", "warning") }
+    if on == "on" {
+        let why = issue(s, w, tier)
+        if !why.is_empty() {
+            if now == tier {
+                if why == "unverified" { let _ = s.tiers.remove(k); s.unverified.push(k.clone()) }
+                else { let _ = s.tiers.insert(k.clone(), "") }
+            }
+            return (warning(why, k, tier), "warning")
+        }
+    }
+    let chosen = if on == "on" { tier.clone() } else if now.is_empty() { saved(w.dir, k) } else { now.clone() }
+    let next = now.clone()
+    let kept = true
+    // Turning one tier off leaves the other alone.
+    if on == "on" || chosen.is_empty() || chosen == tier {
+        next = if on == "on" { tier.clone() } else { "" }
+        let _ = s.tiers.insert(k.clone(), next.clone())
+        s.unverified.retain({ x => x != k })
+        kept = write(w.dir, k, next)
+    }
+    if !kept { return ("Speed setting changed for this session but could not be saved", "warning") }
+    (if next.is_empty() { "$tier mode off" } else { next.clone() }, "muted")
+}

@@ -1,0 +1,58 @@
+namespace pi.refresh_apart
+
+// A token refresh in a process of its own. A provider spends the old refresh token when it answers, so a refresh
+// must not be cut off; this way the run that needs it can stop waiting.
+
+/// The program to run for it, "" to refresh in the caller. A test names a stand-in.
+pub fn program() -> str needs { pi.World } {
+    if std.sys.Env.var("PI_REFRESH_PROGRAM") is .Some(p) { return p.clone() }
+    let own = std.sys.Process.self_path() ?? ""
+    if own.contains(".blood-tmp-") { "" } else { own }
+}
+
+/// Names a rejected token on a command line without showing it.
+pub fn mark(token: str) -> str { std.enc.base64_str(std.crypto.sha256(token), std.enc.Base64.UrlNoPad) }
+
+/// Past the token endpoint's and the lock's own limits.
+const WAIT_NS: u64 = 75000000000;
+
+/// The same refresh for a provider that only an extension has: the extensions are loaded to reach it.
+pub fn extension(dir: str, id: str) -> u8 needs { pi.World, std.tasks.Tasks } {
+    let cwd = match pi.working_dir() { .Ok(path) => path.clone(), .Err(why) => { std.sys.Stdio.eprintln(why); return 1 } }
+    let home = std.sys.Env.var("HOME") ?? cwd
+    let host = pi.host.Host.new(cwd, home, dir)
+    host.trusted = pi.trust.decide(dir, cwd, home, .None, pi.settings.Settings.load(dir).default_trust()) ?? false
+    for p in (std.sys.Env.var("PI_REFRESH_EXTENSIONS") ?? "").split("\n") { if !p.is_empty() { host.extra_extensions.push(p.clone()) } }
+    let a = pi.agent.Agent.new(move host, pi.model.Registry.offline(dir), pi.model.none(), "off", pi.session.Session.new("", cwd, "", ""))
+    defer a.close()
+    a.wanted.offline = true
+    a.mcp = false
+    a.defer_start = true
+    a.reload()
+    a.extension_actions()
+    let why = a.extension_auth_here(id)
+    if why.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+/// Starts `program auth refresh id` and waits for it or for `halt`. Returns "" or what went wrong.
+pub fn renew(program: str, dir: str, id: str, rejected: str, halt: std.tasks.CancelToken, cwd: str = "", extensions: str = "") -> str needs { pi.World, std.tasks.Tasks } {
+    let done = "$dir/refresh-${pi.random_hex(8)}"
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "( PI_REFRESH_EXTENSIONS=\"$$5\" PI_BLOOD_DIR=\"$$1\" \"$$0\" auth refresh \"$$2\" \"$$4\" >/dev/null 2>\"$$3.tmp\"; mv \"$$3.tmp\" \"$$3\"; sleep 100; rm -f \"$$3\" ) >/dev/null 2>&1 </dev/null &", program.clone(), dir.clone(), id.clone(), done.clone(), if rejected.is_empty() { "" } else { mark(rejected) }, extensions.clone()]
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 10000000000
+    let _ = try std.sys.run_bytes(cmd, 1000)
+    let deadline = std.sys.Clock.now() + WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        if halt.is_cancelled() { return "Request was aborted" }
+        let said: Option<str> = try { std.sys.Fs.read_text(done)? }
+        if said is .Some(text) {
+            let _ = try std.sys.Fs.remove(done)
+            return pi.ansi.clean(text.trim())
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "no answer from the sign-in refresh"
+}

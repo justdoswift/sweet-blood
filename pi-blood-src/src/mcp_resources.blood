@@ -1,0 +1,139 @@
+namespace pi.host
+
+// The resource tools Codex and opencode use: `list_mcp_resources`, `list_mcp_resource_templates`
+// and `read_mcp_resource`. Listings are JSON; with a `server`, one page is listed and `cursor`
+// continues it, without, every page of every server. MCP App interfaces (`ui://` URIs and
+// `profile=mcp-app` HTML) are left out, and so are icons.
+
+const LIST_PARAMETERS: str = r#"{"type":"object","properties":{"server":{"type":"string","description":"MCP server name. Omit to list every server with resources."},"cursor":{"type":"string","description":"Opaque cursor from a previous call with the same server; omit for the first page."}},"additionalProperties":false}"#;
+const READ_PARAMETERS: str = r#"{"type":"object","properties":{"server":{"type":"string","description":"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources."},"uri":{"type":"string","description":"Resource URI to read. Must be one of the URIs returned by list_mcp_resources."}},"required":["server","uri"],"additionalProperties":false}"#;
+const LIST_OUTPUT: str = r#"{"type":"object","properties":{"server":{"type":"string"},"resources":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"},"size":{"type":"number"}},"required":["server","uri","name"]}},"nextCursor":{"type":"string"},"errors":{"type":"array","description":"Servers that could not be listed","items":{"type":"object","properties":{"server":{"type":"string"},"error":{"type":"string"}},"required":["server","error"]}}},"required":["resources"]}"#;
+const TEMPLATES_OUTPUT: str = r#"{"type":"object","properties":{"server":{"type":"string"},"resourceTemplates":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uriTemplate":{"type":"string","description":"RFC 6570 URI template"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"}},"required":["server","uriTemplate","name"]}},"nextCursor":{"type":"string"},"errors":{"type":"array","description":"Servers that could not be listed","items":{"type":"object","properties":{"server":{"type":"string"},"error":{"type":"string"}},"required":["server","error"]}}},"required":["resourceTemplates"]}"#;
+const READ_OUTPUT: str = r#"{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"contents":{"type":"array","items":{"anyOf":[{"type":"object","properties":{"uri":{"type":"string"},"mimeType":{"type":"string"},"text":{"type":"string"}},"required":["uri","text"]},{"type":"object","properties":{"uri":{"type":"string"},"mimeType":{"type":"string"},"blob":{"type":"string","description":"base64"}},"required":["uri","blob"]}]}}},"required":["server","uri","contents"]}"#;
+
+fn resource_tool(name: str, about: str, schema: str, output: str, reach: pi.tool.Reach) -> pi.tool.Def {
+    pi.tool.Def { name: name.clone(), about: about.clone(), schema: schema.clone(), output: output.clone(), reach, runner: pi.tool.Runner.Meta, annotations: "{\"readOnlyHint\":true}" }
+}
+
+pub fn resource_tools(reach: pi.tool.Reach) -> Vec<pi.tool.Def> {
+    [
+        resource_tool("list_mcp_resources", "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible.", LIST_PARAMETERS, LIST_OUTPUT, reach),
+        resource_tool("list_mcp_resource_templates", "Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to share data that takes parameters and provides context to language models, such as files, database schemas, or application-specific information. Prefer resource templates over web search when possible.", LIST_PARAMETERS, TEMPLATES_OUTPUT, reach),
+        resource_tool("read_mcp_resource", "Read a specific resource from an MCP server given the server name and resource URI.", READ_PARAMETERS, READ_OUTPUT, reach),
+    ]
+}
+
+/// The resource tools are reached like the most exposed of the servers they reach.
+pub fn resource_reach(servers: Vec<pi.mcp.Config>) -> pi.tool.Reach {
+    for reach in [pi.tool.Reach.Direct, pi.tool.Reach.Codemode, pi.tool.Reach.Deferred] {
+        for c in servers {
+            if !c.enabled { continue }
+            if c.reach == reach { return reach }
+            for (_, r) in c.tool_reach { if r == reach { return reach } }
+        }
+    }
+    pi.tool.Reach.Hidden
+}
+
+fn argument(v: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(x) = v.get_view(key) else { return .Ok("") }
+    if x.is_null() { return .Ok("") }
+    let text = x.as_str() ?? return .Err("$key must be a string")
+    .Ok(text.trim().clone())
+}
+
+fn is_app(item: std.json.Value) -> bool {
+    let uri = pi.tool.text_at(item, "uri")
+    if uri.is_empty() { uri = pi.tool.text_at(item, "uriTemplate") }
+    if uri.starts_with("ui://") { return true }
+    let mime = std.text.replace(std.text.replace(std.text.lower(pi.tool.text_at(item, "mimeType")), " ", ""), "\"", "")
+    mime.contains(";profile=mcp-app")
+}
+
+/// A listed resource or template without `_meta` and icons, tagged with its server.
+fn tagged(server: str, item: std.json.Value) -> str {
+    let out: Vec<str> = ["\"server\":${pi.tool.quoted(server)}"]
+    if item is .Object { keys, values } {
+        for i in 0..values.len() {
+            if keys[i] != "_meta" && keys[i] != "icons" && keys[i] != "server" { out.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") }
+        }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+fn reply(payload: str) -> pi.tool.Outcome needs { pi.Crew } {
+    let o = pi.tool.ok(pi.mcp.limit_text(payload, { (d: [u8], e: str) -> pi.mcp.Saved => pi.mcp.save_file(d, e) }))
+    o.structured = payload.clone()
+    o
+}
+
+/// The connected servers that offer resources, by name.
+fn Host.sharing(h: Host) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..h.servers.len_linear() {
+        if h.servers[i].state == pi.mcp.State.Ready && h.servers[i].resources { out.push((h.servers[i].config.name.clone(), i)) }
+    }
+    out.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+    out
+}
+
+fn Host.holder(h: Host, name: str) -> Result<u64, str> {
+    let names: Vec<str> = []
+    for (n, i) in h.sharing() {
+        if n == name { return .Ok(i) }
+        names.push(n.clone())
+    }
+    let more = if names.len() == 0 { "" } else { ". Servers with resources: ${std.text.join(names, ", ")}" }
+    .Err("MCP server \"$name\" has no resources$more")
+}
+
+/// One page, or every page, of one server's listing. Servers without the templates method have none.
+fn Host.entries(mut h: Host, i: u64, method: str, key: str, cursor: str, all: bool) -> (Vec<str>, str) needs { pi.World, std.tasks.Tasks } fails { pi.mcp.Failure } {
+    let name = h.servers[i].config.name.clone()
+    let out: Vec<str> = []
+    let next = ""
+    let listed = try {
+        if all {
+            for item in h.servers[i].list(method, key)? { if !is_app(item) { out.push(tagged(name, item)) } }
+        } else {
+            let page = h.servers[i].page(method, key, cursor)?
+            next = page.next.clone()
+            for item in page.items { if !is_app(item) { out.push(tagged(name, item)) } }
+        }
+    }
+    if listed is .Err(e) { if !(e.code == -32601 && key == "resourceTemplates") { fail e.clone() } }
+    (out, next)
+}
+
+fn Host.list_resources(mut h: Host, method: str, key: str, v: std.json.Value) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let server = match argument(v, "server") { .Ok(s) => s.clone(), .Err(e) => return pi.tool.bad(e) }
+    let cursor = match argument(v, "cursor") { .Ok(s) => s.clone(), .Err(e) => return pi.tool.bad(e) }
+    if !server.is_empty() {
+        let i = match h.holder(server) { .Ok(i) => i, .Err(e) => return pi.tool.bad(e) }
+        let (items, next) = try { h.entries(i, method, key, cursor, false)? } catch { e => return pi.tool.bad(e.text) }
+        let tail = if next.is_empty() { "" } else { ",\"nextCursor\":${pi.tool.quoted(next)}" }
+        return reply("{\"server\":${pi.tool.quoted(server)},\"$key\":[${std.text.join(items, ",")}]$tail}")
+    }
+    if !cursor.is_empty() { return pi.tool.bad("cursor can only be used when a server is specified") }
+    let items: Vec<str> = []
+    let errors: Vec<str> = []
+    for (name, i) in h.sharing() {
+        let listed = try h.entries(i, method, key, "", true)
+        match listed {
+            .Ok(found) => for item in found.0 { items.push(item.clone()) },
+            .Err(e) => errors.push("{\"server\":${pi.tool.quoted(name)},\"error\":${pi.tool.quoted(e.text)}}"),
+        }
+    }
+    let tail = if errors.len() == 0 { "" } else { ",\"errors\":[${std.text.join(errors, ",")}]" }
+    reply("{\"$key\":[${std.text.join(items, ",")}]$tail}")
+}
+
+fn Host.read_resource(mut h: Host, v: std.json.Value) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let server = match argument(v, "server") { .Ok(s) => s.clone(), .Err(e) => return pi.tool.bad(e) }
+    let uri = match argument(v, "uri") { .Ok(s) => s.clone(), .Err(e) => return pi.tool.bad(e) }
+    if server.is_empty() { return pi.tool.bad("server must be provided") }
+    if uri.is_empty() { return pi.tool.bad("uri must be provided") }
+    let i = match h.holder(server) { .Ok(i) => i, .Err(e) => return pi.tool.bad(e) }
+    let r = try { h.servers[i].read(uri)? } catch { e => return pi.tool.bad(e.text) }
+    pi.mcp.contents_outcome(server, uri, r)
+}

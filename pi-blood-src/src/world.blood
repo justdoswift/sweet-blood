@@ -1,0 +1,63 @@
+namespace pi
+
+/// What tasks running beside the main one may touch.
+pub bundle Crew = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.os.Libc, pi.tools.Posix, pi.terminal.Modifiers, pi.terminal.Environment, pi.segment.Segmenter }
+
+/// Everything the program may touch; `main` provides it once.
+pub bundle World = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, pi.roots.Kept, pi.proxy.Table, pi.proxy.Lookup, pi.proxy.Net, pi.proxy.Setter, http.tls.Live, pi.user_agent.Tls, pi.user_agent.Net, pi.js.Sys, pi.tools.Posix, std.os.ExitCleanup, pi.terminal.Modifiers, pi.terminal.Environment, pi.segment.Segmenter }
+
+pub fn now_ms() -> u64 needs { Crew } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+pub fn stamp() -> str needs { Crew } {
+    let ms = now_ms()
+    let base = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000 * 1000000000).to_i64() })
+    let part = "${1000 + ms % 1000}"
+    "${base[0..19]}.${part[1..4]}Z"
+}
+
+pub fn random_hex(bytes: u64) -> str needs { Crew } {
+    let raw = std.sys.Random.bytes(bytes) ?? { std.sys.Stdio.eprintln("pi: no random source"); [] }
+    std.enc.hex_str(raw)
+}
+
+/// Saves `data` where the model can read it, and returns the path, or "" when that fails.
+pub fn spill(data: [u8], suffix: str) -> str needs { Crew } {
+    let path = "/tmp/pi-${random_hex(8)}$suffix"
+    try { write_private(path, data)?; path } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Writes a new file only its owner can read.
+pub fn write_private(path: str, data: [u8]) needs { Crew } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Lets only its owner into the folder at `path`, when there is one.
+pub fn close_folder(path: str) needs { Crew } {
+    let got: Option<std.os.Fd> = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? }
+    let fd = got ?? return
+    let _ = try std.os.fchmod(fd.borrow().raw_fd(), 448u32)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Replaces the file at `path`, whole or not at all, with one only its owner can read.
+pub fn replace_private(path: str, data: [u8]) needs { Crew } fails { std.sys.IoError } {
+    let part = "$path.${random_hex(4)}"
+    let done = try { write_private(part, data)?; std.sys.Fs.rename(part, path)? }
+    if done is .Err(e) { let _ = try std.sys.Fs.remove(part); fail e.clone() }
+}
+
+/// Runs `command` in a shell and returns its trimmed output, for `!command` values in configuration.
+/// `pi.config_value.resolve`, with "" for a value that cannot be had.
+pub fn resolve_value(raw: str) -> str needs { World, std.tasks.Tasks } { pi.config_value.resolve(raw, []) ?? "" }
+
+test "values resolve" {
+    provide { World } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert resolve_value("a $${HOME}/b $${") == "a $home/b $${"
+        assert resolve_value("!echo hi") == "hi"
+        assert stamp().len() == 24
+        assert random_hex(4).len() == 8
+    }
+}

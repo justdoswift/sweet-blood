@@ -1,0 +1,182 @@
+namespace pi.ext
+
+// What extensions do while a reply streams. The transport loops cannot reach `pi.World`, so this needs only
+// what a task may share. Whatever a handler asks of the host waits, and is served when the response has ended.
+const FRAME_NS: u64 = 16000000;
+
+pub struct Stream {
+    /// Events not handed over yet: name and payload. They wait while a handler's promise is open.
+    held: Vec<(str, str)> = [],
+    open: u64 = 0,
+    asked: Vec<(u64, str, str)> = [],
+    updates: bool = false,
+    raw: bool = false,
+    responses: bool = false,
+    /// Responses already told of, which go back onto the reply.
+    heard: Vec<(u16, Vec<(str, str)>)> = [],
+    /// Width of the Markdown the screen shows; 0 when no transformer runs on it.
+    width: u64 = 0,
+    draws: bool = false,
+    frame_at: u64 = 0,
+    text: str = "",
+    /// The arguments last drawn, by block.
+    drawn: Vec<(u64, str)> = [],
+}
+
+/// Gets ready for one reply. False when nothing listens.
+pub fn pi.host.Host.stream_begin(mut h: pi.host.Host, width: u64) -> bool needs { pi.World, std.tasks.Tasks } {
+    h.ext.stream = Stream {}
+    let .Some(handle) = h.ext.vm else { return false }
+    if h.ext.depth > 0 { return false }
+    let shown = h.columns > 0 && h.screen.len() > 0
+    h.ext.stream = Stream {
+        updates: h.ext.hears("message_update"), raw: h.ext.hears("provider_stream_event"),
+        responses: h.ext.hears("after_provider_response"),
+        width: if shown && h.ext.markdown > 0 { width } else { 0 }, draws: shown && h.ext.draws,
+    }
+    let any = h.ext.stream.updates || h.ext.stream.raw || h.ext.stream.responses || h.ext.stream.width > 0 || h.ext.stream.draws
+    if any {
+        handle.vm.deadline(SLICE_MS)
+        update(mut h, handle.vm)
+    }
+    any
+}
+
+/// One chunk of the response: `r` is the partial reply and `updates` holds the lines written for it.
+/// `now` is the monotonic clock, which paces what the screen shows.
+pub fn pi.host.Host.stream_step(mut h: pi.host.Host, mut r: pi.message.Reply, updates: std.sync.Channel<str>, now: u64) needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    h.collect(mut r, updates)
+    let .Some(handle) = h.ext.vm else { return }
+    h.advance(handle.vm)
+    if now >= h.ext.stream.frame_at && h.paint(handle.vm, r) { h.ext.stream.frame_at = now + FRAME_NS }
+}
+
+fn pi.host.Host.collect(mut h: pi.host.Host, mut r: pi.message.Reply, updates: std.sync.Channel<str>) {
+    if h.ext.stream.responses {
+        for (status, headers) in std.mem.replace(mut r.responses, []) {
+            h.ext.stream.held.push(("after_provider_response", response_event(status, headers)))
+            h.ext.stream.heard.push((status, headers.clone()))
+        }
+    }
+    if h.ext.stream.raw {
+        for data in std.mem.replace(mut r.raw, []) {
+            if (try std.json.Value.parse(data)) is .Ok(_) { h.ext.stream.held.push(("provider_stream_event", "{\"type\":\"provider_stream_event\",\"provider\":${pi.tool.quoted(r.provider)},\"api\":${pi.tool.quoted(r.api)},\"model\":${pi.tool.quoted(r.model)},\"data\":$data}")) }
+        }
+    }
+    let said = ""
+    while updates.try_recv() is .Ok(line) {
+        if !line.starts_with("{\"type\":\"message_update\"") { continue }
+        // Complete arguments are drawn at once: no later piece may come to draw them.
+        if line.contains("\"assistantMessageEvent\":{\"type\":\"toolcall_end\"") { h.ext.stream.frame_at = 0 }
+        if said.is_empty() {
+            let out = std.bytes.Bytes.new()
+            pi.message.Message.Assistant { reply: r.clone() }.put(mut out)
+            said = out.to_str() ?? "{}"
+        }
+        h.ext.stream.held.push(("message_update", "${line[0..line.len() - 1]},\"message\":$said}"))
+    }
+}
+
+fn response_event(status: u16, headers: Vec<(str, str)>) -> str {
+    let shown: Vec<str> = []
+    for (name, value) in headers { shown.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+    "{\"type\":\"after_provider_response\",\"status\":$status,\"headers\":{${std.text.join(shown, ",")}}}"
+}
+
+/// Sends one call to the VM and takes in what it did.
+fn pi.host.Host.send(mut h: pi.host.Host, vm: pi.js.Vm, text: str, id: u64) needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
+    vm.deadline(SLICE_MS)
+    if (try vm.recv(text)) is .Err(e) { h.ext.done.push((id, false, e.text.clone(), std.sys.Clock.now())) }
+    let asked = std.mem.replace(mut h.ext.stream.asked, [])
+    let _ = take_in(mut h, vm, mut asked)
+    h.ext.stream.asked = move asked
+}
+
+fn pi.host.Host.answered(mut h: pi.host.Host, id: u64) -> Option<(bool, str)> {
+    let k = h.ext.done.find_index({ d => d.0 == id }) ?? return .None
+    let (_, ok, text, _) = h.ext.done.remove(k) ?? return .None
+    .Some((ok, text))
+}
+
+/// Hands held events over one at a time, as upstream awaits each handler.
+fn pi.host.Host.advance(mut h: pi.host.Host, vm: pi.js.Vm) needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    if h.ext.stream.open != 0 {
+        for timer in expired(mut h) { h.send(vm, "[\"tick\",0,$timer]", h.ext.stream.open) }
+    }
+    loop {
+        if h.ext.stream.open != 0 {
+            let (ok, text) = h.answered(h.ext.stream.open) ?? return
+            if !ok { h.ext.notices.push(text) }
+            h.ext.stream.open = 0
+        }
+        let (name, payload) = h.ext.stream.held.remove(0) ?? return
+        let id = h.ext.next
+        h.ext.next += 1
+        h.ext.stream.open = id
+        h.send(vm, "[\"event\",$id,${pi.tool.quoted(name)},$payload]", id)
+    }
+}
+
+/// A renderer or transformer, which the screen cannot wait for: "" when it answers later.
+fn pi.host.Host.at_once(mut h: pi.host.Host, vm: pi.js.Vm, kind: str, name: str, payload: str) -> str needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    let id = h.ext.next
+    h.ext.next += 1
+    h.send(vm, "[\"$kind\",$id,${pi.tool.quoted(name)},$payload]", id)
+    let (ok, text) = h.answered(id) ?? return ""
+    if !ok { h.ext.notices.push("$name: $text"); return "" }
+    let v = std.json.Value.parse(text) ?? return ""
+    v.as_str() ?? ""
+}
+
+/// Shows the growing block as transformers and call renderers want it. False when there was nothing new.
+fn pi.host.Host.paint(mut h: pi.host.Host, vm: pi.js.Vm, r: pi.message.Reply) -> bool needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    if h.ext.stream.width == 0 && !h.ext.stream.draws || r.blocks.len() == 0 { return false }
+    let at = r.blocks.len() - 1
+    match r.blocks[at].clone() {
+        .Text { text } => h.paint_text(vm, "assistant", text),
+        .Thinking { text, .. } => h.paint_text(vm, "assistant-thinking", text),
+        .Call { id, name, args } => h.paint_call(vm, at, id, name, args),
+    }
+}
+
+fn pi.host.Host.paint_call(mut h: pi.host.Host, vm: pi.js.Vm, at: u64, id: str, name: str, args: str) -> bool needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    if !h.ext.stream.draws { return false }
+    let read = pi.stream_json.Arguments {}
+    read.add(args)
+    let value = read.shown.clone()
+    if h.ext.stream.drawn.any({ d => d.0 == at && d.1 == value }) { return false }
+    h.ext.stream.drawn.retain({ d => d.0 != at })
+    h.ext.stream.drawn.push((at, value.clone()))
+    let shown = h.at_once(vm, "draw", "call", "{\"name\":${pi.tool.quoted(name)},\"value\":$value,\"expanded\":false,\"id\":${pi.tool.quoted(id)}}")
+    if !shown.is_empty() { h.screen[0].emit("{\"type\":\"call_drawn\",\"contentIndex\":$at,\"drawn\":${pi.tool.quoted(shown)}}") }
+    // A call without arguments yet does not start a frame: the first of them would have to wait for the next piece.
+    value != "{}"
+}
+
+fn pi.host.Host.paint_text(mut h: pi.host.Host, vm: pi.js.Vm, kind: str, text: str) -> bool needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    if h.ext.stream.width == 0 || text.trim().is_empty() || h.ext.stream.text == text { return false }
+    h.ext.stream.text = text.clone()
+    let shown = h.at_once(vm, "markdown", kind, "{\"text\":${pi.tool.quoted(text)},\"width\":${h.ext.stream.width},\"streaming\":true}")
+    if !shown.is_empty() { h.screen[0].emit("{\"type\":\"markdown_partial\",\"kind\":\"$kind\",\"text\":${pi.tool.quoted(shown)}}") }
+    true
+}
+
+/// The response ended: serves what handlers asked for meanwhile, and hands over what is left.
+pub fn pi.host.Host.stream_end(mut h: pi.host.Host, mut r: pi.message.Reply, updates: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    h.collect(mut r, updates)
+    if h.ext.vm is .Some(handle) && (h.ext.stream.open != 0 || h.ext.stream.asked.len() > 0) {
+        let ids: Vec<u64> = []
+        if h.ext.stream.open != 0 { ids.push(h.ext.stream.open) }
+        h.ext.depth += 1
+        handle.vm.deadline(SLICE_MS)
+        for d in drive(mut h, handle.vm, ids) { if !d.ok { h.ext.notices.push(d.text.clone()) } }
+        h.ext.depth -= 1
+        h.ext.stream.open = 0
+    }
+    for (name, payload) in std.mem.replace(mut h.ext.stream.held, []) { let _ = h.emit(name, payload) }
+    let responses = std.mem.replace(mut h.ext.stream.heard, [])
+    for x in std.mem.replace(mut r.responses, []) { responses.push(x.clone()) }
+    r.responses = move responses
+    h.ext.stream = Stream {}
+}

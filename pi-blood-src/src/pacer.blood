@@ -1,0 +1,36 @@
+namespace pi.pacer
+
+// When the next frame may be drawn. Input draws at once, a view change at the shortest interval, and frames
+// whose content changed wait twice the median cost of the last five, so that a long conversation takes at most
+// about half a core. The median ignores one slow frame.
+
+pub const MIN_MS: u64 = 16;
+const MAX_MS: u64 = 100;
+
+/// Why a frame is wanted.
+@derive(Copy)
+pub enum Why { Input, View, Content }
+
+pub struct Pacer { costs: Vec<u64> = [], at: u64 = 0, last: u64 = 0 }
+
+/// A frame began at `start` and took `cost` ms. A frame of a view change alone says nothing about content.
+pub fn Pacer.drew(mut p: Pacer, start: u64, cost: u64, why: Why) {
+    p.last = start
+    if why is .View { return }
+    if p.costs.len() < 5 { p.costs.push(cost) } else { p.costs[p.at] = cost }
+    p.at = (p.at + 1) % 5
+}
+
+pub fn Pacer.interval(p: Pacer, why: Why) -> u64 {
+    if !(why is .Content) || p.costs.len() == 0 { return MIN_MS }
+    let sorted = p.costs.clone()
+    sorted.sort()
+    std.num.min<u64>(MAX_MS, std.num.max<u64>(MIN_MS, 2 * sorted[sorted.len() / 2]))
+}
+
+/// Milliseconds from `now` until the frame is due.
+pub fn Pacer.wait(p: Pacer, why: Why, now: u64) -> u64 {
+    if why is .Input { return 0 }
+    let due = p.last + p.interval(why)
+    if due > now { due - now } else { 0 }
+}

@@ -1,0 +1,400 @@
+namespace pi.models_config
+
+const LEVELS: str = "off minimal low medium high xhigh max";
+
+fn kind(v: std.json.Value) -> str {
+    let text = v.encode()
+    if text.starts_with("\"") { "string" } else if text.starts_with("{") { "object" } else if text.starts_with("[") { "array" }
+    else if text == "true" || text == "false" { "boolean" } else if text == "null" { "null" } else { "number" }
+}
+
+fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..values.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    out
+}
+
+fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let x = v.get_view(key) ?? return .None
+    .Some(x.to_owned())
+}
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(if text.is_empty() { "{}" } else { text }) ?? std.json.Value.Null }
+
+// ---- configured values ----
+
+pub struct Part { env: bool, text: str }
+
+fn name_length(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > from && c >= '0' && c <= '9')) { break }
+        i += 1
+    }
+    i - from
+}
+
+/// `$$NAME` and `$${NAME}` are variables, `$$$$` and `$$!` are a literal `$$` and `!`, all else is literal.
+pub fn template(raw: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let text = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let dollar = raw.find_from("$$", i) ?? raw.len()
+        text.push(raw[i..dollar])
+        if dollar == raw.len() { break }
+        let next = dollar + 1
+        let c = if next < raw.len() { raw.byte(next) } else { 0 }
+        let name = ""
+        if c == '$' || c == '!' {
+            text.push(raw[next..next + 1])
+            i = next + 1
+        } else if c == '{' && (raw.find_from("}", next) ?? 0) > 0 {
+            let end = raw.find_from("}", next) ?? 0
+            let inner = raw[next + 1..end].clone()
+            if inner.len() > 0 && name_length(inner, 0) == inner.len() { name = inner } else { text.push(raw[dollar..end + 1]) }
+            i = end + 1
+        } else {
+            let n = name_length(raw, next)
+            if n > 0 { name = raw[next..next + n].clone() } else { text.push("$$") }
+            i = next + n
+        }
+        if !name.is_empty() {
+            if !text.is_empty() { out.push(Part { env: false, text: text.clone() }); text = "" }
+            out.push(Part { env: true, text: name })
+        }
+    }
+    if !text.is_empty() { out.push(Part { env: false, text }) }
+    out
+}
+
+/// The variables a value reads; a command reads none.
+pub fn env_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.starts_with("!") { return out }
+    for p in template(raw) { if p.env && !out.contains(p.text) { out.push(p.text.clone()) } }
+    out
+}
+
+fn env_value(name: str, own: std.json.Value) -> str needs { std.sys.Env } {
+    let set = pi.tool.text_at(own, name)
+    if !set.is_empty() { set } else { std.sys.Env.var(name) ?? "" }
+}
+
+/// [[pi.config_value.resolve]] with a credential's `env` object (`own`) set before the process's.
+pub fn value(raw: str, own: std.json.Value) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    let scoped: Vec<(str, str)> = []
+    for (name, v) in members(own) { scoped.push((name.clone(), v.as_str() ?? "")) }
+    pi.config_value.resolve(raw, scoped)
+}
+
+/// Whether a value would resolve, without running its command.
+pub fn configured(raw: str, own: std.json.Value) -> bool needs { std.sys.Env } {
+    for name in env_names(raw) { if env_value(name, own).is_empty() { return false } }
+    !raw.is_empty()
+}
+
+// ---- reading the file ----
+
+/// JSON with `//` comments and trailing commas.
+pub fn strip(text: str) -> str {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < text.len() { out.push_byte(text.byte(i + 1)); i += 1 }
+            else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true; out.push_byte(c) }
+        else if c == '/' && i + 1 < text.len() && text.byte(i + 1) == '/' {
+            while i + 1 < text.len() && text.byte(i + 1) != '\n' { i += 1 }
+        } else if c == ',' && closes_after(text, i + 1) {}
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn closes_after(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '}' || c == ']' { return true }
+        if c == '/' && i + 1 < text.len() && text.byte(i + 1) == '/' { while i < text.len() && text.byte(i) != '\n' { i += 1 } }
+        else if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return false }
+        i += 1
+    }
+    false
+}
+
+fn need(mut errors: Vec<str>, v: std.json.Value, path: str, key: str, want: str) {
+    let .Some(x) = member(v, key) else { return }
+    if kind(x) != want { errors.push("  - $path.$key: must be $want") }
+    else if want == "string" && (x.as_str() ?? "").is_empty() { errors.push("  - $path.$key: must not be empty") }
+    else if want == "number" && (x.as_f64() ?? 0.0) <= 0.0 { errors.push("  - $path.$key: must be > 0") }
+}
+
+/// Compatibility switches are booleans; anything else in `compat` belongs to the provider.
+fn check_compat(mut errors: Vec<str>, x: std.json.Value, path: str) {
+    let .Some(compat) = member(x, "compat") else { return }
+    if kind(compat) != "object" { return }
+    for (name, v) in members(compat) {
+        if (name.starts_with("supports") || name.starts_with("requires")) && kind(v) != "boolean" { errors.push("  - $path.compat.$name: must be boolean") }
+    }
+}
+
+fn check_model(mut errors: Vec<str>, x: std.json.Value, path: str, entry: bool) {
+    if kind(x) != "object" { errors.push("  - $path: must be object"); return }
+    if entry {
+        if member(x, "id") is .None { errors.push("  - $path.id: must have required properties id") }
+        need(mut errors, x, path, "id", "string")
+        need(mut errors, x, path, "api", "string")
+        need(mut errors, x, path, "baseUrl", "string")
+        let type_of = pi.tool.text_at(x, "type")
+        if member(x, "type") is .Some(_) && type_of != "chat" && type_of != "image" && type_of != "classifier" {
+            errors.push("  - $path.type: must be \"chat\", \"image\" or \"classifier\"")
+        }
+        if type_of == "classifier" && member(x, "contextWindow") is .None { errors.push("  - $path.contextWindow: must have required properties contextWindow") }
+    }
+    need(mut errors, x, path, "name", "string")
+    need(mut errors, x, path, "reasoning", "boolean")
+    need(mut errors, x, path, "input", "array")
+    need(mut errors, x, path, "cost", "object")
+    need(mut errors, x, path, "headers", "object")
+    need(mut errors, x, path, "compat", "object")
+    check_compat(mut errors, x, path)
+    need(mut errors, x, path, "thinkingLevelMap", "object")
+    need(mut errors, x, path, "contextWindow", "number")
+    need(mut errors, x, path, "maxTokens", "number")
+}
+
+fn check(v: std.json.Value) -> Vec<str> {
+    let errors: Vec<str> = []
+    need(mut errors, v, "", "$$schema", "string")
+    let .Some(providers) = member(v, "providers") else { errors.push("  - providers: must have required properties providers"); return errors }
+    if kind(providers) != "object" { errors.push("  - providers: must be object"); return errors }
+    for (name, p) in members(providers) {
+        let path = "providers.$name"
+        if kind(p) != "object" { errors.push("  - $path: must be object"); continue }
+        for key in ["name", "baseUrl", "apiKey", "api", "oauth"] { need(mut errors, p, path, key, "string") }
+        need(mut errors, p, path, "headers", "object")
+        need(mut errors, p, path, "compat", "object")
+        check_compat(mut errors, p, path)
+        need(mut errors, p, path, "authHeader", "boolean")
+        need(mut errors, p, path, "models", "array")
+        need(mut errors, p, path, "modelOverrides", "object")
+        if member(p, "models") is .Some(list) {
+            for i in 0..list.len() {
+                let x = list.at_view(i) ?? break
+                check_model(mut errors, x.to_owned(), "$path.models.$i", true)
+            }
+        }
+        for key in ["modelOverrides", "imageModelOverrides", "classifierModelOverrides"] {
+            if member(p, key) is .Some(map) {
+                for (id, x) in members(map) { check_model(mut errors, x, "$path.$key.$id", false) }
+            }
+        }
+    }
+    errors
+}
+
+pub struct File { providers: Vec<(str, std.json.Value)>, error: str }
+
+/// `models.json` of `dir`. A file with any error configures nothing.
+pub fn load(dir: str) -> File needs { pi.World, std.tasks.Tasks } {
+    let path = "$dir/models.json"
+    let text = std.sys.Fs.read_text(path) ?? return File { providers: [], error: "" }
+    let v = std.json.Value.parse(strip(text)) ?? return File { providers: [], error: "Failed to parse models.json: it is not valid JSON\n\nFile: $path" }
+    let errors = check(v)
+    if errors.len() > 0 { return File { providers: [], error: "Invalid models.json schema:\n${std.text.join(errors, "\n")}\n\nFile: $path" } }
+    File { providers: if member(v, "providers") is .Some(p) { members(p) } else { [] }, error: "" }
+}
+
+// ---- composing a provider ----
+
+/// `over` onto `under`, object members merged while `deep` says so for their path.
+fn merged(under: std.json.Value, over: std.json.Value, depth: u64, deep: Vec<str>) -> str {
+    if kind(under) != "object" || kind(over) != "object" { return over.encode() }
+    let out: Vec<str> = []
+    for (k, v) in members(under) {
+        if member(over, k) is .None { out.push("${pi.tool.quoted(k)}:${v.encode()}") }
+    }
+    for (k, v) in members(over) {
+        let nested = depth > 0 || deep.contains(k)
+        let text = if nested && member(under, k) is .Some(had) { merged(had, v, if depth > 0 { depth - 1 } else { 0 }, deep) } else { v.encode() }
+        out.push("${pi.tool.quoted(k)}:$text")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+fn merge(under: str, over: std.json.Value, depth: u64, deep: Vec<str>) -> str { merged(parsed(under), over, depth, deep) }
+
+const NESTED: str = "openRouterRouting vercelGatewayRouting chatTemplateKwargs chatTemplateArgs";
+
+fn merge_compat(under: str, over: std.json.Value) -> str { merge(under, over, 0, NESTED.split(" ")) }
+
+fn levels_merge(under: str, over: std.json.Value) -> str { merge(under, over, 1, []) }
+
+/// The quirk letters and level names a model's `compat` means, as the catalog rows carry them.
+pub fn refit(mut m: pi.model.Model) {
+    let c = parsed(m.compat)
+    let map = member(c, "thinkingLevelMap") ?? std.json.Value.Null
+    let flags = ""
+    if m.has("r") { flags.push("r") }
+    if m.has("i") { flags.push("i") }
+    if pi.tool.flag_at(c, "forceAdaptiveThinking", false) { flags.push("a") }
+    if pi.tool.text_at(c, "maxTokensField") == "max_tokens" { flags.push("m") }
+    if !pi.tool.flag_at(c, "supportsDeveloperRole", true) { flags.push("s") }
+    if !pi.tool.flag_at(c, "supportsReasoningEffort", true) { flags.push("e") }
+    if member(map, "off") is .Some(x) { if x.is_null() { flags.push("t") } }
+    if pi.tool.flag_at(c, "requiresReasoningContentOnAssistantMessages", false) { flags.push("c") }
+    if pi.tool.flag_at(c, "allowEmptySignature", false) { flags.push("z") }
+    for f in ["u", "v", "w"] { if m.has(f) { flags.push(f) } }
+    m.flags = flags
+    m.format = pi.tool.text_at(c, "thinkingFormat")
+    let pairs: Vec<str> = []
+    let extra: Vec<str> = []
+    for level in LEVELS.split(" ") {
+        let name = pi.tool.text_at(map, level)
+        if name.is_empty() { continue }
+        if name != level { pairs.push("$level=$name") }
+        if level == "xhigh" || level == "max" { extra.push(level.clone()) }
+    }
+    m.levels = std.text.join(pairs, ",")
+    m.extra = std.text.join(extra, ",")
+}
+
+fn set_flag(mut m: pi.model.Model, flag: str, on: bool) {
+    if m.has(flag) == on { return }
+    m.flags = if on { "${m.flags}$flag" } else { std.text.replace(m.flags, flag, "") }
+}
+
+fn headers_of(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if member(v, "headers") is .Some(h) { for (k, x) in members(h) { out.push((k.clone(), x.as_str() ?? "")) } }
+    out
+}
+
+/// Whether `c` reports a rate under `key`.
+fn rated(c: std.json.Value, key: str) -> bool {
+    let x = member(c, key) ?? return false
+    (x.as_f64() ?? -1.0) >= 0.0
+}
+
+fn price(c: std.json.Value, key: str, unset: u64) -> u64 {
+    let x = member(c, key) ?? return unset
+    ((x.as_f64() ?? 0.0) * 1000.0 + 0.5).to_u64()
+}
+
+/// The fields a `models` entry and a `modelOverrides` entry share; what `x` does not say stays.
+fn apply(mut m: pi.model.Model, x: std.json.Value) {
+    let name = pi.tool.text_at(x, "name")
+    if !name.is_empty() { m.name = name }
+    if member(x, "reasoning") is .Some(b) { set_flag(mut m, "r", b.as_bool() ?? false) }
+    if member(x, "input") is .Some(_) { set_flag(mut m, "i", pi.tool.strings_at(x, "input").contains("image")) }
+    if member(x, "cost") is .Some(c) {
+        if rated(c, "input") && rated(c, "output") { set_flag(mut m, "u", false) }
+        if rated(c, "cacheRead") { set_flag(mut m, "v", false) }
+        if rated(c, "cacheWrite") { set_flag(mut m, "w", false) }
+        m.input = price(c, "input", m.input)
+        m.output = price(c, "output", m.output)
+        m.cache_read = price(c, "cacheRead", m.cache_read)
+        m.cache_write = price(c, "cacheWrite", m.cache_write)
+        m.image_price = price(c, "imageOutput", m.image_price)
+        if member(c, "tiers") is .Some(t) { m.compat = merge_compat(m.compat, std.json.Value.parse("{\"tiers\":${t.encode()}}") ?? std.json.Value.Null) }
+    }
+    m.context = pi.tool.count_at(x, "contextWindow", m.context)
+    m.max_output = pi.tool.count_at(x, "maxTokens", m.max_output)
+    for (k, v) in headers_of(x) { m.headers.push((k.clone(), v.clone())) }
+    if member(x, "samplingParams") is .Some(s) { m.sampling = merge(m.sampling, s, 0, []) }
+    if member(x, "samplingParamsByThinkingLevel") is .Some(s) { m.sampling_levels = levels_merge(m.sampling_levels, s) }
+    if member(x, "promptCache") is .Some(s) { m.prompt_cache = merge(m.prompt_cache, s, 0, []) }
+    if member(x, "inputLimits") is .Some(s) { m.limits = merge(m.limits, s, 8, []) }
+    let refits = false
+    if member(x, "thinkingLevelMap") is .Some(map) {
+        let both = "{\"thinkingLevelMap\":${map.encode()}}"
+        m.compat = merge(m.compat, parsed(both), 0, ["thinkingLevelMap"])
+        refits = true
+    }
+    if member(x, "compat") is .Some(c) { m.compat = merge_compat(m.compat, c); refits = true }
+    if refits { refit(mut m) }
+}
+
+/// The model a new entry takes its api and address from.
+fn defaults(models: Vec<pi.model.Model>, id: str, api: str) -> Option<pi.model.Model> {
+    for m in models { if m.id == id { return .Some(m.clone()) } }
+    if !api.is_empty() { for m in models { if m.api == api { return .Some(m.clone()) } } }
+    for m in models { if m.api == "openai-completions" { return .Some(m.clone()) } }
+    if models.len() > 0 { .Some(models[0].clone()) } else { .None }
+}
+
+/// The chat models of `provider`: `base` as `cfg` points and overrides them, with the ones it defines.
+pub fn compose(provider: str, cfg: std.json.Value, base: Vec<pi.model.Model>) -> Result<Vec<pi.model.Model>, str> {
+    let url = pi.tool.text_at(cfg, "baseUrl")
+    let oauth = pi.tool.text_at(cfg, "oauth")
+    if !oauth.is_empty() && url.is_empty() { return .Err("Provider $provider: \"baseUrl\" is required when \"oauth\" is set.") }
+    let says = false
+    for key in ["models", "baseUrl", "headers", "compat", "modelOverrides", "imageModelOverrides", "classifierModelOverrides", "apiKey", "oauth", "authHeader", "hooks"] {
+        if member(cfg, key) is .Some(x) { if x.encode() != "[]" && x.encode() != "{}" { says = true } }
+    }
+    if !says { return .Err("Provider $provider: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", \"imageModelOverrides\", \"classifierModelOverrides\", or \"models\".") }
+    let api = pi.tool.text_at(cfg, "api")
+    let key = pi.tool.text_at(cfg, "apiKey")
+    let auth_header = pi.tool.flag_at(cfg, "authHeader", false)
+    let shared = headers_of(cfg)
+    if member(cfg, "models") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i) ?? break
+            let x = x.to_owned()
+            let own = pi.tool.text_at(x, "api")
+            let problem = pi.classify.entry_problem(provider, x, if own.is_empty() { api } else { own })
+            if !problem.is_empty() { return .Err(problem) }
+        }
+    }
+    let out = base.clone()
+    for i in 0..out.len() {
+        let m = out[i].clone()
+        if !url.is_empty() && oauth != "radius" { m.base = url.clone() }
+        if member(cfg, "compat") is .Some(c) { m.compat = merge_compat(m.compat, c); refit(mut m) }
+        out[i] = move m
+    }
+    if member(cfg, "models") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i) ?? break
+            let x = x.to_owned()
+            let type_of = pi.tool.text_at(x, "type")
+            if !type_of.is_empty() && type_of != "chat" { continue }
+            let id = pi.tool.text_at(x, "id")
+            let own_api = pi.tool.text_at(x, "api")
+            let wanted = if own_api.is_empty() { api.clone() } else { own_api }
+            let found = defaults(out, id, wanted)
+            if wanted.is_empty() { if found is .Some(d) { wanted = d.api.clone() } }
+            if wanted.is_empty() { return .Err("Provider $provider, model $id: no \"api\" specified. Set at provider or model level.") }
+            let address = pi.tool.text_at(x, "baseUrl")
+            if address.is_empty() { address = url.clone() }
+            if address.is_empty() { if found is .Some(d) { address = d.base.clone() } }
+            if address.is_empty() { return .Err("Provider $provider: \"baseUrl\" is required when defining custom models.") }
+            let m = pi.model.Model { provider: provider.clone(), id: id.clone(), name: id.clone(), api: wanted, base: address, flags: "uvw" }
+            if member(cfg, "compat") is .Some(c) { m.compat = merge_compat("", c); refit(mut m) }
+            apply(mut m, x)
+            let at = out.find_index({ o => o.id == id })
+            match at { .Some(k) => out[k] = move m, .None => out.push(move m) }
+        }
+    }
+    let overrides = member(cfg, "modelOverrides") ?? std.json.Value.Null
+    for i in 0..out.len() {
+        let m = out[i].clone()
+        if !key.is_empty() { m.key = key.clone() }
+        m.auth_header = m.auth_header || auth_header
+        let own = m.headers.clone()
+        m.headers = shared.clone()
+        for (k, v) in own { m.headers.push((k.clone(), v.clone())) }
+        if member(overrides, m.id) is .Some(x) { apply(mut m, x) }
+        out[i] = move m
+    }
+    .Ok(out)
+}

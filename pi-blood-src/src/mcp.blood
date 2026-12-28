@@ -1,0 +1,1346 @@
+namespace pi.mcp
+
+const LATEST: str = "2025-11-25";
+const STATELESS: str = "2026-07-28";
+const KNOWN: str = "2025-11-25 2025-06-18 2025-03-26 2024-11-05";
+const MAX_PAGES: u64 = 1000;
+const MAX_STDERR: u64 = 4000;
+const MAX_ROUNDS: u64 = 16;
+const MAX_LOG: u64 = 5242880;
+const MAX_ERROR_BODY: u64 = 8192;
+const MAX_RESUMES: u64 = 3;
+// A server that already rejected `initialize` must not hold up that error for long.
+const DISCOVER_MS: u64 = 10000;
+
+/// One entry of `mcpServers`. `env` and `headers` hold unresolved values.
+pub struct Config {
+    name: str,
+    file: str = "",
+    project: bool = false,
+    /// The project file that changes this global server, or "".
+    override_file: str = "",
+    command: str = "",
+    args: Vec<str> = [],
+    env: Vec<(str, str)> = [],
+    cwd: str = "",
+    url: str = "",
+    headers: Vec<(str, str)> = [],
+    about: str = "",
+    timeout_ms: u64 = 60000,
+    auth_provider: str = "",
+    stateless: bool = false,
+    /// Whether the GET stream of an HTTP server is read.
+    open_stream: bool = true,
+    enabled: bool = true,
+    reach: pi.tool.Reach = pi.tool.Reach.Codemode,
+    tool_reach: Vec<(str, pi.tool.Reach)> = [],
+    client_id: str = "",
+    client_secret: str = "",
+    client_name: str = "",
+    callback_port: u16 = 0,
+    callback_url: str = "",
+    /// "auto" (or ""), "dcr" or "cimd".
+    registration: str = "",
+    scope: str = "",
+    metadata_url: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum State { Idle, Ready, Failed, SignIn }
+
+/// `code` is the JSON-RPC error code, `status` the HTTP status. `rejected` marks a server that refused
+/// `initialize` and then did not answer `server/discover` either.
+@derive(Show)
+pub struct Failure {
+    text: str,
+    code: i64 = 0,
+    status: u16 = 0,
+    timeout: bool = false,
+    lost: bool = false,
+    network: bool = false,
+    rejected: bool = false,
+    silent: bool = false,
+}
+
+/// A request still waiting for its result, kept so it can be sent again.
+struct Sent { method: str, params: str, round: u64 = 0, relisted: bool = false }
+
+pub linear struct Server {
+    config: Config,
+    state: State,
+    error: str,
+    instructions: str,
+    /// The server's capabilities as JSON.
+    caps: str,
+    server_name: str,
+    server_version: str,
+    resources: bool,
+    /// The stdio process, when one runs.
+    kids: Vec<std.sys.IoChild>,
+    /// Kills the server's process group when this program ends without closing the server.
+    guards: Vec<std.sys.IoChild>,
+    inbox: std.bytes.Bytes,
+    /// The request the last progress notification spoke of.
+    progressed: u64,
+    /// What it said.
+    progress: str,
+    /// Set while the rest of an oversized stdio message is thrown away.
+    dropping: bool,
+    errors: str,
+    session: str,
+    version: str,
+    next_id: u64,
+    /// Replies that arrived while another one was awaited, by request id.
+    replies: Map<u64, str>,
+    asked: Map<u64, Sent>,
+    /// The `x-mcp-header` arguments of each listed tool.
+    bindings: Vec<(str, Vec<Binding>)>,
+    /// Tools left out of the last listing, and why.
+    excluded: Vec<str>,
+    /// Set when the server says its tools changed.
+    stale: bool,
+    /// The open `subscriptions/listen` request, 0 without one.
+    listen: u64,
+    /// Whether the server acknowledged it, when it was opened, how many ended soon, and when to open the next.
+    acked: bool,
+    listened: u64,
+    ends: u64,
+    reopen_at: u64,
+    /// Why the last one ended.
+    listen_error: str,
+    /// The last `WWW-Authenticate` header of the server; a sign-in starts from it.
+    challenge: str,
+    /// The names of the tools it listed, hidden ones too.
+    listed: Vec<str>,
+    /// What the server sent that is not a message.
+    problems: Vec<str>,
+    cwd: str,
+    /// pi's own directory: sign-in tokens and `mcp.log`.
+    dir: str,
+    bearer: str,
+    /// Starts streams, when the program runs a hub for them; and the one held open.
+    listener: Vec<std.sync.Sink<Order>>,
+    stream: Vec<Held>,
+    /// How long a stdio server has to exit once its input is closed.
+    close_ms: u64,
+    /// The configured headers with their values resolved, at each connect.
+    sent: Vec<(str, str)>,
+    /// The `initialize` request of a connection that was started and not finished.
+    pending: Option<u64>,
+    started: u64,
+    max_message: u64,
+}
+
+// ---- configuration ----
+
+fn pairs_at(v: std.json.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(.Object { keys, values }) = v.get_view(key) else { return out }
+    for i in 0..values.len() {
+        if values[i].as_str() is .Some(s) { out.push((keys[i].clone(), s.clone())) }
+    }
+    out
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// `pattern` may use `*` for any run of characters.
+pub fn glob(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == name }
+    let at: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i == 0 {
+            if !name.starts_with(part) { return false }
+            at = part.len()
+        } else if i + 1 == parts.len() {
+            return name.len() >= at + part.len() && name.ends_with(part)
+        } else {
+            let hit = name.find_from(part, at) ?? return false
+            at = hit + part.len()
+        }
+    }
+    true
+}
+
+pub fn reach_of(c: Config, tool: str) -> pi.tool.Reach {
+    for (pattern, r) in c.tool_reach { if pattern == tool { return r } }
+    for (pattern, r) in c.tool_reach { if glob(pattern, tool) { return r } }
+    c.reach
+}
+
+pub fn namespace_of(server: str) -> str { "mcp__${std.text.replace(server, "-", "_")}" }
+
+/// `server/tool` for the name of a call of an MCP tool, registered or not.
+pub fn call_label(name: str) -> Option<str> {
+    if !name.starts_with("mcp__") { return .None }
+    let rest = name[5..]
+    let at = rest.find_from("__", 1) ?? return .None
+    if at + 2 >= rest.len() { return .None }
+    .Some("${rest[0..at]}/${rest[at + 2..]}")
+}
+
+/// `mcp__<server>__<tool>` as an identifier, with a hash when it is too long or `taken`.
+pub fn tool_name(server: str, tool: str, taken: Vec<pi.tool.Def>) -> str {
+    let raw = "mcp__${server}__$tool"
+    let name = ""
+    for c in raw.chars() {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if ok { std.text.push_char(mut name, c) } else { name.push("_") }
+    }
+    let clash = false
+    for d in taken { if d.name == name { clash = true } }
+    if name.len() <= 64 && !clash { return name }
+    let hash = std.enc.hex_32(std.crypto.sha256("$server\0$tool"))
+    "${name[0..std.num.min<u64>(name.len(), 55)]}_${hash[0..8]}"
+}
+
+pub fn summary(c: Config, instructions: str) -> str {
+    let text = if c.about.trim().is_empty() { instructions } else { c.about }
+    let first = ""
+    for line in text.trim().lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        if !l.ends_with(":") { return l.clone() }
+        if first.is_empty() { first = l.clone() }
+    }
+    first
+}
+
+// ---- the servers section of the prompt ----
+
+const MAX_DESCRIPTION: u64 = 250;
+pub const MAX_SERVERS_SECTION: u64 = 4096;
+
+/// What the section needs of a server.
+pub struct Listing { config: Config, instructions: str = "" }
+
+fn configured(c: Config, reach: pi.tool.Reach) -> bool {
+    if c.reach == reach { return true }
+    for (_, r) in c.tool_reach { if r == reach { return true } }
+    false
+}
+
+fn shorten(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    if max <= 1 { return "" }
+    // The ellipsis counts as one character but takes three bytes.
+    "${text[0..text.floor_char_boundary(max - 1)].trim_end()}…"
+}
+
+fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Every enabled server with codemode or deferred tools, with how those are reached and one line
+/// about it; "" without any. The whole stays within [[MAX_SERVERS_SECTION]] characters.
+pub fn servers_section(servers: Vec<Listing>) -> str {
+    let listed: Vec<(str, u64)> = []
+    for i in 0..servers.len() {
+        let c = servers[i].config
+        if c.enabled && (configured(c, pi.tool.Reach.Codemode) || configured(c, pi.tool.Reach.Deferred)) { listed.push((c.name.clone(), i)) }
+    }
+    if listed.len() == 0 { return "" }
+    listed.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+    let codemode = false
+    let search = false
+    let heads: Vec<str> = []
+    for (name, i) in listed {
+        let by_code = configured(servers[i].config, pi.tool.Reach.Codemode)
+        if by_code { codemode = true } else { search = true }
+        heads.push("- ${namespace_of(name)} (${if by_code { "codemode" } else { "tool_search" }})")
+    }
+    let intro = "MCP servers whose tools are not declared to you."
+    if codemode { intro.push(" Call the tools of `codemode` servers from codemode scripts.") }
+    if search { intro.push(" Load the tools of `tool_search` servers with `tool_search`.") }
+    let kept = heads.len()
+    let size = chars(intro)
+    for h in heads { size += chars(h) + 1 }
+    let omitted = ""
+    while kept > 0 && size + (if omitted.is_empty() { 0 } else { chars(omitted) + 1 }) > MAX_SERVERS_SECTION {
+        kept -= 1
+        size -= chars(heads[kept]) + 1
+        let left = heads.len() - kept
+        omitted = "- … $left more server${if left == 1 { "" } else { "s" }}; find their tools with api()"
+    }
+    let spare = MAX_SERVERS_SECTION - size - (if omitted.is_empty() { 0 } else { chars(omitted) + 1 })
+    let each = if kept == 0 { 0 } else { std.num.min<u64>(MAX_DESCRIPTION, (if spare / kept > 2 { spare / kept - 2 } else { 0 })) }
+    let out: Vec<str> = [intro]
+    for k in 0..kept {
+        let server = servers[listed[k].1]
+        let about = shorten(summary(server.config, server.instructions), each)
+        out.push(if about.is_empty() { heads[k].clone() } else { "${heads[k]}: $about" })
+    }
+    if !omitted.is_empty() { out.push(move omitted) }
+    std.text.join(out, "\n")
+}
+
+// ---- transport ----
+
+pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
+    Server {
+        config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
+        resources: false, kids: Vec.new_linear<std.sys.IoChild>(), guards: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), dropping: false, progressed: 0, progress: "", errors: "",
+        session: "", version: "", listener: Vec.new_linear<std.sync.Sink<Order>>(), stream: Vec.new_linear<Held>(), close_ms: 2000, sent: [], next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
+        bindings: [], excluded: [], stale: false, listen: 0, acked: false, listened: 0, ends: 0, reopen_at: 0, listen_error: "", challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "", pending: .None, started: 0, max_message: MAX_MESSAGE,
+    }
+}
+
+/// Ends the process or the HTTP session and forgets everything about the connection.
+pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.listen > 0 { let _ = try s.tell("notifications/cancelled", "{\"requestId\":${s.listen}}") }
+    s.listen = 0
+    s.reopen_at = 0
+    while s.kids.len_linear() > 0 {
+        let k = s.kids.pop_linear() ?? break
+        k.close_stdin()
+        // Time to exit on its own, then the whole process group goes, children it left behind too.
+        let _ = try k.wait_within(s.close_ms * 1000000)
+        std.sys.IoChild.abort(move k)
+    }
+    s.unguard()
+    if !s.session.is_empty() {
+        if head(s, http.ClientRequest.delete(s.config.url)) is .Some(req) {
+            if (try http.HttpStream.open(req, chosen_policy(s.config.url))) is .Ok(r) { http.HttpStream.close(move r) }
+        }
+    }
+    s.session = ""
+    s.inbox.clear()
+    s.replies.clear()
+    s.asked.clear()
+    s.pending = .None
+    while s.stream.len_linear() > 0 { let h = s.stream.pop_linear() ?? break; h.end() }
+    if s.state == State.Ready { s.state = State.Idle }
+}
+
+pub fn Server.close(move s: Server) needs { pi.World, std.tasks.Tasks } {
+    s.stop()
+    let Server { kids, guards, listener, stream, .. } = move s
+    kids.drain_with { move k => std.sys.IoChild.abort(move k) }
+    guards.drain_with { move k => std.sys.IoChild.abort(move k) }
+    stream.drain_with { move h => h.end() }
+    listener.drain_with { move l => std.sync.Sink.release(move l) }
+}
+
+fn is_local(url: str) -> bool {
+    for host in ["://localhost", "://127.0.0.1", "://[::1]"] {
+        let at = url.find(host) ?? continue
+        if at > 5 { continue }
+        let rest = url[at + host.len()..]
+        if rest.is_empty() || rest.starts_with(":") || rest.starts_with("/") { return true }
+    }
+    false
+}
+
+/// [[policy]] for the address the user gave a server, which may be on a private network over https. An address a
+/// server names, as in a sign-in, stays with `policy`.
+pub fn chosen_policy(url: str) -> http.StreamConfig {
+    let p = policy(url)
+    http.StreamConfig { allow_http: p.allow_http, allow_private_ips: p.allow_private_ips || url.starts_with("https://") }
+}
+
+/// Cleartext and private addresses only for this machine, so a config cannot leak a token in the clear.
+pub fn policy(url: str) -> http.StreamConfig {
+    let local = is_local(url)
+    http.StreamConfig { allow_http: local, allow_private_ips: local }
+}
+
+fn head(s: Server, move req: http.ClientRequest) -> Option<http.ClientRequest> needs { pi.World, std.tasks.Tasks } {
+    let r = move req
+    let ms = s.config.timeout_ms
+    try {
+        for (name, value) in s.sent { r = r.with_header(name, value)? }
+        if !s.bearer.is_empty() { r = r.with_bearer(s.bearer)? }
+        r = r.with_header("accept", "application/json, text/event-stream")?
+        if !s.version.is_empty() { r = r.with_header("mcp-protocol-version", s.version)? }
+        if !s.session.is_empty() { r = r.with_header("mcp-session-id", s.session)? }
+        .Some(r.with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: 0, idle_ms: ms }))
+    } catch { _ => Option.None }
+}
+
+fn Server.spawn(mut s: Server, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let c = s.config
+    let cmd = std.sys.command(untilde(c.command, home))
+    for a in c.args { cmd.args.push(untilde(a, home)) }
+    cmd.cwd = if c.cwd.is_empty() { s.cwd.clone() } else { pi.tools.resolve(c.cwd, s.cwd, home) }
+    let env = std.sys.Env.snapshot()
+    for (k, v) in c.env {
+        env = std.sys.EnvMap.set(move env, k, pi.resolve_value(v)) ?? fail Failure { text: "invalid env name $k" }
+    }
+    let list: Vec<str> = []
+    for e in env.entries_bytes() {
+        list.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
+    }
+    cmd.env = .Some(move list)
+    let o = std.sys.SpawnOptions.piped()
+    o.own_group = true
+    let k = try { std.sys.spawn_io(cmd, o)? } catch { e => fail Failure { text: "could not start ${s.config.command}: ${pi.tools.why(e)}" } }
+    let pid = std.sys.IoChild.pid(k)
+    s.kids.push_linear(move k)
+    s.guard(pid)
+}
+
+/// A shell in a group of its own that reads a pipe nobody writes to: the pipe ends when this program does, however it ends.
+fn Server.guard(mut s: Server, group: u32) needs { pi.World, std.tasks.Tasks } {
+    if pi.mcp.guard(group) is .Some(k) { s.guards.push_linear(move k) }
+}
+
+pub fn guard(group: u32) -> Option<std.sys.IoChild> needs { pi.Crew } {
+    if std.os.target() is .Windows { return .None }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", r#"exec >/dev/null 2>&1; while read -r _; do :; done; kill -TERM -"$1" && sleep 2 && kill -KILL -"$1""#, "sh", "$group"]
+    let o = std.sys.SpawnOptions.piped()
+    o.own_group = true
+    let k = std.sys.spawn_io(cmd, o) ?? return .None
+    .Some(move k)
+}
+
+/// Ends the guard, once the group it watches is gone.
+fn Server.unguard(mut s: Server) needs { pi.World } {
+    while s.guards.len_linear() > 0 {
+        let k = s.guards.pop_linear() ?? break
+        std.sys.IoChild.abort(move k)
+    }
+}
+
+fn untilde(s: str, home: str) -> str {
+    if s == "~" || s.starts_with("~/") { return "$home${s[1..]}" }
+    s.clone()
+}
+
+fn Server.drain_errors(mut s: Server) {
+    // Bounded, so a server that never stops writing cannot hold the caller.
+    for _ in 0..64 {
+        if s.kids.is_empty_linear() { return }
+        let b = std.bytes.Bytes.new()
+        let _ = s.kids[0].read_stderr_within(mut b, 0) ?? 0
+        if b.len() == 0 { return }
+        s.errors.push(std.text.from_utf8_lossy(b))
+        if s.errors.len() > MAX_STDERR {
+            s.errors = s.errors[s.errors.floor_char_boundary(s.errors.len() - MAX_STDERR)..].clone()
+        }
+    }
+}
+
+/// The server closed its end: reports why and ends what is left of its process group.
+fn Server.ended(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.listen > 0 { s.listen = 0; s.listen_error = "MCP connection closed" }
+    if s.inbox.len() > 0 { s.problems.push("MCP stdio server closed with an incomplete JSON-RPC message") }
+    s.inbox.clear()
+    while s.kids.len_linear() > 0 {
+        let k = s.kids.pop_linear() ?? break
+        let gone = try { k.wait_within(100000000)? }
+        if gone is .Ok(.Some(.Code { code })) { if code != 0 { s.problems.push("MCP stdio server exited with code $code") } }
+        std.sys.IoChild.abort(move k)
+    }
+    s.unguard()
+}
+
+fn Server.closed(s: Server) -> Failure {
+    let tail = s.errors.trim()
+    Failure { text: if tail.is_empty() { "MCP connection closed" } else { "MCP connection closed\n$tail" }, lost: true }
+}
+
+fn Server.write(mut s: Server, line: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if s.kids.is_empty_linear() { fail s.closed() }
+    let sent = try s.kids[0].write_all("$line\n")
+    if sent is .Err(_) {
+        s.drain_errors()
+        s.ended()
+        fail s.closed()
+    }
+}
+
+/// The answer to what a server may ask, or `.None` when pi does not provide it.
+fn Server.provide_input(s: Server, method: str) -> Option<str> { input_for(s.cwd, method) }
+
+/// The reply to a request the server sends.
+fn response_to(cwd: str, method: str, id: str) -> str {
+    if input_for(cwd, method) is .Some(result) { return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":${pi.tool.quoted("Method not found: $method")}}}"
+}
+
+fn input_for(cwd: str, method: str) -> Option<str> {
+    if method == "ping" { return .Some("{}") }
+    if method != "roots/list" { return .None }
+    let name = cwd.clone()
+    for part in cwd.split("/") { if !part.is_empty() { name = part.clone() } }
+    .Some("{\"roots\":[{\"uri\":${pi.tool.quoted("file://$cwd")},\"name\":${pi.tool.quoted(name)}}]}")
+}
+
+/// One line of `mcp.log`; continuation lines are indented.
+pub fn log_line(server: str, params: str, at: str) -> str {
+    let v = std.json.Value.parse(params) ?? std.json.Value.Null
+    let message = if v.is_object() { v } else { std.json.Value.parse("{\"data\":${if params.is_empty() { "null" } else { params }}}") ?? std.json.Value.Null }
+    let level = pi.tool.text_at(message, "level")
+    if level.is_empty() { level = "info" }
+    let logger = pi.tool.text_at(message, "logger")
+    let data = pi.tool.raw_at(message, "data")
+    if message.get_view("data") is .Some(d) { if d.as_str() is .Some(t) { data = t.clone() } }
+    let text = std.text.replace(std.text.replace(data, "\r\n", "\n"), "\n", "\n    ")
+    "$at [$server] $level${if logger.is_empty() { "" } else { " $logger:" }} $text\n"
+}
+
+/// Appends to `mcp.log`, which moves to `mcp.log.1` once it grows too long. Best effort.
+pub fn append_log(path: str, line: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = try {
+        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+        if size > MAX_LOG { std.sys.Fs.rename(path, "$path.1")? }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+    }
+}
+
+/// Handles one message from the server: files replies, and answers what a server may ask.
+fn Server.take(mut s: Server, text: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(text) ?? {
+        if !text.trim().is_empty() && s.problems.len() < 20 { s.problems.push("not a JSON-RPC message: ${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))]}") }
+        return ""
+    }
+    if pi.tool.text_at(v, "jsonrpc") != "2.0" {
+        if s.problems.len() < 20 { s.problems.push("not a JSON-RPC message: ${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))]}") }
+        return ""
+    }
+    let method = pi.tool.text_at(v, "method")
+    let id = pi.tool.raw_at(v, "id")
+    if method.is_empty() {
+        // Some servers echo the id as a string.
+        let bare = if id.starts_with("\"") { id[1..id.len() - 1].clone() } else { id }
+        let n = std.num.parse_u64(bare) ?? return ""
+        if n == s.listen { s.unsubscribed() }
+        s.replies.insert(n, text.clone())
+        return ""
+    }
+    if id.is_empty() {
+        if method == "notifications/tools/list_changed" { s.stale = true }
+        if method == "notifications/progress" && v.get_view("params") is .Some(p) {
+            s.progressed = std.num.parse_u64(pi.tool.raw_at(p, "progressToken")) ?? 0
+            let total = pi.tool.raw_at(p, "total")
+            let said = pi.tool.text_at(p, "message")
+            s.progress = if said.is_empty() { "Progress ${pi.tool.raw_at(p, "progress")}${if total.is_empty() { "" } else { "/$total" }}" } else { said }
+        }
+        if method == "notifications/cancelled" && v.get_view("params") is .Some(p) {
+            if s.listen > 0 && pi.tool.raw_at(p, "requestId") == "${s.listen}" { s.unsubscribed() }
+        }
+        if method == "notifications/subscriptions/acknowledged" { s.acked = true }
+        if method == "notifications/message" && !s.dir.is_empty() {
+            append_log("${s.dir}/mcp.log", log_line(s.config.name, pi.tool.raw_at(v, "params"), pi.stamp()))
+        }
+        return ""
+    }
+    response_to(s.cwd, method, id)
+}
+
+/// Whether pi signs in itself, rather than sending a configured credential.
+pub fn signs_in(c: Config) -> bool {
+    if !c.auth_provider.is_empty() { return false }
+    for (name, _) in c.headers { if std.text.lower(name) == "authorization" { return false } }
+    !c.url.is_empty()
+}
+
+/// The provider's key in `models.json`, else in the environment.
+fn configured_key(dir: str, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
+    for (name, cfg) in pi.models_config.load(dir).providers {
+        if name != provider { continue }
+        let raw = pi.tool.text_at(cfg, "apiKey")
+        if !raw.is_empty() { return pi.resolve_value(raw) }
+    }
+    pi.model.env_key(provider)
+}
+
+/// The credential pi has for a provider, read on every use so a new sign-in applies.
+fn provider_token(dir: str, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let stored = pi.login.stored(dir, provider) ?? return configured_key(dir, provider)
+    if pi.tool.text_at(stored, "type") == "oauth" {
+        let got = pi.login.token(dir, provider, "")
+        return match got { .Ok(t) => t.clone(), .Err(_) => "" }
+    }
+    pi.resolve_value(pi.tool.text_at(stored, "key"))
+}
+
+/// Drops the token in use.
+pub fn Server.forget(mut s: Server) { s.bearer = "" }
+
+/// The token of the next request: a provider's as stored now, an OAuth one refreshed before it expires.
+fn Server.renew(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if !s.config.auth_provider.is_empty() { s.bearer = provider_token(s.dir, s.config.auth_provider) }
+    else if !s.bearer.is_empty() && signs_in(s.config) {
+        let token = pi.oauth.bearer(pi.oauth.client_of(s.dir, s.config))
+        if !token.is_empty() { s.bearer = token }
+    }
+}
+
+/// Posts a message, once more with a refreshed token or a new session when the first one is refused.
+fn Server.post(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: Option<std.tasks.CancelToken>) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.post_until(body, id, extra, stop, std.sys.Clock.now() + s.config.timeout_ms * 1000000)?
+}
+
+fn Server.post_until(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: Option<std.tasks.CancelToken>, until: u64) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let first = try s.post_once(body, id, extra, stop)
+    let .Err(e) = first else { return }
+    if stop is .Some(t) && t.is_cancelled() {
+        // Closing the stream cancels a stateless request; an older server is also told.
+        if id > 0 && s.version != STATELESS && !body.contains("\"method\":\"initialize\"") {
+            let _ = try s.tell("notifications/cancelled", "{\"requestId\":$id,\"reason\":\"Aborted\"}")
+        }
+        fail Failure { text: "MCP request aborted" }
+    }
+    // The server no longer knows the session, so it did not run the request.
+    if e.status == 404 && !s.session.is_empty() && !body.contains("\"method\":\"initialize\"") {
+        s.session = ""
+        s.version = ""
+        let again = s.begin("")?
+        s.finish(again, "")?
+        s.post_once(body, id, extra, stop)?
+        return
+    }
+    let wants_more = e.status == 403 && s.challenge.contains("insufficient_scope")
+    if e.status != 401 && !wants_more { fail e.clone() }
+    if !s.config.auth_provider.is_empty() {
+        s.state = State.SignIn
+        fail Failure { text: "MCP server \"${s.config.name}\" requires sign-in. Run /login ${s.config.auth_provider} to sign in.", status: 401 }
+    }
+    if s.bearer.is_empty() && !wants_more { fail e.clone() }
+    let cl = pi.oauth.client_of(s.dir, s.config)
+    let renewed = try pi.oauth.refresh(cl, s.bearer, pi.oauth.challenge_of(s.challenge))
+    if renewed is .Ok(_) {
+        s.bearer = pi.oauth.bearer(cl)
+        // Cancelled while the token was refreshed: the server must not run it now.
+        if stop is .Some(t) && t.is_cancelled() { fail Failure { text: "MCP request aborted" } }
+        if id > 0 && std.sys.Clock.now() >= until { fail Failure { text: "MCP request timed out", timeout: true } }
+        let second = try s.post_once(body, id, extra, stop)
+        let .Err(again) = second else { return }
+        let more = again.status == 403 && s.challenge.contains("insufficient_scope")
+        if again.status != 401 && !more { fail again.clone() }
+    }
+    s.state = State.SignIn
+    fail Failure { text: "MCP server \"${s.config.name}\" requires sign-in. Run /mcp to sign in.", status: 401 }
+}
+
+fn http_failure(e: http.ClientError) -> Failure {
+    let text = e.describe()
+    let slow = text.contains("timed out") || text.contains("timeout")
+    Failure { text, timeout: slow, network: !slow }
+}
+
+/// The start of an error body; a server may never end it.
+fn excerpt(mut r: http.HttpStream) -> str needs { pi.World, std.tasks.Tasks } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < MAX_ERROR_BODY {
+        let next = try { r.next_chunk()? } catch { _ => break }
+        let .Some(chunk) = next else { break }
+        out.push_bytes(chunk)
+    }
+    let text = std.text.from_utf8_lossy(out)
+    text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), MAX_ERROR_BODY))].clone()
+}
+
+fn whole_reply(mut r: http.HttpStream, max: u64) -> str needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let next = try { r.next_chunk()? } catch { e => fail http_failure(e) }
+        let .Some(chunk) = next else { break }
+        out.push_bytes(chunk)
+        if out.len() > max { fail Failure { text: "MCP JSON response exceeds $max bytes" } }
+    }
+    let text = std.text.from_utf8_lossy(out)
+    if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text }
+}
+
+/// Reads an event stream until request `id` is answered or the server ends it.
+fn Server.listen_on(mut s: Server, mut r: http.HttpStream, id: u64, mut events: Events, stop: Option<std.tasks.CancelToken>) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    while !s.replies.contains(id) {
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let next = try { r.next_chunk_with_cancel(stop ?? never.token())? } catch { e => fail http_failure(e) }
+        let .Some(chunk) = next else { break }
+        for ev in events.feed(chunk)? {
+            if ev.data.is_empty() { continue }
+            let answer = s.take(ev.data)
+            let none: Vec<(str, str)> = []
+            if !answer.is_empty() { let _ = try s.post(answer, 0, none, .None) }
+        }
+    }
+}
+
+/// Asks for the rest of a stream the server closed before it answered request `id`.
+fn Server.resume(mut s: Server, id: u64, mut events: Events, stop: Option<std.tasks.CancelToken>) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    for _ in 0..MAX_RESUMES {
+        if s.replies.contains(id) || events.last_id.is_empty() || s.version == STATELESS { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(events.retry_ms, 5000).to_i64()))
+        let .Some(req) = head(s, http.ClientRequest.get(s.config.url)) else { return }
+        req = http.ClientRequest.with_header(move req, "last-event-id", events.last_id) ?? return
+        let r = try { http.HttpStream.open(req, chosen_policy(s.config.url))? } catch { e => fail http_failure(e) }
+        defer http.HttpStream.close(move r)
+        if !r.is_ok() { return }
+        s.listen_on(mut r, id, mut events, stop)?
+    }
+}
+
+fn Server.post_once(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: Option<std.tasks.CancelToken>) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.renew()
+    pi.proxy.secure(s.config.url)
+    let .Some(req) = head(s, http.ClientRequest.post(s.config.url).with_json_body(body)) else {
+        fail Failure { text: "a configured header is not valid" }
+    }
+    for (name, value) in extra {
+        req = http.ClientRequest.with_header(move req, name, value) ?? fail Failure { text: "invalid header $name" }
+    }
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let token = stop ?? never.token()
+    let r = try { http.HttpStream.open_with_cancel(req, chosen_policy(s.config.url), token)? } catch { e => fail http_failure(e) }
+    defer http.HttpStream.close(move r)
+    // The stateless revision has no sessions.
+    if s.version != STATELESS { if r.header("mcp-session-id") is .Some(sid) { s.session = sid.clone() } }
+    if r.header("www-authenticate") is .Some(wanted) { s.challenge = wanted.clone() }
+    if !r.is_ok() {
+        let status = r.status()
+        let text = excerpt(mut r)
+        // An error reply may still be a JSON-RPC one, unless it speaks of the token or the session.
+        if id > 0 && status != 401 && !(status == 404 && !s.session.is_empty()) { let _ = s.take(text) }
+        if s.replies.contains(id) { return }
+        fail Failure { text: if text.is_empty() { "MCP HTTP request failed with status $status" } else { "MCP HTTP request failed with status $status: $text" }, status }
+    }
+    if id == 0 { return }
+    if r.status() == 202 { fail Failure { text: "MCP server accepted the request without a response" } }
+    let kind = r.header("content-type") ?? ""
+    if !std.text.lower(kind).starts_with("text/event-stream") {
+        let _ = s.take(whole_reply(mut r, s.max_message)?)
+        return
+    }
+    let events = Events { max: s.max_message }
+    s.listen_on(mut r, id, mut events, stop)?
+    s.resume(id, mut events, stop)?
+    if !s.replies.contains(id) { fail Failure { text: "MCP response stream failed: stream ended without a response" } }
+}
+
+/// `object` with `members`, JSON text of members without braces, appended.
+fn with_members(object: str, members: str) -> str {
+    let body = object.trim()
+    if members.is_empty() { return body.clone() }
+    let inner = body[1..body.len() - 1].trim()
+    if inner.is_empty() { "{$members}" } else { "{$inner,$members}" }
+}
+
+fn Server.meta(s: Server, id: u64, method: str) -> str {
+    let out: Vec<str> = []
+    if method == "tools/call" { out.push("\"progressToken\":$id") }
+    if s.version == STATELESS {
+        out.push("\"io.modelcontextprotocol/protocolVersion\":\"$STATELESS\"")
+        out.push("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"pi\",\"version\":\"${pi.VERSION}\"}")
+        out.push("\"io.modelcontextprotocol/clientCapabilities\":{\"roots\":{}}")
+        // Stateless servers send log messages only for requests that ask for them.
+        if !s.dir.is_empty() { out.push("\"io.modelcontextprotocol/logLevel\":\"info\"") }
+    }
+    std.text.join(out, ",")
+}
+
+/// Sends a request and returns its id; stdio requests can then be answered in any order.
+/// `params` is a JSON object, or "" for none.
+pub fn Server.send(mut s: Server, method: str, params: str) -> u64 needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.submit(Sent { method: method.clone(), params: params.clone() }, "", .None)?
+}
+
+/// Like [[Server.send]], but over HTTP `stop` ends the response stream, which blocks this call.
+pub fn Server.send_until(mut s: Server, method: str, params: str, stop: std.tasks.CancelToken) -> u64 needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.submit(Sent { method: method.clone(), params: params.clone() }, "", .Some(stop))?
+}
+
+fn Server.submit(mut s: Server, move sent: Sent, more: str, stop: Option<std.tasks.CancelToken>) -> u64 needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let id = s.next_id
+    s.next_id += 1
+    let method = sent.method.clone()
+    let params = sent.params.clone()
+    let body = s.body(id, method, params, more)
+    s.asked.insert(id, move sent)
+    if s.config.url.is_empty() { s.write(body)? } else { s.post(body, id, s.mirrored(method, params), stop)? }
+    id
+}
+
+fn Server.body(s: Server, id: u64, method: str, params: str, more: str) -> str {
+    let p = if params.is_empty() { "{}" } else { params.clone() }
+    let meta = s.meta(id, method)
+    p = with_members(p, more)
+    if !meta.is_empty() { p = with_members(p, "\"_meta\":{$meta}") }
+    let tail = if params.is_empty() && meta.is_empty() && more.is_empty() { "" } else { ",\"params\":$p" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\"$tail}"
+}
+
+/// The headers that repeat parts of a stateless request.
+fn Server.mirrored(s: Server, method: str, params: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.version != STATELESS { return out }
+    out = standard_headers(method, params)
+    if method != "tools/call" { return out }
+    let v = std.json.Value.parse(params) ?? return out
+    let name = pi.tool.text_at(v, "name")
+    for (tool, list) in s.bindings {
+        if tool != name { continue }
+        for h in param_headers(list, pi.tool.raw_at(v, "arguments")) { out.push(h.clone()) }
+    }
+    out
+}
+
+pub fn Server.tell(mut s: Server, method: str, params: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let tail = if params.is_empty() { "" } else { ",\"params\":$params" }
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"$method\"$tail}"
+    let none: Vec<(str, str)> = []
+    if s.config.url.is_empty() { s.write(body)? } else { s.post(body, 0, none, .None)? }
+}
+
+/// Reads what the server wrote, for up to `ns`; false once it closed its end.
+fn Server.pump(mut s: Server, ns: u64) -> bool needs { pi.World, std.tasks.Tasks } {
+    if s.kids.is_empty_linear() { return false }
+    let before = s.inbox.len()
+    let open = try { s.kids[0].read_stdout_within(mut s.inbox, ns)? > 0 } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        _ => false,
+    }
+    s.drain_errors()
+    let grew = s.inbox.len() > before
+    let at: u64 = 0
+    loop {
+        // What an earlier read already searched holds no newline.
+        let end = std.bytes.find_byte(s.inbox, std.num.max<u64>(at, std.num.min<u64>(before, s.inbox.len())), s.inbox.len(), '\n')
+        if end >= s.inbox.len() { break }
+        let long = end - at > MAX_MESSAGE
+        let line = if long { "" } else { std.text.from_utf8_lossy(s.inbox.view_of()[at..end]) }
+        at = end + 1
+        if long || s.dropping { s.dropping = false; if long { s.problems.push("MCP stdio message exceeds $MAX_MESSAGE bytes") }; continue }
+        let answer = s.take(line)
+        if !answer.is_empty() { let _ = try s.write(answer) }
+    }
+    if s.inbox.len() - at > MAX_MESSAGE {
+        if !s.dropping { s.problems.push("MCP stdio message exceeds $MAX_MESSAGE bytes") }
+        s.dropping = true
+        at = s.inbox.len()
+    }
+    if at > 0 {
+        let rest = s.inbox.view_of()[at..].to_vec()
+        s.inbox.clear()
+        s.inbox.push_bytes(rest)
+    }
+    open || grew
+}
+
+/// Takes in notifications that are already there.
+pub fn Server.poll(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.state != State.Ready { return }
+    if !s.kids.is_empty_linear() { let _ = s.pump(1000000) } else { s.drain_stream() }
+    if s.listen == 0 && s.reopen_at > 0 && std.sys.Clock.now() >= s.reopen_at {
+        s.reopen_at = 0
+        // Changes in between were missed, so the tools are listed again.
+        if (try s.subscribe()) is .Ok(_) { s.stale = true }
+    }
+}
+
+fn Server.subscribe(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.acked = false
+    s.listened = std.sys.Clock.now()
+    s.listen = s.send("subscriptions/listen", "{\"notifications\":{\"toolsListChanged\":true}}")?
+}
+
+/// The server ended the subscription. It is opened again after 1, 5 and 30 seconds, then given up.
+fn Server.unsubscribed(mut s: Server) needs { std.sys.Clock } {
+    s.listen = 0
+    s.listen_error = if s.acked { "" } else { "MCP subscription ended before the server acknowledged it" }
+    let now = std.sys.Clock.now()
+    s.ends = if now - s.listened > 30000000000 { 1 } else { s.ends + 1 }
+    s.reopen_at = match s.ends {
+        1 => now + 1000000000,
+        2 => now + 5000000000,
+        3 => now + 30000000000,
+        _ => 0,
+    }
+}
+
+/// Opens the stream an HTTP server pushes on, once, and takes in what has arrived on it.
+fn Server.drain_stream(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.config.url.is_empty() || s.listener.len_linear() == 0 || !s.config.open_stream { return }
+    if s.stream.len_linear() == 0 { s.hold_stream(); return }
+    let none: Vec<(str, str)> = []
+    loop {
+        let got = s.stream[0].events.try_recv()
+        let .Ok(data) = got else { break }
+        let answer = s.take(data)
+        if !answer.is_empty() { let _ = try s.post(answer, 0, none, .None) }
+    }
+}
+
+/// A stateless server pushes on the response of a subscription, an older one on a GET stream.
+fn Server.hold_stream(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    let headers: Vec<(str, str)> = []
+    for (name, value) in s.sent { headers.push((name.clone(), value.clone())) }
+    if !s.bearer.is_empty() { headers.push(("authorization", "Bearer ${s.bearer}")) }
+    headers.push(("accept", "application/json, text/event-stream"))
+    if !s.version.is_empty() { headers.push(("mcp-protocol-version", s.version.clone())) }
+    let body = ""
+    if s.version == STATELESS {
+        let caps = std.json.Value.parse(s.caps) ?? return
+        let .Some(tools) = caps.get_view("tools") else { return }
+        if !pi.tool.flag_at(tools, "listChanged", false) { return }
+        let id = s.next_id
+        s.next_id += 1
+        let params = "{\"notifications\":{\"toolsListChanged\":true},\"_meta\":{${s.meta(id, "subscriptions/listen")}}}"
+        body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"subscriptions/listen\",\"params\":$params}"
+        for (name, value) in s.mirrored("subscriptions/listen", params) { headers.push((name.clone(), value.clone())) }
+    } else if !s.session.is_empty() { headers.push(("mcp-session-id", s.session.clone())) }
+    let events = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    let order = Order { want: Wanted { url: s.config.url.clone(), body, headers }, events: events.sink(), stop: stop.share() }
+    let sent = s.listener[0].try_send(move order)
+    match move sent {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            .Full { item } => item.drop_order(),
+            .Closed { item } => item.drop_order(),
+        },
+    }
+    s.stream.push_linear(move Held { events, stop })
+}
+
+/// The result of request `id`.
+pub fn Server.wait(mut s: Server, id: u64) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    s.wait_unless(id, never)?
+}
+
+/// Like [[Server.wait]], but `stop` cancels the request. Answers what a stateless server asks for
+/// along the way and sends the request again until it completes.
+pub fn Server.wait_unless(mut s: Server, id: u64, stop: std.tasks.CancelSource) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let limit = s.config.timeout_ms
+    s.wait_for(id, limit, stop, { (_: str) -> () => () })?
+}
+
+/// Like [[Server.wait_unless]], and tells `told` the progress the server reports meanwhile.
+pub fn Server.wait_telling(mut s: Server, id: u64, stop: std.tasks.CancelSource, told: |str| -> ()) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let limit = s.config.timeout_ms
+    s.wait_for(id, limit, stop, told)?
+}
+
+fn Server.wait_for(mut s: Server, first: u64, limit_ms: u64, stop: std.tasks.CancelSource, told: |str| -> ()) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let w = s.waiting(first, limit_ms)
+    loop {
+        let got = s.look(mut w, stop, told, 50000000)?
+        if got is .Some(v) { return v.clone() }
+    }
+}
+
+fn invalid(text: str) -> Failure { Failure { text: text.clone(), code: -32600 } }
+
+/// What to add to a request whose result asks for input, or `.None` when the result is complete.
+fn Server.follow_up(s: Server, method: str, result: std.json.Value, round: u64) -> Option<str> fails { Failure } {
+    if !result.is_object() { fail invalid("Invalid MCP $method result") }
+    let .Some(kind) = result.get_view("resultType") else { return .None }
+    let name = kind.as_str() ?? fail invalid("Unsupported MCP $method result type: ${kind.encode()}")
+    if name == "complete" { return .None }
+    if name != "input_required" { fail invalid("Unsupported MCP $method result type: $name") }
+    let out: Vec<str> = []
+    let has_requests = result.get_view("inputRequests").is_some()
+    let state = pi.tool.raw_at(result, "requestState")
+    if !state.is_empty() && !state.starts_with("\"") { fail invalid("Invalid request state in MCP $method result") }
+    if !has_requests && state.is_empty() { fail invalid("MCP $method result requires input but names neither input requests nor request state") }
+    if round + 1 >= MAX_ROUNDS { fail Failure { text: "MCP $method still asks for input after $MAX_ROUNDS rounds" } }
+    if method != "tools/call" && method != "resources/read" && method != "prompts/get" {
+        fail Failure { text: "MCP $method result asks for input, which it may not" }
+    }
+    let answers: Vec<str> = []
+    if result.get_view("inputRequests") is .Some(all) {
+        let .Object { keys, values } = all else { fail invalid("Invalid input requests in MCP $method result") }
+        for i in 0..values.len() {
+            let asked = pi.tool.text_at(values[i], "method")
+            if asked.is_empty() { fail invalid("Invalid input requests in MCP $method result") }
+            let answer = s.provide_input(asked) ?? fail Failure { text: "MCP server asked for input this client does not provide: $asked" }
+            answers.push("${pi.tool.quoted(keys[i])}:$answer")
+        }
+    }
+    out.push("\"inputResponses\":{${std.text.join(answers, ",")}}")
+    if !state.is_empty() { out.push("\"requestState\":$state") }
+    .Some(std.text.join(out, ","))
+}
+
+pub fn Server.ask(mut s: Server, method: str, params: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let id = s.send(method, params)?
+    s.wait(id)?
+}
+
+fn transient(e: Failure) -> bool {
+    e.network || e.status == 408 || e.status == 429 || (e.status >= 500 && e.status != 501)
+}
+
+/// A request that only reads, so it is safe to send once more after a transient HTTP error.
+pub fn Server.ask_again(mut s: Server, method: str, params: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let first = try s.ask(method, params)
+    match first {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e.status == 0 || !transient(e) { fail e.clone() }
+            std.sys.Clock.sleep(std.time.millis(250))
+            s.ask(method, params)?
+        }
+    }
+}
+
+pub fn Server.ping(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let _ = s.ask(if s.version == STATELESS { "server/discover" } else { "ping" }, "")?
+}
+
+// ---- lists and reads ----
+
+pub struct Page { items: Vec<std.json.Value>, next: str = "" }
+
+fn is_entry(method: str, item: std.json.Value) -> bool {
+    if !item.is_object() { return false }
+    if method == "tools/list" {
+        let .Some(name) = item.get_view("name") else { return false }
+        let .Some(schema) = item.get_view("inputSchema") else { return false }
+        return name.is_str() && schema.is_object()
+    }
+    let .Some(uri) = item.get_view(if method == "resources/list" { "uri" } else { "uriTemplate" }) else { return false }
+    let named = if item.get_view("name") is .Some(n) { n.is_str() } else { true }
+    uri.is_str() && named
+}
+
+/// One page of `tools/list`, `resources/list` or `resources/templates/list`.
+pub fn Server.page(mut s: Server, method: str, key: str, cursor: str) -> Page needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let r = s.ask_again(method, if cursor.is_empty() { "" } else { "{\"cursor\":${pi.tool.quoted(cursor)}}" })?
+    let .Some(list) = r.get_view(key) else { fail invalid("Invalid MCP $method result") }
+    if !list.is_array() { fail invalid("Invalid MCP $method result") }
+    let out = Page { items: [] }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { break }
+        if !is_entry(method, item) { fail invalid("Invalid entry in MCP $method result") }
+        // `name` is required by the specification, but some servers omit it; the URI stands in.
+        let whole = item.to_owned()
+        if method != "tools/list" && item.get_view("name").is_none() {
+            let uri = pi.tool.raw_at(item, if method == "resources/list" { "uri" } else { "uriTemplate" })
+            whole = std.json.Value.parse(with_members(item.encode(), "\"name\":$uri")) ?? item.to_owned()
+        }
+        out.items.push(move whole)
+    }
+    // Some servers end pagination with `null` or "" instead of leaving the cursor out.
+    if r.get_view("nextCursor") is .Some(next) {
+        if !next.is_null() { out.next = next.as_str() ?? fail invalid("Invalid MCP $method cursor") }
+    }
+    out
+}
+
+pub fn Server.list(mut s: Server, method: str, key: str) -> Vec<std.json.Value> needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let cursor = ""
+    for _ in 0..MAX_PAGES {
+        let p = s.page(method, key, cursor)?
+        for item in p.items { out.push(item.clone()) }
+        if p.next.is_empty() { return out }
+        if seen.contains(p.next) { fail Failure { text: "MCP $method returned duplicate cursor: ${p.next}" } }
+        seen.push(p.next.clone())
+        cursor = p.next.clone()
+    }
+    fail Failure { text: "MCP $method exceeded $MAX_PAGES pages" }
+}
+
+pub fn Server.read(mut s: Server, uri: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let r = s.ask_again("resources/read", "{\"uri\":${pi.tool.quoted(uri)}}")?
+    let .Some(list) = r.get_view("contents") else { fail invalid("Invalid MCP resources/read result") }
+    if !list.is_array() { fail invalid("Invalid MCP resources/read result") }
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { break }
+        if !text_member(c, "uri") || !(text_member(c, "text") || text_member(c, "blob")) { fail invalid("Invalid contents in MCP resources/read result") }
+    }
+    r
+}
+
+/// Refuses a `tools/call` result whose content is not a list.
+pub fn call_result(r: std.json.Value) -> std.json.Value fails { Failure } {
+    if !r.is_object() { fail invalid("Invalid MCP tools/call result") }
+    if r.get_view("content") is .Some(c) { if !c.is_array() { fail invalid("Invalid MCP tools/call result") } }
+    r.clone()
+}
+
+/// Calls a tool and waits for its result. `args` is a JSON object, or "" for none.
+pub fn Server.call(mut s: Server, tool: str, args: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let id = s.send("tools/call", call_params(tool, args))?
+    call_result(s.wait(id)?)?
+}
+
+pub fn call_params(tool: str, args: str) -> str {
+    let rest = if args.is_empty() { "" } else { ",\"arguments\":$args" }
+    "{\"name\":${pi.tool.quoted(tool)}$rest}"
+}
+
+// ---- connection ----
+
+fn Server.learn(mut s: Server, r: std.json.Value, info: str) {
+    s.instructions = pi.tool.text_at(r, "instructions")
+    s.caps = pi.tool.raw_at(r, "capabilities")
+    s.resources = false
+    if r.get_view("capabilities") is .Some(c) { s.resources = c.get_view("resources").is_some() }
+    let v = std.json.Value.parse(info) ?? return
+    s.server_name = pi.tool.text_at(v, "name")
+    s.server_version = pi.tool.text_at(v, "version")
+}
+
+fn text_member(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.is_str()
+}
+
+fn optional_text(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return true }
+    x.is_str()
+}
+
+fn Server.discover(mut s: Server, limit_ms: u64) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.version = STATELESS
+    s.session = ""
+    let id = s.send("server/discover", "")?
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let r = s.wait_for(id, limit_ms, never, { (_: str) -> () => () })?
+    let bad = invalid("Invalid MCP server/discover result")
+    let .Some(versions) = r.get_view("supportedVersions") else { fail bad.clone() }
+    let .Some(caps) = r.get_view("capabilities") else { fail bad.clone() }
+    let names = pi.tool.strings_at(r, "supportedVersions")
+    if !versions.is_array() || names.len() != versions.len() || !caps.is_object() || !optional_text(r, "instructions") { fail bad.clone() }
+    if !names.contains(STATELESS) { fail Failure { text: "MCP server supports none of this client's protocol versions: ${std.text.join(names, ",")}" } }
+    let info = ""
+    if r.get_view("_meta") is .Some(m) { info = pi.tool.raw_at(m, "io.modelcontextprotocol/serverInfo") }
+    s.learn(r, info)
+}
+
+/// Starts connecting. Splitting this from [[Server.finish]] lets slow servers start side by side.
+pub fn Server.begin(mut s: Server, home: str) -> u64 needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.error = ""
+    s.errors = ""
+    s.version = ""
+    if !s.config.url.is_empty() {
+        s.sent = []
+        for (name, raw) in s.config.headers { s.sent.push((name.clone(), pi.resolve_value(raw))) }
+        if signs_in(s.config) { s.bearer = pi.oauth.bearer(pi.oauth.client_of(s.dir, s.config)) }
+        // HTTP requests block, so [[Server.finish]] sends them and can try again.
+        return 0
+    }
+    s.spawn(home)?
+    s.open()?
+}
+
+fn Server.open(mut s: Server) -> u64 needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.version = ""
+    if s.config.stateless { s.discover(s.config.timeout_ms)?; return 0 }
+    s.send("initialize", "{\"protocolVersion\":\"$LATEST\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"pi\",\"version\":\"${pi.VERSION}\"}}")?
+}
+
+/// Reads the reply to `initialize`; `.Some` says why the server may speak the stateless revision instead.
+fn Server.initialized(mut s: Server, id: u64) -> Option<Failure> needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let first = try s.wait(id)
+    let r = match first {
+        .Ok(r) => r,
+        .Err(e) => {
+            // Only a server that answered with an error may speak the stateless revision instead.
+            if e.code == 0 { fail e.clone() }
+            return .Some(e.clone())
+        }
+    }
+    let version = pi.tool.text_at(r, "protocolVersion")
+    let good = if r.get_view("serverInfo") is .Some(i) { text_member(i, "name") && text_member(i, "version") } else { false }
+    let caps = if r.get_view("capabilities") is .Some(c) { c.is_object() } else { false }
+    if !good || !caps || !text_member(r, "protocolVersion") || !optional_text(r, "instructions") { fail invalid("Invalid MCP initialize result") }
+    if version == STATELESS { return .Some(Failure { text: "MCP server answered initialize with the stateless protocol revision", code: -32022 }) }
+    if !KNOWN.split(" ").contains(version) { fail Failure { text: "MCP server selected unsupported protocol version $version" } }
+    s.version = version
+    s.learn(r, pi.tool.raw_at(r, "serverInfo"))
+    s.tell("notifications/initialized", "")?
+    .None
+}
+
+/// The rest of the handshake: the reply to `initialize`, or `server/discover` when the server refuses it.
+fn Server.shake(mut s: Server, id: u64) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if id == 0 { return }
+    let other = s.initialized(id)?
+    let .Some(first) = other else { return }
+    let stateless = first.code == -32020 || first.code == -32021 || first.code == -32022
+    let limit = if stateless { s.config.timeout_ms } else { std.num.min<u64>(s.config.timeout_ms, DISCOVER_MS) }
+    let second = try s.discover(limit)
+    let .Err(e) = second else { return }
+    let answered = e.code != 0
+    if stateless && !answered && !e.lost { fail e.clone() }
+    let text = if stateless && answered { e.text.clone() } else { first.text.clone() }
+    fail Failure { text, code: first.code, status: first.status, rejected: true, silent: e.timeout }
+}
+
+fn Server.attempt(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let done = try s.shake(id)
+    let .Err(e) = done else { return }
+    // A stdio server that only speaks the stateless revision may exit after rejecting `initialize`, or
+    // refuse it on that process. Start it once more; not one that ignored the request.
+    if !e.rejected || e.silent || s.config.command.is_empty() { fail e.clone() }
+    s.stop()
+    s.spawn(home)?
+    if (try s.discover(std.num.min<u64>(s.config.timeout_ms, DISCOVER_MS))) is .Err(_) { fail e.clone() }
+}
+
+/// Starts connecting unless a connection is already under way.
+pub fn Server.start(mut s: Server, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if s.pending.is_some() { return }
+    let id = s.begin(home)?
+    s.pending = .Some(id)
+    s.started = std.sys.Clock.now()
+}
+
+/// True while the server's process has not answered `initialize`.
+pub fn Server.starting(s: Server) -> bool {
+    s.state == State.Idle && (if s.pending is .Some(id) { id > 0 && !s.replies.contains(id) } else { false })
+}
+
+/// Finishes a started connection, waiting until `deadline` (a monotonic time, 0 for not at all, the
+/// largest for as long as the server's own timeout). False when the server has not answered by then.
+pub fn Server.join(mut s: Server, deadline: u64, home: str, stop: std.tasks.CancelToken) -> bool needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let .Some(id) = s.pending else { return true }
+    let now = std.sys.Clock.now()
+    let limit = s.config.timeout_ms
+    if deadline != std.u32.MAX_U64 {
+        if id > 0 {
+            loop {
+                let open = s.pump(if deadline > std.sys.Clock.now() { 20000000 } else { 1000000 })
+                if s.replies.contains(id) || !open { break }
+                if std.sys.Clock.now() >= deadline { return false }
+            }
+        } else if !s.config.url.is_empty() {
+            // HTTP requests block, so the wait is their time limit.
+            if deadline <= now { return false }
+            s.config.timeout_ms = std.num.min<u64>(limit, (deadline - now) / 1000000 + 1)
+        }
+    }
+    let done = try s.finish_until(id, home, stop)
+    let capped = s.config.timeout_ms < limit
+    s.config.timeout_ms = limit
+    s.pending = .None
+    match done {
+        .Ok(_) => true,
+        .Err(e) => {
+            if !(capped && e.timeout) { fail e.clone() }
+            s.stop()
+            false
+        }
+    }
+}
+
+pub fn Server.finish(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    s.finish_until(id, home, never.token())?
+}
+
+/// [[Server.finish]] that `stop` ends while it waits to try again.
+pub fn Server.finish_until(mut s: Server, id: u64, home: str, stop: std.tasks.CancelToken) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if s.config.url.is_empty() {
+        s.attempt(id, home)?
+        s.ready()?
+        return
+    }
+    // HTTP servers that are restarting or overloaded are worth another attempt.
+    let delays: Vec<u64> = [250, 1000]
+    let tries: u64 = 0
+    loop {
+        let tried = try { let n = s.open()?; s.attempt(n, home)? }
+        let .Err(e) = tried else { break }
+        if tries == delays.len() || !transient(e) { fail e.clone() }
+        let until = std.sys.Clock.now() + delays[tries] * 1000000
+        while std.sys.Clock.now() < until {
+            if stop.is_cancelled() { fail e.clone() }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        tries += 1
+        s.stop()
+    }
+    s.ready()?
+}
+
+fn Server.ready(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.state = State.Ready
+    // A new session needs a new stream.
+    while s.stream.len_linear() > 0 { let h = s.stream.pop_linear() ?? break; h.end() }
+    s.drain_stream()
+    // Stateless servers report tool changes only on a subscription.
+    // ponytail: stdio only; an HTTP stream would need a reader of its own.
+    let caps = std.json.Value.parse(s.caps) ?? return
+    let .Some(tools) = caps.get_view("tools") else { return }
+    if s.version == STATELESS && s.config.url.is_empty() && pi.tool.flag_at(tools, "listChanged", false) {
+        s.ends = 0
+        s.subscribe()?
+    }
+}
+
+/// Records why a connection failed.
+pub fn Server.fault(mut s: Server, f: Failure) needs { pi.World, std.tasks.Tasks } {
+    s.stop()
+    s.state = if f.status == 401 { State.SignIn } else { State.Failed }
+    s.error = f.text.clone()
+}
+
+fn Server.offers_tools(s: Server) -> bool {
+    let caps = std.json.Value.parse(s.caps) ?? return false
+    caps.get_view("tools").is_some()
+}
+
+/// The boolean hints of a tool's annotations as JSON, "" without any.
+fn hints(tool: std.json.Value) -> str {
+    let .Some(all) = tool.get_view("annotations") else { return "" }
+    let out: Vec<str> = []
+    for key in ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"] {
+        if all.get_view(key) is .Some(.Bool(b)) { out.push("\"$key\":${if b { "true" } else { "false" }}") }
+    }
+    if out.len() == 0 { "" } else { "{${std.text.join(out, ",")}}" }
+}
+
+/// Every tool the server lists, named and exposed as configured, except hidden ones.
+pub fn Server.tools(mut s: Server, taken: Vec<pi.tool.Def>) -> Vec<pi.tool.Def> needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let found: Vec<pi.tool.Def> = []
+    let used = taken.clone()
+    s.stale = false
+    s.excluded.clear()
+    s.listed.clear()
+    // Servers without the tools capability need not answer `tools/list`.
+    if !s.offers_tools() { return found }
+    let listed = s.list("tools/list", "tools")?
+    s.bindings.clear()
+    for t in listed {
+        let remote = pi.tool.text_at(t, "name")
+        let reach = reach_of(s.config, remote)
+        let schema = input_schema(pi.tool.raw_at(t, "inputSchema"))
+        if s.version == STATELESS && !s.config.url.is_empty() {
+            let b = header_bindings(schema)
+            if !b.problem.is_empty() { s.excluded.push("Excluded MCP tool \"$remote\": ${b.problem}"); continue }
+            if b.list.len() > 0 { s.bindings.push((remote.clone(), b.list.clone())) }
+        }
+        if !remote.is_empty() { s.listed.push(remote.clone()) }
+        if remote.is_empty() || reach == pi.tool.Reach.Hidden { continue }
+        let about = pi.tool.text_at(t, "description")
+        if about.is_empty() { about = "MCP tool $remote from server ${s.config.name}" }
+        // A provider rejects the whole request over one property name it does not take.
+        let parsed = std.json.Value.parse(schema) ?? std.json.Value.Null
+        if reach == pi.tool.Reach.Direct && !declarable(parsed) { reach = pi.tool.Reach.Codemode }
+        let d = pi.tool.Def {
+            name: tool_name(s.config.name, remote, used), about, schema,
+            output: result_schema(pi.tool.raw_at(t, "outputSchema")),
+            reach, runner: pi.tool.Runner.Mcp, server: s.config.name.clone(), remote, annotations: hints(t),
+        }
+        used.push(d.clone())
+        found.push(move d)
+    }
+    found
+}

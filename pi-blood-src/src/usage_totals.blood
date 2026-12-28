@@ -1,0 +1,27 @@
+namespace pi.usage_totals
+
+/// What a model, or the tools and summaries together, cost in this session.
+pub struct Share { key: str, cost: u64, tokens: u64 }
+
+/// The cost of each model the entries name, and of all other usage as "Tools/summaries"; the dearest first.
+pub fn breakdown(entries: Vec<pi.session.Entry>) -> Vec<Share> {
+    let out: Vec<Share> = []
+    for e in entries {
+        if e.kind != "message" && e.kind != "usage" && e.kind != "compaction" && e.kind != "branch_summary" { continue }
+        let holder = std.json.Value.parse(e.raw) ?? continue
+        if e.kind == "message" { holder = std.json.Value.parse(pi.tool.raw_at(holder, "message")) ?? continue }
+        let usage = holder.get_view("usage") ?? continue
+        let role = pi.tool.text_at(holder, "role")
+        let key = if e.kind == "usage" { "${pi.tool.text_at(holder, "provider")}/${pi.tool.text_at(holder, "model")}" }
+            else if role == "assistant" {
+                let served = pi.tool.text_at(holder, "responseModel")
+                "${pi.tool.text_at(holder, "provider")}/${if served.is_empty() { pi.tool.text_at(holder, "model") } else { served }}"
+            } else if role == "toolResult" || e.kind != "message" { "Tools/summaries" } else { continue }
+        let u = pi.message.Usage.read(usage)
+        if out.find_index({ s => s.key == key }) is .Some(i) { out[i].cost += u.cost(); out[i].tokens += u.total() }
+        else { out.push(Share { key: key.clone(), cost: u.cost(), tokens: u.total() }) }
+    }
+    out.retain({ s => s.cost > 0 || s.tokens > 0 })
+    out.sort_by({ (a: Share, b: Share) -> std.Ordering => b.cost.cmp(b.cost) })
+    out
+}

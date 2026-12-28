@@ -1,0 +1,357 @@
+namespace pi.theme
+
+// Upstream's system-theme.ts: colors derived from the terminal's own. Every token has a family (its hue)
+// and contrast levels it must reach on the surfaces it is drawn on. A level is a curve from the OKLab
+// lightness of the surface to the lightness the token needs.
+
+/// family|hue|min saturation|max saturation|palette slot
+const FAMILIES: str = "neutral|231.49|0.02|0.08|8
+blue|231.49|0.1|0.68|4
+green|158.68|0.1|0.76|2
+red|20|0.1|0.92|1
+yellow|82.36|0.5|1|3
+orange|52|0.12|0.85|3
+violet|295|0.2|0.6|5
+calamine|202.43|0.1|0.74|6
+slate|231.49|0.08|0.2|4
+tblue|231.49|0.2|0.45|4
+periwinkle|263.25|0.3|0.6|6
+tviolet|295|0.4|0.75|5
+magenta|337.5|0.5|0.85|13
+tgold|82.36|0.95|1|3";
+
+const PANELS: str = "userMessageBg toolPendingBg toolSuccessBg toolErrorBg selectedBg searchMatchBg customMessageBg";
+const FOREGROUND: str = "text userMessageText toolTitle";
+
+fn family_of(token: str) -> str {
+    if "selectedBg userMessageBg border mdLink syntaxKeyword".split(" ").contains(token) { "blue" }
+    else if "searchMatchBg syntaxString".split(" ").contains(token) { "orange" }
+    else if "customMessageBg accent borderAccent customMessageLabel mdCode mdListBullet syntaxType".split(" ").contains(token) { "violet" }
+    else if "toolSuccessBg success mdCodeBlock toolDiffAdded bashMode syntaxNumber".split(" ").contains(token) { "green" }
+    else if "toolErrorBg error toolDiffRemoved".split(" ").contains(token) { "red" }
+    else if "warning mdHeading syntaxFunction".split(" ").contains(token) { "yellow" }
+    else if token == "syntaxVariable" { "calamine" }
+    else if token == "thinkingMinimal" { "slate" }
+    else if token == "thinkingLow" { "tblue" }
+    else if token == "thinkingMedium" { "periwinkle" }
+    else if token == "thinkingHigh" { "tviolet" }
+    else if token == "thinkingXhigh" { "magenta" }
+    else if token == "thinkingMax" { "tgold" }
+    else { "neutral" }
+}
+
+struct Family { hue: f64, low: f64, high: f64, slot: u64 }
+
+fn real(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+
+fn family(token: str) -> Family {
+    let name = family_of(token)
+    for line in FAMILIES.split("\n") {
+        let p = line.split("|")
+        if p[0] == name { return Family { hue: real(p[1]), low: real(p[2]), high: real(p[3]), slot: std.num.parse_u64(p[4]) ?? 0 } }
+    }
+    Family { hue: 0.0, low: 0.0, high: 0.0, slot: 0 }
+}
+
+/// Palette slots for tokens that would otherwise share a hue with a similar one.
+fn slot_of(token: str) -> u64 {
+    if token == "syntaxString" { 2 } else if token == "syntaxNumber" { 5 } else if token == "searchMatchBg" { 3 } else { family(token).slot }
+}
+
+/// name|reach on dark|curve on dark|reach on light|curve on light
+const LEVELS: str = "panel|0 0.979|0.29131 -0.39746 2.33185 -0.85524 -1.2076 0.86276|0.348 1|-3.74073 27.94549 -78.44258 112.6798 -79.60015 22.11277
+track|0 0.946|0.39028 -0.23015 0.83573 2.43829 -4.38292 2.01582|0.368 1|-5.24921 38.37322 -107.28833 152.10005 -106.17127 29.18061
+thinking0|0 0.873|0.52988 -0.05809 -0.30924 4.63567 -6.52933 2.89108|0.51 1|-28.27749 182.85284 -469.62416 603.15916 -384.59976 97.35147
+thinking1|0 0.858|0.55278 -0.03667 -0.45659 4.95347 -6.90265 3.0706|0.535 1|-37.10484 235.86282 -596.62344 754.3633 -474.00763 118.3551
+thinking2|0 0.842|0.57486 -0.01765 -0.58987 5.25227 -7.27175 3.25532|0.556 1|-59.89653 377.05024 -945.07843 1182.03145 -734.96375 181.68658
+thinking3|0 0.827|0.59621 -0.00062 -0.71148 5.53588 -7.6392 3.44606|0.58 1|-72.07122 445.84082 -1099.57352 1353.88793 -829.53392 202.26164
+thinking4|0 0.811|0.61691 0.01462 -0.82288 5.80651 -8.00641 3.64333|0.6 1|-110.14338 674.21488 -1645.75941 2004.32367 -1215.15899 293.3183
+thinking5|0 0.795|0.63702 0.02826 -0.92498 6.06465 -8.37246 3.84651|0.62 1|-175.47701 1063.54495 -2570.70594 3098.80776 -1860.15527 444.76392
+thinking6|0 0.779|0.65658 0.04044 -1.01835 6.30989 -8.73529 4.05439|0.643 1|-183.81712 1094.70055 -2602.68539 3088.71276 -1826.91131 430.75931
+subtle|0 0.848|0.56762 -0.02475 -0.5383 5.12628 -7.10931 3.17324|0.657 1|-232.85459 1376.54473 -3249.11801 3827.91186 -2248.29472 526.55751
+thumb|0 0.823|0.60323 0.00278 -0.73328 5.57157 -7.68067 3.46933|0.586 1|-82.89897 511.01355 -1255.98095 1540.76821 -940.68087 228.58523
+readable|0 0.77|0.66937 0.04704 -1.06871 6.43941 -8.9332 4.17229|0.751 1|-1554.52576 8733.56817 -19604.93507 21977.72696 -12300.99599 2749.81288
+emphasis|0 0.712|0.7303 0.07695 -1.31626 7.1681 -10.14436 4.92846|0.811 1|-4948.31942 26870.91986 -58334.48399 63280.17197 -34298.01053 7430.30146
+textOnPanel|0 0.542|0.86713 0.05232 -0.89428 4.79014 -5.5432 1.75023|0.867 1|-8570.89457 43954.60805 -90084.00702 92220.6791 -47152.15802 9632.27113
+text|0 0.5|0.89242 0.02311 -0.44862 2.34417 -0.06084 -2.63844|0.894 1|-2004.67048 6664.47299 -6060.70202 -1792.61209 5133.82359 -1939.85583";
+
+struct Curve { low: f64, high: f64, coefficients: Vec<f64> }
+
+fn curve(level: str, dark: bool) -> Curve {
+    for line in LEVELS.split("\n") {
+        let p = line.split("|")
+        if p[0] != level { continue }
+        let at: u64 = if dark { 1 } else { 3 }
+        let range = p[at].split(" ")
+        let c: Vec<f64> = []
+        let column: u64 = if dark { 2 } else { 4 }
+        for w in p[column].split(" ") { c.push(real(w)) }
+        return Curve { low: real(range[0]), high: real(range[1]), coefficients: c }
+    }
+    Curve { low: 1.0, high: 0.0, coefficients: [] }
+}
+
+struct Rule { token: str, on: Vec<str>, level: str }
+
+fn rule(mut out: Vec<Rule>, tokens: str, on: str, level: str) {
+    for t in tokens.split(" ") { out.push(Rule { token: t.clone(), on: on.split(" "), level: level.clone() }) }
+}
+
+/// In dependency order: every surface comes before the tokens drawn on it.
+fn rules() -> Vec<Rule> {
+    let r: Vec<Rule> = []
+    let tools = "toolPendingBg toolSuccessBg toolErrorBg"
+    let messages = "userMessageBg customMessageBg"
+    rule(mut r, PANELS, "background", "panel")
+    rule(mut r, "text", "background", "text")
+    rule(mut r, "text", "selectedBg", "textOnPanel")
+    rule(mut r, "userMessageText", "userMessageBg", "textOnPanel")
+    rule(mut r, "toolTitle", tools, "textOnPanel")
+    rule(mut r, "accent success error warning", "background selectedBg $tools", "readable")
+    rule(mut r, "muted", "background selectedBg customMessageBg $tools", "readable")
+    rule(mut r, "dim", "background selectedBg customMessageBg $tools", "subtle")
+    rule(mut r, "thinkingText", "background", "readable")
+    rule(mut r, "customMessageText", "customMessageBg $tools", "readable")
+    rule(mut r, "customMessageLabel", "background customMessageBg selectedBg $tools", "readable")
+    rule(mut r, "toolOutput", "background $tools", "readable")
+    rule(mut r, "mdHeading mdLink mdLinkUrl mdCode mdQuote mdCodeBlockBorder mdListBullet", "background $messages", "readable")
+    rule(mut r, "mdCodeBlock", "background $messages $tools", "readable")
+    rule(mut r, "toolDiffAdded toolDiffRemoved toolDiffContext", "background $tools", "readable")
+    rule(mut r, "syntaxComment syntaxKeyword syntaxFunction syntaxVariable syntaxString syntaxNumber syntaxType syntaxOperator syntaxPunctuation", "background $messages $tools", "readable")
+    rule(mut r, "searchMatchText", "searchMatchBg", "readable")
+    rule(mut r, "bashMode border borderAccent", "background", "readable")
+    rule(mut r, "borderMuted", "background", "subtle")
+    rule(mut r, "mdQuoteBorder mdHr", "background $messages $tools", "readable")
+    rule(mut r, "scrollbarTrack", "background", "track")
+    rule(mut r, "scrollbarThumb", "scrollbarTrack", "thumb")
+    let thinking = "thinkingOff thinkingMinimal thinkingLow thinkingMedium thinkingHigh thinkingXhigh thinkingMax".split(" ")
+    for i in 0..thinking.len() { rule(mut r, thinking[i], "background", "thinking$i") }
+    r
+}
+
+fn lightness(c: pi.color.Rgb) -> f64 { pi.color.to_oklch(pi.color.Color.Direct { rgb: c }).l }
+
+/// WCAG 2 contrast ratio, 1-21.
+pub fn contrast(first: pi.color.Rgb, second: pi.color.Rgb) -> f64 {
+    let a = 0.2126 * pi.color.linear(first.r / 255.0) + 0.7152 * pi.color.linear(first.g / 255.0) + 0.0722 * pi.color.linear(first.b / 255.0)
+    let b = 0.2126 * pi.color.linear(second.r / 255.0) + 0.7152 * pi.color.linear(second.g / 255.0) + 0.0722 * pi.color.linear(second.b / 255.0)
+    (std.f64.max(a, b) + 0.05) / (std.f64.min(a, b) + 0.05)
+}
+
+const MINIMUM: f64 = 4.5;
+
+fn white() -> pi.color.Rgb { pi.color.Rgb { r: 255.0, g: 255.0, b: 255.0 } }
+fn black() -> pi.color.Rgb { pi.color.Rgb { r: 0.0, g: 0.0, b: 0.0 } }
+
+/// Dark or light: the direction of the terminal's own foreground where text can be readable that way,
+/// else whichever of white and black has more contrast on the background.
+pub fn appearance_of(background: pi.color.Rgb, foreground: Option<pi.color.Rgb>) -> str {
+    let w = contrast(white(), background)
+    let k = contrast(black(), background)
+    if foreground is .Some(fg) {
+        let f = lightness(fg)
+        let b = lightness(background)
+        if std.f64.abs(f - b) > 0.05 {
+            if f > b && w >= MINIMUM { return "dark" }
+            if f <= b && k >= MINIMUM { return "light" }
+        }
+    }
+    if w >= k { "dark" } else { "light" }
+}
+
+fn gauss(x: f64) -> f64 { std.f64.exp(-((x - 0.5) * (x - 0.5)) / 0.125) }
+
+/// 0 at black and white, 1 at mid lightness.
+fn bell(l: f64) -> f64 {
+    let zero = gauss(0.0)
+    (gauss(l) - zero) / (1.0 - zero)
+}
+
+fn saturation_curve(f: Family, l: f64) -> f64 {
+    let floor = if f.high > 0.0 { f.low / f.high } else { 1.0 }
+    floor + (1.0 - floor) * bell(l)
+}
+
+struct Source { h: f64, s: f64, l: f64, chroma: f64 }
+
+fn source(c: pi.color.Rgb) -> Source {
+    let v = pi.color.to_okhsl(c)
+    Source { h: v.h, s: v.s, l: v.l, chroma: pi.color.to_oklch(pi.color.Color.Direct { rgb: c }).c }
+}
+
+/// The source color's hue at another lightness. Its saturation and chroma never rise above what it has.
+fn anchored(from: Source, f: Family, l: f64, saturation: f64) -> pi.color.Rgb {
+    let anchor = saturation_curve(f, from.l)
+    let falloff = if anchor > 0.0 { std.f64.min(1.0, saturation_curve(f, l) / anchor) } else { 1.0 }
+    let color = pi.color.okhsl(from.h, from.s * falloff * saturation, l)
+    let cap = from.chroma * falloff * saturation
+    let now = pi.color.to_oklch(pi.color.Color.Direct { rgb: color })
+    if now.c <= cap { color } else { pi.color.to_rgb(pi.color.Color.Oklch { l: now.l, c: cap, h: from.h }) }
+}
+
+struct Solver {
+    dark: bool,
+    background: pi.color.Rgb,
+    palette: Vec<Source>,
+    saturation: f64,
+    curves: Map<str, Curve>,
+}
+
+fn Solver.paint(s: Solver, token: str, oklab: f64) -> pi.color.Rgb {
+    let l = pi.color.okhsl_lightness(oklab)
+    let f = family(token)
+    if s.palette.len() == 0 { return pi.color.okhsl(f.hue, (f.low + (f.high - f.low) * bell(l)) * s.saturation, l) }
+    anchored(s.palette[slot_of(token)], f, l, s.saturation)
+}
+
+fn Solver.reach(s: Solver, level: str, surface: f64) -> Option<f64> {
+    let .Some(c) = s.curves.get_view(level) else { return .None }
+    if surface < c.low || surface > c.high { return .None }
+    let sum = 0.0
+    let power = 1.0
+    for k in c.coefficients { sum += k * power; power *= surface }
+    .Some(sum)
+}
+
+/// The lightness a level needs on a surface, relaxed by `t`: from 0 to 1 the strong levels move toward
+/// the readable floor, from 1 to 2 all levels move toward the surface.
+fn Solver.target(s: Solver, level: str, surface: f64, t: f64) -> Option<f64> {
+    let reached = s.reach(level, surface)
+    if reached.is_none() && t == 0.0 { return .None }
+    let extreme = if s.dark { 1.0 } else { 0.0 }
+    let distance = (reached ?? extreme) - surface
+    let floor = (s.reach(if s.dark { "readable" } else { "subtle" }, surface) ?? extreme) - surface
+    let compressed = if std.f64.abs(distance) > std.f64.abs(floor) { distance - (distance - floor) * std.f64.min(t, 1.0) } else { distance }
+    .Some(surface + compressed * (1.0 - std.f64.max(0.0, t - 1.0)))
+}
+
+/// A panel stays dark (or light) enough for white (or black) text.
+fn Solver.panel(s: Solver, token: str, l: f64) -> pi.color.Rgb {
+    let text = if s.dark { white() } else { black() }
+    let color = s.paint(token, l)
+    if contrast(text, color) >= MINIMUM { return color }
+    let low = lightness(s.background)
+    let high = l
+    for _ in 0..20u64 {
+        let middle = (low + high) / 2.0
+        if contrast(text, s.paint(token, middle)) >= MINIMUM { low = middle } else { high = middle }
+    }
+    s.paint(token, low)
+}
+
+struct Solved { ok: bool, colors: Map<str, pi.color.Rgb> }
+
+fn Solver.solve(s: Solver, all: Vec<Rule>, t: f64) -> Solved {
+    let colors = Map.new<str, pi.color.Rgb>()
+    colors.insert("background", s.background)
+    let i: u64 = 0
+    while i < all.len() {
+        let token = all[i].token.clone()
+        if colors.contains(token) { i += 1; continue }
+        let best = if s.dark { -1.0 } else { 2.0 }
+        for j in i..all.len() {
+            if all[j].token != token { continue }
+            let level = all[j].level.clone()
+            for surface in all[j].on {
+                let under = colors.get_view(surface) ?? s.background
+                let value = s.target(level, lightness(under), t) ?? return Solved { ok: false, colors }
+                if value < 0.0 || value > 1.0 { return Solved { ok: false, colors } }
+                best = if s.dark { std.f64.max(best, value) } else { std.f64.min(best, value) }
+            }
+        }
+        let color = if PANELS.split(" ").contains(token) { s.panel(token, best) } else { s.paint(token, best) }
+        colors.insert(token, color)
+        i += 1
+    }
+    Solved { ok: true, colors }
+}
+
+fn meets(c: pi.color.Rgb, surfaces: Vec<pi.color.Rgb>) -> bool {
+    for u in surfaces { if contrast(c, u) < MINIMUM { return false } }
+    true
+}
+
+/// Moves a text color toward white or black until it reaches the minimum on every surface.
+fn readable(color: pi.color.Rgb, surfaces: Vec<pi.color.Rgb>, dark: bool) -> pi.color.Rgb {
+    if meets(color, surfaces) { return color }
+    let v = pi.color.to_okhsl(color)
+    let extreme = if dark { 1.0 } else { 0.0 }
+    let end = pi.color.okhsl(v.h, v.s, extreme)
+    if !meets(end, surfaces) { return end }
+    let low = v.l
+    let high = extreme
+    for _ in 0..20u64 {
+        let middle = (low + high) / 2.0
+        if meets(pi.color.okhsl(v.h, v.s, middle), surfaces) { high = middle } else { low = middle }
+    }
+    pi.color.okhsl(v.h, v.s, high)
+}
+
+/// For terminals that reported nothing: palette indices and the default colors, which the terminal
+/// renders in its own theme.
+fn indexed(saturation: f64, scheme: str, truecolor: bool) -> Theme {
+    let t = Theme { name: SYSTEM, truecolor, values: Map.new<str, str>(), declared: scheme.clone() }
+    for token in TOKENS.split(" ") {
+        if PANELS.split(" ").contains(token) { t.values.insert(token.clone(), ""); continue }
+        let neutral = family_of(token) == "neutral"
+        t.values.insert(token.clone(), if !neutral && saturation > 0.0 { "${slot_of(token)}" } else { "" })
+        if neutral && !FOREGROUND.split(" ").contains(token) { t.dim.push(token.clone()) }
+    }
+    t
+}
+
+/// The `system` theme for what the terminal reported. `saturation` 0 is grayscale.
+pub fn system(term: Terminal, saturation: f64, scheme: str, truecolor: bool) -> Theme {
+    let amount = std.f64.min(1.0, std.f64.max(0.0, saturation))
+    let .Some(background) = term.background else { return indexed(amount, scheme, truecolor) }
+    let palette: Vec<Source> = []
+    if term.palette.len() == 16 { for c in term.palette { palette.push(source(c)) } }
+    let appearance = appearance_of(background, term.foreground)
+    let all = rules()
+    let curves = Map.new<str, Curve>()
+    let dark = appearance == "dark"
+    for r in all { if !curves.contains(r.level) { curves.insert(r.level.clone(), curve(r.level, dark)) } }
+    let floor = if dark { "readable" } else { "subtle" }
+    for level in [floor, "emphasis"] { if !curves.contains(level) { curves.insert("$level", curve(level, dark)) } }
+    let s = Solver { dark, background, palette, saturation: amount, curves }
+    let relaxation = 0.0
+    let solved = s.solve(all, 0.0)
+    if !solved.ok {
+        // Mid-gray backgrounds cannot fit every level: relax as little as possible.
+        let low = 0.0
+        let high = 2.0
+        solved = s.solve(all, high)
+        for _ in 0..20u64 {
+            let middle = (low + high) / 2.0
+            let attempt = s.solve(all, middle)
+            if attempt.ok { high = middle; solved = move attempt } else { low = middle }
+        }
+        relaxation = high
+    }
+    let t = Theme { name: SYSTEM, truecolor, values: Map.new<str, str>(), declared: appearance.clone() }
+    for token in TOKENS.split(" ") {
+        let value = match solved.colors.get_view(token) { .Some(c) => pi.color.hex(pi.color.Color.Direct { rgb: c.to_owned() }), .None => "" }
+        t.values.insert(token.clone(), value)
+    }
+    for token in FOREGROUND.split(" ") {
+        let surfaces: Vec<pi.color.Rgb> = []
+        for r in all { if r.token == token { for u in r.on { surfaces.push((solved.colors.get_view(u) ?? background).to_owned()) } } }
+        let text = solved.colors.get_view(token)
+        if term.foreground is .Some(foreground) {
+            let fits = true
+            let needed = if dark { -1.0 } else { 2.0 }
+            for surface in surfaces {
+                let value = s.target("emphasis", lightness(surface), relaxation) ?? 2.0
+                if value < 0.0 || value > 1.0 { fits = false; break }
+                needed = if dark { std.f64.max(needed, value) } else { std.f64.min(needed, value) }
+            }
+            if fits {
+                let f = lightness(foreground)
+                if (dark && f >= needed) || (!dark && f <= needed) { t.values.insert(token.clone(), ""); continue }
+                text = .Some(anchored(source(foreground), family("text"), pi.color.okhsl_lightness(needed), amount))
+            }
+        }
+        if text is .Some(c) { t.values.insert(token.clone(), pi.color.hex(pi.color.Color.Direct { rgb: readable(c, surfaces, dark) })) }
+    }
+    t
+}

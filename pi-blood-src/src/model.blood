@@ -1,0 +1,608 @@
+namespace pi.model
+
+/// Prices are USD per billion tokens, which is also billionths of a dollar per token.
+pub struct Model {
+    provider: str,
+    id: str,
+    name: str,
+    api: str,
+    base: str,
+    /// One letter per quirk: r reasoning, i images, a adaptive thinking, m `max_tokens`, s no developer role,
+    /// e no reasoning effort, t thinking cannot be off, c wants reasoning_content back, z empty signatures are fine,
+    /// u no price is known, v and w no cache read or write rate.
+    flags: str = "",
+    context: u64 = 128000,
+    max_output: u64 = 16384,
+    input: u64 = 0,
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    format: str = "",
+    /// `level=value` pairs for levels the provider names differently.
+    levels: str = "",
+    extra: str = "",
+    /// The provider quirks as upstream's `compat` JSON object, with `thinkingLevelMap` added.
+    compat: str = "",
+    /// Unresolved key and headers from `models.json`.
+    key: str = "",
+    headers: Vec<(str, str)> = [],
+    /// Order among similar matches: the lowest comes first.
+    rank: u64 = 0,
+    /// Where a local model comes from, shown in the chooser.
+    label: str = "",
+    /// `authHeader` of `models.json`: the key also goes in `Authorization: Bearer`.
+    auth_header: bool = false,
+    /// `samplingParams`, `samplingParamsByThinkingLevel`, `promptCache` and `inputLimits` as JSON objects.
+    sampling: str = "",
+    sampling_levels: str = "",
+    prompt_cache: str = "",
+    limits: str = "",
+    image_price: u64 = 0,
+}
+
+pub fn Model.has(m: Model, flag: str) -> bool { m.flags.contains(flag) }
+
+/// `inputLimits.images.resize` as JSON, or "".
+pub fn Model.resize(m: Model) -> str {
+    let v = std.json.Value.parse(m.limits) ?? return ""
+    let .Some(images) = v.get_view("images") else { return "" }
+    pi.tool.raw_at(images.to_owned(), "resize")
+}
+
+/// Dollars per million tokens as billionths per token.
+fn rate(tier: std.json.Value, key: str) -> u64 {
+    let .Some(x) = tier.get_view(key) else { return 0 }
+    ((x.as_f64() ?? 0.0) * 1000.0 + 0.5).to_u64()
+}
+
+/// The catalog's price, at the highest tier of `compat` the whole input passes.
+pub fn Model.price(m: Model, mut u: pi.message.Usage) { m.price_images(mut u, .None) }
+
+/// [[Model.price]] when the provider says how many output tokens were image tokens; without that all of them are.
+pub fn Model.price_images(m: Model, mut u: pi.message.Usage, images: Option<u64>) {
+    let input = m.input
+    let output = m.output
+    let read = m.cache_read
+    let write = m.cache_write
+    let tiers = if m.compat.contains("\"tiers\"") { std.json.Value.parse(m.compat) ?? std.json.Value.Null } else { std.json.Value.Null }
+    if tiers.get_view("tiers") is .Some(list) {
+        let above: u64 = 0
+        for i in 0..list.len() {
+            let .Some(found) = list.at_view(i) else { break }
+            let tier = found.to_owned()
+            let limit = pi.tool.count_at(tier.clone(), "inputTokensAbove", 0)
+            if u.input + u.cache_read + u.cache_write <= limit || limit < above { continue }
+            above = limit
+            input = rate(tier.clone(), "input")
+            output = rate(tier.clone(), "output")
+            read = rate(tier.clone(), "cacheRead")
+            write = rate(tier, "cacheWrite")
+        }
+    }
+    u.cost_input = u.input * input
+    let drawn = if m.image_price == 0 { 0 } else { std.num.min<u64>(images ?? u.output, u.output) }
+    u.cost_output = (u.output - drawn) * output + drawn * m.image_price
+    u.cost_read = u.cache_read * read
+    let long = std.num.min<u64>(u.cache_write_1h, u.cache_write)
+    u.cost_write = (u.cache_write - long) * write + long * input * 2
+}
+
+/// What the provider calls thinking level `level`; "" for off without a name of its own.
+pub fn Model.effort(m: Model, level: str) -> str {
+    for pair in m.levels.split(",") {
+        if pair.starts_with("$level=") { return pair[level.len() + 1..].clone() }
+    }
+    if level == "off" { "" } else { level.clone() }
+}
+
+const LEVELS: str = "off minimal low medium high xhigh max";
+
+pub fn known_level(level: str) -> bool { LEVELS.split(" ").contains(level) }
+
+/// What `thinkingLevelMap` says about `level`: `.None` when it says nothing, `.Some("")` when it says null.
+pub fn Model.mapped(m: Model, level: str) -> Option<str> {
+    let v = std.json.Value.parse(m.compat) ?? return .None
+    let .Some(map) = v.get_view("thinkingLevelMap") else { return .None }
+    let .Some(x) = map.get_view(level) else { return .None }
+    .Some(x.as_str() ?? "")
+}
+
+fn Model.offers(m: Model, level: str) -> bool {
+    if m.mapped(level) is .Some(v) { return !v.is_empty() }
+    if level == "xhigh" || level == "max" { return m.extra.split(",").contains(level) }
+    level != "off" || !m.has("t")
+}
+
+/// The thinking levels this model has, lowest first.
+pub fn Model.thinking_levels(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    if !m.has("r") { out.push("off"); return out }
+    for l in LEVELS.split(" ") { if m.offers(l) { out.push(l.clone()) } }
+    out
+}
+
+/// The nearest level this model has, looking upwards first.
+pub fn Model.clamp(m: Model, level: str) -> str {
+    let have = m.thinking_levels()
+    if have.contains(level) { return level.clone() }
+    let all = LEVELS.split(" ")
+    let .Some(at) = all.find_index({ l => l == level }) else { return if have.len() > 0 { have[0].clone() } else { "off" } }
+    for i in at..all.len() { if have.contains(all[i]) { return all[i].clone() } }
+    for i in 0..at { if have.contains(all[at - 1 - i]) { return all[at - 1 - i].clone() } }
+    if have.len() > 0 { have[0].clone() } else { "off" }
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+fn row(line: str) -> Option<Model> {
+    let c = line.split("\t")
+    if c.len() < 15 { return .None }
+    .Some(Model {
+        provider: c[0].clone(), id: c[1].clone(), name: c[2].clone(), api: c[3].clone(), base: c[4].clone(), flags: c[5].clone(),
+        context: number(c[6]), max_output: number(c[7]), input: number(c[8]), output: number(c[9]),
+        cache_read: number(c[10]), cache_write: number(c[11]), format: c[12].clone(), levels: c[13].clone(), extra: c[14].clone(),
+        compat: if c.len() > 15 { c[15].clone() } else { "" },
+        prompt_cache: if c.len() > 16 { c[16].clone() } else { "" }, limits: if c.len() > 17 { c[17].clone() } else { "" },
+    })
+}
+
+const KEYS: str = "radius=RADIUS_API_KEY mistral=MISTRAL_API_KEY azure=AZURE_OPENAI_API_KEY typesafe=TYPESAFE_API_KEY anthropic=ANTHROPIC_AUTH_TOKEN,ANTHROPIC_OAUTH_TOKEN,ANTHROPIC_API_KEY openai=OPENAI_API_KEY google=GEMINI_API_KEY ant-ling=ANT_LING_API_KEY nvidia=NVIDIA_API_KEY deepseek=DEEPSEEK_API_KEY groq=GROQ_API_KEY cerebras=CEREBRAS_API_KEY xai=XAI_API_KEY openrouter=OPENROUTER_API_KEY vercel-ai-gateway=AI_GATEWAY_API_KEY zai=ZAI_API_KEY zai-coding-cn=ZAI_CODING_CN_API_KEY minimax=MINIMAX_API_KEY minimax-cn=MINIMAX_CN_API_KEY moonshotai=MOONSHOT_API_KEY moonshotai-cn=MOONSHOT_API_KEY huggingface=HF_TOKEN fireworks=FIREWORKS_API_KEY together=TOGETHER_API_KEY baseten=BASETEN_API_KEY opencode=OPENCODE_API_KEY opencode-go=OPENCODE_API_KEY kimi-coding=KIMI_API_KEY meta=META_API_KEY cloudflare-workers-ai=CLOUDFLARE_API_KEY cloudflare-ai-gateway=CLOUDFLARE_API_KEY github-copilot=COPILOT_GITHUB_TOKEN qwen-token-plan=QWEN_TOKEN_PLAN_TEAM_API_KEY,QWEN_TOKEN_PLAN_API_KEY qwen-token-plan-cn=QWEN_TOKEN_PLAN_TEAM_CN_API_KEY,QWEN_TOKEN_PLAN_CN_API_KEY qwen-token-plan-individual=QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY,QWEN_TOKEN_PLAN_API_KEY qwen-token-plan-individual-cn=QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY,QWEN_TOKEN_PLAN_CN_API_KEY xiaomi=XIAOMI_API_KEY xiaomi-token-plan-cn=XIAOMI_TOKEN_PLAN_CN_API_KEY xiaomi-token-plan-ams=XIAOMI_TOKEN_PLAN_AMS_API_KEY xiaomi-token-plan-sgp=XIAOMI_TOKEN_PLAN_SGP_API_KEY";
+
+/// Upstream's default model of each provider, in the order providers are tried.
+const DEFAULTS: str = "amazon-bedrock=us.anthropic.claude-opus-5-5 ant-ling=Ling-3.1-flash anthropic=claude-opus-5-5 openai=gpt-6.2-sol azure=gpt-6.2-sol openai-codex=gpt-6.2-sol radius=deepseek-v4.1-flash nvidia=nvidia/nemotron-3.5-super-vl-120b-a12b deepseek=deepseek-v4-pro google=gemini-4-argon google-vertex=gemini-4-argon google-ai-ultra=gemini-helium github-copilot=gpt-6.1-sol openrouter=moonshotai/kimi-k2.7-code vercel-ai-gateway=zai/glm-5.3 xai=grok-4.7 groq=openai/gpt-oss-120b cerebras=gpt-oss-120b zai=glm-5.3 zai-coding-cn=glm-5.3 mistral=mistral-medium-latest minimax=MiniMax-M3 minimax-cn=MiniMax-M3 moonshotai=kimi-k2.7-code moonshotai-cn=kimi-k2.7-code huggingface=moonshotai/Kimi-K2.7-Code fireworks=accounts/fireworks/models/kimi-k3 together=moonshotai/Kimi-K3 baseten=zai-org/GLM-5.3 opencode=kimi-k3.1-pro opencode-go=kimi-k3.1-pro kimi-coding=kimi-for-coding meta=muse-spark-1.3 cloudflare-workers-ai=@cf/zai-org/glm-5.3 cloudflare-ai-gateway=workers-ai/@cf/zai-org/glm-5.3 qwen-token-plan=qwen3.8-max qwen-token-plan-cn=qwen3.8-max qwen-token-plan-individual=qwen3.8-max qwen-token-plan-individual-cn=qwen3.8-max xiaomi=mimo-v2.6-pro xiaomi-token-plan-cn=mimo-v2.6-pro xiaomi-token-plan-ams=mimo-v2.6-pro xiaomi-token-plan-sgp=mimo-v2.6-pro claude-code=sonnet";
+
+pub fn default_of(provider: str) -> str { paired(DEFAULTS, provider) }
+
+/// The providers with a default, in the order they are tried, then the others that `models` name.
+pub fn providers_in_order(models: Vec<Model>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in DEFAULTS.split(" ") { out.push(pair[0..pair.find("=") ?? continue].clone()) }
+    for m in models { if !out.contains(m.provider) { out.push(m.provider.clone()) } }
+    out
+}
+
+fn paired(table: str, key: str) -> str {
+    for pair in table.split(" ") { if pair.starts_with("$key=") { return pair[key.len() + 1..].clone() } }
+    ""
+}
+
+/// The catalog's entry for `id` of `provider`, without what `models.json` changes.
+pub fn builtin(provider: str, id: str) -> Option<Model> {
+    let prefix = "$provider\t$id\t"
+    for line in pi.catalog.ROWS.split("\n") { if line.starts_with(prefix) { return row(line) } }
+    .None
+}
+
+/// The environment variables that can hold `provider`'s key, the first one set winning.
+pub fn key_names(provider: str) -> Vec<str> {
+    let all = paired(KEYS, provider)
+    if all.is_empty() { [] } else { all.split(",") }
+}
+
+/// The name to tell a user to set for `provider`'s key.
+pub fn key_name(provider: str) -> str {
+    let names = key_names(provider)
+    if names.len() == 0 { "" } else { names[names.len() - 1].clone() }
+}
+
+/// The variables of `provider` that are set.
+pub fn found_keys(provider: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in key_names(provider) { if !(std.sys.Env.var(name) ?? "").is_empty() { out.push(name.clone()) } }
+    out
+}
+
+/// `provider`'s key from the environment, "" when none is set.
+pub fn env_key(provider: str) -> str needs { std.sys.Env } {
+    let found = found_keys(provider)
+    // A bearer token is a header, not an API key.
+    found.retain({ name => name != "ANTHROPIC_AUTH_TOKEN" })
+    if found.len() == 0 { return "" }
+    std.sys.Env.var(found[0]) ?? ""
+}
+
+pub struct Registry { custom: Vec<Model>, auth: std.json.Value, problems: Vec<str>, override_key: str, dir: str = "", listed_radius: bool = false, registered: Vec<(str, str)> = [], replaced: Vec<str> = [],
+    /// What `!command` values printed, "" for a failed one; a reload forgets them.
+    commands: Vec<(str, str)> = [],
+    /// The one provider `--api-key` belongs to; "" until a model is chosen.
+    override_provider: str = "",
+    /// What extensions registered with `registerVirtualModel`.
+    virtuals: Vec<Model> = [] }
+
+fn rows_of(provider: str) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for line in pi.catalog.ROWS.split("\n") {
+        if !line.starts_with("$provider\t") { continue }
+        if row(line) is .Some(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// `models.json` adds providers and models, or changes built-in ones.
+pub fn Registry.load(dir: str) -> Registry needs { pi.World, std.tasks.Tasks } { Registry.read(dir, true) }
+
+/// [[Registry.load]] from what is on disk alone: no list is fetched and no sign-in renewed.
+pub fn Registry.offline(dir: str) -> Registry needs { pi.World, std.tasks.Tasks } { Registry.read(dir, false) }
+
+/// How long a start waits for a gateway's list.
+const START_MS: u64 = 5000;
+
+/// [[Registry.load]] without the gateways' lists: a start asks for one only when its model needs it, or when
+/// there is no list at all to show.
+pub fn Registry.start(dir: str) -> Registry needs { pi.World, std.tasks.Tasks } { Registry.read(dir, true, false) }
+
+/// Fetches the gateway list that a resumed or saved (provider, id) is missing from; returns what failed.
+pub fn Registry.discover(mut r: Registry, wanted: Vec<(str, str)>) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let failed: Vec<str> = []
+    let asked: Vec<str> = []
+    for (provider, id) in wanted {
+        if id.is_empty() || asked.contains(provider) || pi.radius.gateway_of(r.dir, provider).is_empty() || std.sys.Env.var("PI_OFFLINE").is_some() { continue }
+        if r.all().any({ m => m.provider == provider && m.id == id }) || !r.configured(provider) { continue }
+        asked.push(provider.clone())
+        let began = std.sys.Clock.now()
+        if !pi.radius.refresh(r.dir, provider, .None, START_MS).is_empty() { failed.push(r.unlisted(provider, began)) }
+        let fresh = Registry.start(r.dir)
+        fresh.override_key = r.override_key.clone()
+        r = move fresh
+    }
+    failed
+}
+
+fn Registry.unlisted(r: Registry, provider: str, began: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    let name = r.display_name(provider)
+    if std.sys.Clock.now() - began >= START_MS * 1000000 { "The $name model catalog refresh timed out." } else { "Could not refresh the $name model catalog." }
+}
+
+fn Registry.read(dir: str, network: bool, lists: bool = true) -> Registry needs { pi.World, std.tasks.Tasks } {
+    let r = Registry { custom: [], auth: std.json.Value.Null, problems: [], override_key: "", dir: dir.clone() }
+    let saved = std.sys.Fs.read_text("$dir/auth.json") ?? "{}"
+    r.auth = std.json.Value.parse(saved) ?? { r.problems.push("auth.json is not valid JSON"); std.json.Value.Null }
+    let listed = radius_list(mut r, network && (lists || pi.radius.listed(dir).is_some()))
+    let file = pi.models_config.load(dir)
+    let errors: Vec<str> = []
+    if !file.error.is_empty() { errors.push(file.error.clone()) }
+    for (provider, config) in file.providers {
+        let gateway = provider != "radius" && pi.tool.text_at(config, "oauth") == "radius"
+        let base = if gateway { gateway_list(mut r, provider, network) } else if provider == "radius" && r.listed_radius { listed.clone() } else { pi.remote_catalog.overlaid(dir, provider, rows_of(provider), pi.remote_catalog.GENERATED_MS) }
+        match pi.models_config.compose(provider, config, base) {
+            .Ok(models) => for m in models { r.custom.push(m.clone()) }
+            .Err(why) => errors.push("Provider \"$provider\": $why")
+        }
+    }
+    if errors.len() > 0 { r.problems.push("models.json error: ${std.text.join(errors, "\n\n")}") }
+    for provider in pi.remote_catalog.saved(dir) {
+        if file.providers.find_index({ p => p.0 == provider }) is .Some(_) { continue }
+        for m in pi.remote_catalog.overlaid(dir, provider, rows_of(provider), pi.remote_catalog.GENERATED_MS) { r.custom.push(m.clone()) }
+    }
+    for m in listed { if r.custom.find_index({ o => o.provider == m.provider && o.id == m.id }).is_none() { r.custom.push(m.clone()) } }
+    for m in pi.claude_cli.models() { r.custom.push(m.clone()) }
+    pi.openrouter.apply(mut r)
+    r
+}
+
+/// An extension's `registerProvider`: `config` in the shape of a `models.json` provider, over what `r` has of it.
+/// Models it lists replace the provider's; the `modelOverrides` of `models.json` still apply.
+pub fn add_provider(mut r: Registry, provider: str, config: std.json.Value) needs { pi.World, std.tasks.Tasks } {
+    let base = r.all()
+    base.retain({ m => m.provider == provider })
+    let listed: Vec<str> = []
+    if config.get_view("models") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { listed.push(pi.tool.text_at(x.to_owned(), "id")) } }
+    }
+    // A registration that lists models replaces the last one: nothing it leaves out, such as `api`, comes from that.
+    if listed.len() > 0 && r.registered.any({ p => p.0 == provider }) { base.retain({ m => pi.model.builtin(provider, m.id).is_some() }) }
+    match pi.models_config.compose(provider, config, base) {
+        .Ok(models) => {
+            let own = models.clone()
+            if listed.len() > 0 { own.retain({ m => listed.contains(m.id) }) }
+            for (name, cfg) in pi.models_config.load(r.dir).providers {
+                if name != provider { continue }
+                let .Some(over) = cfg.get_view("modelOverrides") else { continue }
+                let only = std.json.Value.parse("{\"modelOverrides\":${over.encode()}}") ?? continue
+                if pi.models_config.compose(provider, only, own) is .Ok(changed) { own = changed.clone() }
+            }
+            r.custom.retain({ m => m.provider != provider })
+            if listed.len() > 0 { r.replaced.push(provider.clone()) }
+            for m in own { r.custom.push(m.clone()) }
+            r.registered.push((provider.clone(), config.encode()))
+        }
+        .Err(why) => r.problems.push("Provider \"$provider\": $why")
+    }
+}
+
+/// The files read again, with what extensions registered put back over them.
+pub fn Registry.reloaded(r: Registry, network: bool = true) -> Registry needs { pi.World, std.tasks.Tasks } {
+    let fresh = Registry.read(r.dir, network)
+    fresh.override_key = r.override_key.clone()
+    fresh.override_provider = r.override_provider.clone()
+    fresh.virtuals = r.virtuals.clone()
+    for (provider, config) in r.registered { add_provider(mut fresh, provider, std.json.Value.parse(config) ?? continue) }
+    fresh
+}
+
+/// The models of another Radius gateway, from the account signed in there.
+fn gateway_list(mut r: Registry, id: str, network: bool) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if network && pi.radius.missing(r.dir, id) && std.sys.Env.var("PI_OFFLINE").is_none() {
+        let why = pi.radius.refresh(r.dir, id)
+        if !why.is_empty() { r.problems.push(why) }
+    }
+    pi.radius.listed(r.dir, id) ?? []
+}
+
+/// The account's Radius models, which replace the built-in ones.
+fn radius_list(mut r: Registry, network: bool) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if network && pi.radius.missing(r.dir) && std.sys.Env.var("PI_OFFLINE").is_none() {
+        let why = pi.radius.refresh(r.dir)
+        if !why.is_empty() { r.problems.push(why) }
+    }
+    let list = pi.radius.listed(r.dir) ?? return []
+    r.listed_radius = true
+    list.clone()
+}
+
+/// The account settings a Cloudflare provider needs, "" for one that is set nowhere; [] for other providers.
+pub fn Registry.cloudflare_env(r: Registry, provider: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let names: Vec<str> = match provider {
+        "cloudflare-workers-ai" => ["CLOUDFLARE_ACCOUNT_ID"]
+        "cloudflare-ai-gateway" => ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"]
+        _ => []
+    }
+    let env = if r.stored(provider) is .Some(a) { if a.get_view("env") is .Some(e) { e.to_owned() } else { std.json.Value.Null } } else { std.json.Value.Null }
+    let out: Vec<(str, str)> = []
+    for name in names {
+        let value = pi.tool.text_at(env, name)
+        if value.is_empty() { value = std.sys.Env.var(name) ?? "" }
+        out.push((name.clone(), value))
+    }
+    out
+}
+
+/// The key a stored credential or `models.json` gives, "" when it does not resolve.
+fn resolved(raw: str, own: std.json.Value) -> str needs { pi.World, std.tasks.Tasks } { pi.models_config.value(raw, own) ?? "" }
+
+/// The stored credential of `provider`, which owns it: a key in `models.json` or the environment does not stand in.
+fn Registry.stored(r: Registry, provider: str) -> Option<std.json.Value> {
+    let found = r.auth.get_view(provider) ?? return .None
+    .Some(found.to_owned())
+}
+
+fn Registry.overrides(r: Registry, provider: str) -> bool {
+    !r.override_key.is_empty() && (r.override_provider.is_empty() || r.override_provider == provider)
+}
+
+/// Runs the `!command` key that requests to `m` need, once.
+pub fn Registry.run_commands(mut r: Registry, m: Model) needs { pi.World, std.tasks.Tasks } {
+    let wanted: Vec<str> = [m.key.clone()]
+    if r.stored(m.provider) is .Some(a) { wanted.push(pi.tool.text_at(a, "key")) }
+    for raw in wanted {
+        if !raw.starts_with("!") || r.commands.any({ c => c.0 == raw }) { continue }
+        r.commands.push((raw.clone(), resolved(raw, std.json.Value.Null)))
+    }
+}
+
+fn Registry.value(r: Registry, raw: str, own: std.json.Value) -> str needs { pi.World, std.tasks.Tasks } {
+    for (command, printed) in r.commands { if command == raw { return printed.clone() } }
+    resolved(raw, own)
+}
+
+/// The key for `m`, or "" when none is configured. A key given on the command line wins. Without `renew`, a sign-in
+/// that ran out is given as stored.
+pub fn Registry.key(r: Registry, m: Model, renew: bool = true) -> str needs { pi.World, std.tasks.Tasks } {
+    if r.overrides(m.provider) { return r.override_key.clone() }
+    // A placeholder that says "ready"; `claude` holds the credential and nothing sends this.
+    if m.provider == pi.claude_cli.ID { return "claude-program" }
+    if r.cloudflare_env(m.provider).any({ x => x.1.is_empty() }) { return "" }
+    if r.stored(m.provider) is .Some(a) {
+        if pi.tool.text_at(a, "type") == "oauth" {
+            // An extension's sign-in keeps the key its `getApiKey` made.
+            if !pi.tool.text_at(a, "apiKey").is_empty() { return pi.tool.text_at(a, "apiKey") }
+            let token = match if renew { pi.login.token(r.dir, m.provider, "") } else { pi.login.held(r.dir, m.provider) } {
+                .Ok(access) => access.clone()
+                .Err(_) => ""
+            }
+            // A sign-in of an extension's provider that was not made here.
+            return if token.is_empty() && r.registered.any({ p => p.0 == m.provider }) { pi.tool.text_at(a, "access") } else { token }
+        }
+        let raw = pi.tool.text_at(a, "key")
+        if !raw.is_empty() {
+            let own = if a.get_view("env") is .Some(e) { e.to_owned() } else { std.json.Value.Null }
+            return r.value(raw, own)
+        }
+    }
+    if !m.key.is_empty() { return r.value(m.key, std.json.Value.Null) }
+    if m.provider == "anthropic" { return pi.anthropic.env_key() }
+    if m.provider == "google-vertex" { return std.sys.Env.var_non_empty("GOOGLE_CLOUD_API_KEY") ?? pi.vertex.ambient_with(r.stored_env(m.provider)) }
+    if m.provider == pi.bedrock.PROVIDER { return pi.aws.ambient(r.stored_env(m.provider)) }
+    env_key(m.provider)
+}
+
+/// The variables stored with a provider's credential.
+pub fn Registry.stored_env(r: Registry, provider: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let stored = r.stored(provider) ?? return out
+    let env = stored.get_view("env") ?? return out
+    if env.to_owned() is .Object { keys, values } {
+        for i in 0..values.len() { if values[i].as_str() is .Some(s) { out.push((keys[i].clone(), s.clone())) } }
+    }
+    out
+}
+
+/// The name of a provider: the one `models.json` or an extension gives it, else the built-in one.
+pub fn Registry.display_name(r: Registry, id: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let configs = pi.models_config.load(r.dir).providers
+    for (name, config) in r.registered { if name == id { configs.push((name.clone(), std.json.Value.parse(config) ?? std.json.Value.Null)) } }
+    let shown = ""
+    for (name, config) in configs {
+        if name != id { continue }
+        let own = pi.tool.text_at(config, "name")
+        // An extension that names only its sign-in names the provider by it.
+        let signed = config.get_view("hooks").map({ move h => h.to_owned() }) ?? std.json.Value.Null
+        let oauth = signed.get_view("oauth").map({ move o => pi.tool.text_at(o.to_owned(), "name") }) ?? ""
+        if !own.is_empty() { shown = pi.ansi.clean(own) } else if !oauth.is_empty() && shown.is_empty() { shown = pi.ansi.clean(oauth) }
+    }
+    if shown.is_empty() { pi.providers.display_name(id) } else { shown }
+}
+
+/// `m` with the header values that need the variables stored with the provider's key filled in.
+pub fn Registry.with_env(r: Registry, m: Model) -> Model needs { pi.World, std.tasks.Tasks } {
+    let out = m.clone()
+    if m.base.contains("{CLOUDFLARE_") {
+        for (name, value) in r.cloudflare_env(m.provider) {
+            if !value.is_empty() { out.base = std.text.replace(out.base, "{$name}", value) }
+        }
+    }
+    let stored = r.stored(m.provider) ?? return out
+    let env = stored.get_view("env") ?? return out
+    let own = env.to_owned()
+    out.headers = []
+    for (name, raw) in m.headers {
+        let value = if raw.starts_with("!") { raw.clone() } else { std.text.replace(resolved(raw, own.clone()), "$$", "$$$$") }
+        out.headers.push((name.clone(), value))
+    }
+    out
+}
+
+/// The headers `models.json` gives `m`, resolved; `authHeader` sends `key` as a bearer token.
+pub fn headers_of(m: Model, key: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(str, str)> = []
+    for (name, raw) in m.headers { out.push((name.clone(), resolved(raw, std.json.Value.Null))) }
+    if m.auth_header && !key.is_empty() { out.push(("authorization", "Bearer $key")) }
+    out
+}
+
+/// What a request to `m` is sent with, or why it cannot be.
+pub struct Auth { key: str, headers: Vec<(str, str)> }
+
+pub fn Registry.request_auth(r: Registry, m: Model) -> Result<Auth, str> needs { pi.World, std.tasks.Tasks } {
+    let key = r.key(m)
+    if key.is_empty() && m.auth_header {
+        return .Err(if m.key.is_empty() { "No API key found for \"${m.provider}\"" } else { "Failed to resolve API key for provider \"${m.provider}\"" })
+    }
+    let headers = headers_of(r.with_env(m), key)
+    .Ok(Auth { key, headers })
+}
+
+/// The gateway's recommendation if the account has it, else the built-in default, else its first model.
+fn Registry.radius_choice(r: Registry, provider: str, mut failed: str) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let (recommended, lost) = pi.radius.asked(r.dir, provider, START_MS)
+    if lost { failed = r.unlisted(provider, began) }
+    // The refresh may have changed the list.
+    let now = Registry.start(r.dir)
+    now.override_key = r.override_key.clone()
+    now.override_provider = r.override_provider.clone()
+    let all = now.all()
+    all.retain({ m => m.provider == provider })
+    if all.len() == 0 || now.key(all[0]).is_empty() { return .None }
+    for id in [recommended, "deepseek-v4.1-flash"] {
+        if all.find_index({ m => m.id == id }) is .Some(k) { return .Some(all[k].clone()) }
+    }
+    .Some(all[0].clone())
+}
+
+/// What a session starts with when nothing is saved: the default of the first provider with credentials.
+pub fn Registry.first(r: Registry) -> Option<Model> needs { pi.World, std.tasks.Tasks } { r.first_told().0 }
+
+/// [[Registry.first]], with what to say when the gateway's list could not be fetched.
+pub fn Registry.first_told(r: Registry) -> (Option<Model>, str) needs { pi.World, std.tasks.Tasks } {
+    let start = pi.resolve.initial(pi.resolve.Start {}, r.all(), r.available())
+    let m = start.model ?? return (Option<Model>.None, "")
+    let failed = ""
+    if !pi.radius.gateway_of(r.dir, m.provider).is_empty() {
+        if r.radius_choice(m.provider, mut failed) is .Some(c) { return (.Some(c.clone()), if failed.is_empty() { "" } else { "$failed Using ${c.provider}/${c.id}" }) }
+    }
+    (.Some(m.clone()), failed)
+}
+
+/// What a session holds before any provider has credentials.
+pub fn none() -> Model { Model { provider: "unknown", id: "unknown", name: "unknown", api: "unknown", base: "" } }
+
+pub fn Model.is_none(m: Model) -> bool { m.provider == "unknown" && m.api == "unknown" }
+
+pub const NONE_SELECTED: str = "No model selected.\n\nUse /login to sign in to a provider, or set an API key such as OPENAI_API_KEY.\n\nThen use /model to select a model.";
+
+/// Every model, custom ones replacing built-in ones of the same provider and id.
+pub fn Registry.all(r: Registry) -> Vec<Model> {
+    let out = r.custom.clone()
+    let own: Set<str> = Set.new<str>()
+    for m in r.custom { let _ = own.insert("${m.provider}/${m.id}") }
+    for line in pi.catalog.ROWS.split("\n") {
+        if r.listed_radius && line.starts_with("radius\t") { continue }
+        if row(line) is .Some(m) { if !own.contains("${m.provider}/${m.id}") && !r.replaced.contains(m.provider) { out.push(m.clone()) } }
+    }
+    // Last, so that a provider of only virtual models is the one that needs no credentials.
+    for v in r.virtuals {
+        out.retain({ m => m.provider != v.provider || m.id != v.id })
+        out.push(v.clone())
+    }
+    out
+}
+
+/// The model a pattern means (see [[pi.resolve.reference_of]]); `.None` when nothing or several providers match.
+pub fn Registry.find(r: Registry, pattern: str, provider: str) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
+    let all = r.all()
+    match pi.resolve.reference_of(pi.resolve.Request { text: pattern.clone(), provider: provider.clone(), suffix: "none" }, all, r.usable(all)) {
+        .Resolved { model, .. } => .Some(model.clone())
+        // Several providers have it and none is the obvious one: the order providers are tried decides.
+        .Ambiguous { candidates, .. } => {
+            for p in providers_in_order(candidates.clone()) { for m in candidates { if m.provider == p { return .Some(m.clone()) } } }
+            .None
+        }
+        .Missing { .. } => .None
+    }
+}
+
+/// Where a provider's credentials come from: "runtime", "stored", "models_json_key", "models_json_command" or
+/// "environment", with the variables' names as the label; "" for nothing.
+pub struct Status { configured: bool, source: str = "", label: str = "" }
+
+/// Reads credentials only: no command runs and no token is refreshed.
+pub fn Registry.status(r: Registry, provider: str) -> Status needs { pi.World, std.tasks.Tasks } {
+    if r.overrides(provider) { return Status { configured: true, source: "runtime" } }
+    if provider == pi.claude_cli.ID { return Status { configured: pi.claude_cli.program().is_some() } }
+    if r.cloudflare_env(provider).any({ x => x.1.is_empty() }) { return Status { configured: false } }
+    if r.stored(provider) is .Some(a) {
+        let raw = pi.tool.text_at(a, "key")
+        let own = if a.get_view("env") is .Some(e) { e.to_owned() } else { std.json.Value.Null }
+        // A command that fails leaves the credential stored but unusable.
+        let ready = if pi.tool.text_at(a, "type") == "oauth" { true }
+            else if raw.starts_with("!") { !resolved(raw, own).is_empty() }
+            else { pi.models_config.configured(raw, own) }
+        return Status { configured: ready, source: "stored" }
+    }
+    for m in r.custom {
+        if m.provider != provider || m.key.is_empty() { continue }
+        if m.key.starts_with("!") { return Status { configured: true, source: "models_json_command" } }
+        if !pi.models_config.configured(m.key, std.json.Value.Null) { return Status { configured: false } }
+        let names = pi.models_config.env_names(m.key)
+        if names.len() > 0 { return Status { configured: true, source: "environment", label: std.text.join(names, ", ") } }
+        return Status { configured: true, source: "models_json_key" }
+    }
+    let found = if provider == "anthropic" { !pi.anthropic.env_key().is_empty() }
+        else if provider == pi.bedrock.PROVIDER { !pi.aws.ambient([]).is_empty() }
+        else if provider == "google-vertex" { !std.sys.Env.var_non_empty("GOOGLE_CLOUD_API_KEY").is_none() || !pi.vertex.ambient_with(r.stored_env(provider)).is_empty() }
+        else { !env_key(provider).is_empty() }
+    if found { Status { configured: true, source: "environment", label: std.text.join(found_keys(provider), ", ") } } else { Status { configured: false } }
+}
+
+pub fn Registry.configured(r: Registry, provider: str) -> bool needs { pi.World, std.tasks.Tasks } { r.status(provider).configured }
+
+/// The providers of `models` that have credentials. A cleartext provider is one the user runs, and needs none.
+pub fn Registry.usable(r: Registry, models: Vec<Model>) -> Set<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Set<str> = Set.new<str>()
+    let seen: Set<str> = Set.new<str>()
+    for m in models {
+        if !seen.insert(m.provider.clone()) { continue }
+        if m.api == pi.virtual_models.API || m.base.starts_with("http://") || r.configured(m.provider) { let _ = out.insert(m.provider.clone()) }
+    }
+    out
+}
+
+/// The models a request can be sent to now.
+pub fn Registry.available(r: Registry) -> Vec<Model> needs { pi.World, std.tasks.Tasks } {
+    let out = r.all()
+    let ready = r.usable(out)
+    out.retain({ m => ready.contains(m.provider) })
+    out
+}
+

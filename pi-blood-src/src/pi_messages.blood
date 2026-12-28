@@ -1,0 +1,152 @@
+/// The `pi-messages` wire API of the Radius gateway, upstream's `api/pi-messages.ts`: the request is pi's own
+/// transcript, and the reply is a stream of pi's own assistant message events.
+namespace pi.pi_messages
+
+pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    pi.message.put_str(mut out, m.id)
+    out.push_str(",\"context\":{\"messages\":[")
+    let first = true
+    let tools: Vec<pi.tool.Def> = []
+    for d in q.tools { if d.reach == pi.tool.Reach.Direct { tools.push(d.clone()) } }
+    if !q.transcript && (!q.system.is_empty() || tools.len() > 0) {
+        out.push_str("{\"role\":\"system\"")
+        pi.message.put_field(mut out, "content", q.system)
+        for i in 0..tools.len() {
+            out.push_str(if i == 0 { ",\"toolsAdded\":[{\"name\":" } else { ",{\"name\":" })
+            pi.message.put_str(mut out, tools[i].name)
+            pi.message.put_field(mut out, "description", tools[i].about)
+            out.push_str(",\"parameters\":")
+            out.push_str(tools[i].schema)
+            // The gateway makes the schema strict itself, and falls back when Claude refuses it.
+            if !tools[i].sampling.is_empty() { out.push_str(",\"constrainedSampling\":{\"type\":\"json_schema\",\"strict\":${pi.tool.quoted(tools[i].sampling)}}") }
+            out.push_byte('}')
+        }
+        if tools.len() > 0 { out.push_byte(']') }
+        out.push_str(",\"timestamp\":0}")
+        first = false
+    }
+    for x in q.messages {
+        if !first { out.push_byte(',') }
+        first = false
+        x.put(mut out)
+    }
+    out.push_str("]},\"options\":{")
+    let options: Vec<str> = []
+    if !q.temperature.is_empty() { options.push("\"temperature\":${q.temperature}") }
+    options.push("\"maxTokens\":${q.max_tokens}")
+    if q.thinking != "off" && m.has("r") { options.push("\"reasoning\":${pi.tool.quoted(m.clamp(q.thinking))}") }
+    if q.cache == "long" || q.cache == "none" { options.push("\"cacheRetention\":${pi.tool.quoted(q.cache)}") }
+    if !q.session.is_empty() { options.push("\"sessionId\":${pi.tool.quoted(q.session)}") }
+    if !q.tool_choice.is_empty() { options.push("\"toolChoice\":${q.tool_choice}") }
+    out.push_str(std.text.join(options, ","))
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+/// The next block for a `_start` event, else one that exists: the index comes from the wire.
+fn index_of(f: pi.stream.Fold, v: std.json.Value, starts: bool) -> Option<u64> {
+    let .Some(x) = v.get_view("contentIndex") else { return .None }
+    let .Some(at) = x.as_u64() else { return .None }
+    let count = f.r.blocks.len()
+    if at < count || (starts && at == count) { .Some(at) } else { .None }
+}
+
+fn put_block(mut f: pi.stream.Fold, at: u64, b: pi.message.Block, kind: str) {
+    if at == f.r.blocks.len() { f.r.blocks.push(b.clone()) } else { f.r.blocks[at] = b.clone() }
+    f.events.push("{\"type\":\"$kind\",\"contentIndex\":$at}")
+}
+
+fn finish_block(mut f: pi.stream.Fold, at: u64, b: pi.message.Block, kind: str, signature: str) {
+    f.r.blocks[at] = b.clone()
+    if !signature.is_empty() && !(b is .Thinking { .. }) { f.r.signatures.push((at, signature.clone())) }
+    let out = pi.stream.event(kind, at)
+    match b {
+        .Text { text } => pi.message.put_field(mut out, "content", text),
+        .Thinking { text, .. } => pi.message.put_field(mut out, "content", text),
+        .Call { .. } => { out.push_str(",\"toolCall\":"); b.put(mut out) }
+    }
+    out.push_byte('}')
+    f.events.push(out.to_str() ?? "{}")
+}
+
+fn diagnostic(mut f: pi.stream.Fold, kind: str, details: str) {
+    f.r.diagnostics.push("{\"type\":\"$kind\",\"timestamp\":${f.r.at_ms},\"details\":$details}")
+}
+
+/// Folds one event. `done` and `error` end the reply, and so does an event that cannot be applied.
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    let text = data.trim()
+    if text.is_empty() || text == "[DONE]" { return }
+    let v = std.json.Value.parse(text)?
+    if v.is_null() { return }
+    let kind = pi.tool.text_at(v, "type")
+    if kind == "done" || kind == "error" {
+        f.ended = true
+        if v.get_view("usage") is .Some(u) { f.r.usage = pi.message.Usage.read(u) }
+        f.r.response_id = pi.tool.text_at(v, "responseId")
+        f.r.response_model = pi.tool.text_at(v, "responseModel")
+        f.r.level = pi.tool.text_at(v, "providerThinkingLevel")
+        let why = pi.tool.text_at(v, "reason")
+        if kind == "error" {
+            f.r.stop = if why == "aborted" { pi.message.Stop.Aborted } else { pi.message.Stop.Error }
+            f.r.error = pi.tool.text_at(v, "errorMessage")
+        } else {
+            f.r.stop = if why == "toolUse" { pi.message.Stop.ToolUse } else if why == "length" { pi.message.Stop.Length } else { pi.message.Stop.Stop }
+        }
+        if v.get_view("rewrite") is .Some(r) { diagnostic(mut f, "pi_messages_rewrite", r.encode()) }
+        return
+    }
+    if v.get_view("contentIndex").is_none() { return }
+    let starts = kind.ends_with("_start")
+    let .Some(at) = index_of(f, v, starts) else {
+        f.ended = true
+        f.refuse("Invalid contentIndex ${pi.tool.raw_at(v, "contentIndex")} in pi-messages $kind event")
+        return
+    }
+    let delta = pi.tool.text_at(v, "delta")
+    let signature = pi.tool.text_at(v, "contentSignature")
+    if kind == "text_start" { put_block(mut f, at, pi.message.Block.Text { text: "" }, kind) }
+    else if kind == "thinking_start" { put_block(mut f, at, pi.message.Block.Thinking { text: "", signature: "" }, kind) }
+    else if kind == "toolcall_start" {
+        let id = pi.tool.text_at(v, "id")
+        let name = pi.tool.text_at(v, "toolName")
+        put_block(mut f, at, pi.message.Block.Call { id: id.clone(), name: name.clone(), args: "" }, kind)
+        let last = f.events.len() - 1
+        f.events[last] = "{\"type\":\"$kind\",\"contentIndex\":$at,\"id\":${pi.tool.quoted(id)},\"toolName\":${pi.tool.quoted(name)}}"
+    } else if kind == "text_delta" || kind == "thinking_delta" { f.extend(at, delta) }
+    else if kind == "toolcall_delta" { f.extend_call(at, "", "", delta) }
+    else if kind == "text_end" { finish_block(mut f, at, pi.message.Block.Text { text: pi.tool.text_at(v, "content") }, kind, signature) }
+    else if kind == "thinking_end" { finish_block(mut f, at, pi.message.Block.Thinking { text: pi.tool.text_at(v, "content"), signature: signature.clone() }, kind, signature) }
+    else if kind == "toolcall_end" {
+        let .Some(call) = v.get_view("toolCall") else { return }
+        let block = pi.message.Block.Call { id: pi.tool.text_at(call, "id"), name: pi.tool.text_at(call, "name"), args: pi.tool.raw_at(call, "arguments") }
+        finish_block(mut f, at, block, kind, pi.tool.text_at(call, "thoughtSignature"))
+    }
+}
+
+/// The reply for a response that is not a stream.
+pub fn failed(mut f: pi.stream.Fold, url: str, status: u16, raw: str) {
+    let message = ""
+    let code = ""
+    let error = ""
+    if (try std.json.Value.parse(raw)) is .Ok(v) {
+        if v.get_view("error") is .Some(e) {
+            if e.is_object() {
+                message = pi.tool.text_at(e, "message")
+                code = pi.tool.text_at(e, "code")
+                error = e.encode()
+            }
+        }
+    }
+    let shown = if message.is_empty() { raw.clone() } else { message }
+    f.refuse("$status: $shown${if code.is_empty() { "" } else { " ($code)" }}")
+    let rest = if error.is_empty() { "\"body\":${pi.tool.quoted(raw[0..raw.floor_char_boundary(std.num.min<u64>(raw.len(), 8192))])}" } else { "\"error\":$error" }
+    diagnostic(mut f, "pi_messages_response_failure", "{\"version\":1,\"provider\":${pi.tool.quoted(f.r.provider)},\"model\":${pi.tool.quoted(f.r.model)},\"url\":${pi.tool.quoted(url)},\"status\":$status,$rest}")
+}
+
+/// A stream must end with `done` or `error`.
+pub fn finish(mut f: pi.stream.Fold) {
+    if !f.ended { f.refuse("${f.r.provider} stream ended without a terminal event") }
+}

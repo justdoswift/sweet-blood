@@ -1,0 +1,35 @@
+namespace pi.model_search
+
+// What the model selector searches and shows, upstream's `components/model-search.ts`.
+
+pub fn search_text(provider: str, id: str, name: str) -> str {
+    "$id $provider $provider/$id $provider $id${if name.is_empty() { "" } else { " $name" }}"
+}
+
+/// The bare id does not lead, so `provider/id` ranks before the same words inside a proxy's id.
+pub fn selector_text(provider: str, id: str, name: str) -> str {
+    "$provider $provider/$id $provider $id${if name.is_empty() { "" } else { " $name" }}"
+}
+
+fn words(text: str) -> Vec<str> {
+    let lower = std.text.lower(text)
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..lower.len() + 1 {
+        let b = if i < lower.len() { lower.byte(i) } else { 32u8 }
+        if b >= 128 || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if i > from { out.push(lower[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// The name when it has words the id lacks, "" when it only restates the id.
+pub fn distinct_name(id: str, name: str) -> str {
+    let shown = name.trim()
+    let own = words(id)
+    let compact = std.text.join(own.clone(), "")
+    // A single character must be a whole word of the id: "4" is not in "mistral-small-2603".
+    for w in words(shown) { if !own.contains(w) && !(w.len() > 1 && compact.contains(w)) { return shown } }
+    ""
+}

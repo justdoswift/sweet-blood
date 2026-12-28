@@ -1,0 +1,270 @@
+namespace pi.agent
+
+// Turning a mode on and off for a running agent. See [[pi.mode]].
+
+pub fn Agent.mode_store(a: Agent) -> pi.mode.Store needs { pi.World, std.tasks.Tasks } {
+    pi.mode.Store.open(a.host.dir, a.host.cwd, a.host.trusted)
+}
+
+/// Turns the mode `name` on, `default` or "" off. Returns what of it could not be had, "; "-separated, or an
+/// error when there is no such mode.
+pub fn Agent.activate_mode(mut a: Agent, name: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    if name.is_empty() || name == pi.mode.DEFAULT { a.leave_mode(); return .Ok("") }
+    let store = a.mode_store()
+    let t = store.get(name) ?? return .Err("Unknown mode \"$name\"")
+    if a.mode.snapshot.is_none() { a.mode.snapshot = .Some(a.snapshot_now()) }
+    let snap = (a.mode.snapshot.clone()) ?? return .Ok("")
+    let notes: Vec<str> = []
+
+    if !t.model.is_empty() {
+        let found = pi.mode.model_of(a.models, t.model)
+        match found {
+            .Ok(m) => a.use_mode_model(m),
+            .Err(why) => notes.push(if why.starts_with("no credentials") { why.clone() } else { "model $why" }),
+        }
+    } else { a.restore_mode_model(snap) }
+
+    a.mode.no_subagent_model = false
+    for (what, ref, level) in [("advisor", t.advisor_model.clone(), t.advisor_thinking.clone()), ("subagent", t.subagent_model.clone(), t.subagent_thinking.clone())] {
+        if ref.is_empty() { continue }
+        let found = pi.mode.model_of(a.models, ref)
+        match found {
+            .Ok(m) => if !level.is_empty() && m.clamp(level) != level { notes.push("$what thinking $level unsupported on $ref; runs at ${m.clamp(level)}") },
+            .Err(why) => {
+                if what == "subagent" { a.mode.no_subagent_model = true }
+                notes.push(if why.starts_with("no credentials") { "no credentials for $what model $ref" } else { "$what model $why" })
+            }
+        }
+    }
+
+    a.apply_mode_tools(t, snap)
+    let level = a.model.clamp(if t.thinking.is_empty() { snap.thinking.clone() } else { t.thinking.clone() })
+    if level != a.thinking { a.set_thinking(level) }
+    let subagent = if a.mode.no_subagent_model { "" } else { t.subagent_model.clone() }
+    a.mode.section = pi.mode.section(t, subagent, pi.subagent.available(a.host))
+    a.mode.active = .Some(move t)
+    .Ok(std.text.join(notes, "; "))
+}
+
+/// Switches as the user asked: records it in the session and says what happened, and whether to warn.
+pub fn Agent.switch_mode(mut a: Agent, name: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let found = a.activate_mode(name)
+    let notes = match found { .Ok(n) => n.clone(), .Err(why) => return (why.clone(), "error") }
+    a.record_mode()
+    let label = if a.mode.active is .Some(m) { "Mode \"${m.name}\" active" } else { "Default mode active" }
+    if notes.is_empty() { (label, "muted") } else { ("$label ($notes)", "warning") }
+}
+
+fn Agent.record_mode(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let name = if a.mode.active is .Some(m) { pi.tool.quoted(m.name) } else { "null" }
+    let before = ""
+    if a.mode.snapshot is .Some(s) {
+        let tools: Vec<str> = []
+        for t in s.tools { tools.push(pi.tool.quoted(t)) }
+        let model = if s.model.is_empty() { "null" } else { pi.tool.quoted("${s.provider}/${s.model}") }
+        before = ",\"snapshot\":{\"model\":$model,\"thinking\":${pi.tool.quoted(s.thinking)},\"tools\":[${std.text.join(tools, ",")}]}"
+    }
+    let _ = a.session.add_custom(pi.mode.ENTRY, "{\"name\":$name$before}")
+}
+
+fn Agent.snapshot_now(a: Agent) -> pi.mode.Snapshot {
+    let reaches: Vec<(str, pi.tool.Reach)> = []
+    for d in a.host.defs { reaches.push((d.name.clone(), d.reach)) }
+    pi.mode.Snapshot {
+        provider: a.model.provider.clone(), model: a.model.id.clone(), thinking: a.thinking.clone(),
+        tools: a.host.loadout(), reaches, off: a.host.ext.inactive.clone(),
+    }
+}
+
+fn Agent.use_mode_model(mut a: Agent, m: pi.model.Model) needs { pi.World, std.tasks.Tasks } {
+    if m.provider != a.model.provider || m.id != a.model.id { a.set_model(m) }
+}
+
+fn Agent.restore_mode_model(mut a: Agent, s: pi.mode.Snapshot) needs { pi.World, std.tasks.Tasks } {
+    if s.model.is_empty() { return }
+    if pi.claude_cli.find(a.models.all(), s.provider, s.model) is .Some(m) { a.use_mode_model(m) }
+}
+
+/// The tools as they were before the mode.
+fn Agent.restore_mode_tools(mut a: Agent, s: pi.mode.Snapshot) {
+    a.host.defs.retain({ d => !(d.name == "advisor" && d.runner == pi.tool.Runner.Meta) })
+    for i in 0..a.host.defs.len() {
+        for (name, reach) in s.reaches { if a.host.defs[i].name == name { a.host.defs[i].reach = reach } }
+    }
+    a.host.set_inactive(s.off.clone())
+}
+
+fn Agent.apply_mode_tools(mut a: Agent, t: pi.mode.Mode, s: pi.mode.Snapshot) {
+    a.restore_mode_tools(s)
+    if !t.advisor_model.is_empty() { a.host.offer(pi.mode.advisor_tool()) }
+    let known: Vec<str> = []
+    for d in a.host.defs { known.push(d.name.clone()) }
+    let names = pi.mode.resolve_tools(t, s.tools, known)
+    names.retain({ n => n != "advisor" })
+    if !t.advisor_model.is_empty() && known.contains("advisor") { names.push("advisor") }
+    let off = a.host.ext.inactive.clone()
+    for i in 0..a.host.defs.len() {
+        let name = a.host.defs[i].name.clone()
+        if names.contains(name) {
+            a.host.declare_directly(i)
+            off.retain({ n => n != name })
+        } else if a.host.defs[i].reach == pi.tool.Reach.Direct && !off.contains(name) { off.push(name) }
+    }
+    a.host.set_inactive(off)
+}
+
+/// Back to what there was before the mode. Without a mode nothing changes.
+fn Agent.leave_mode(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let snap = a.mode.snapshot.take()
+    a.mode.active = .None
+    a.mode.section = ""
+    let s = snap ?? return
+    a.restore_mode_model(s)
+    a.restore_mode_tools(s)
+    let level = a.model.clamp(s.thinking)
+    if level != a.thinking { a.set_thinking(level) }
+}
+
+/// The last mode the session recorded, as (name, its snapshot).
+fn Agent.recorded_mode(a: Agent) -> Option<(str, std.json.Value)> {
+    let i = a.session.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = a.session.entries[i]
+        if e.kind != "custom" || !e.raw.contains(pi.mode.ENTRY) { continue }
+        let v = std.json.Value.parse(e.raw) ?? continue
+        if pi.tool.text_at(v, "customType") != pi.mode.ENTRY { continue }
+        let data = v.get_view("data") ?? continue
+        let before = data.get_view("snapshot").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+        return .Some((pi.tool.text_at(data, "name"), before))
+    }
+    .None
+}
+
+/// Rebuilds the snapshot a resumed session recorded. The tools in use now are the mode's, so those of before
+/// come from the recorded names, over the built-in defaults.
+fn Agent.seed_mode(mut a: Agent, before: std.json.Value) {
+    if a.mode.snapshot.is_some() || before.is_null() { return }
+    let tools = pi.tool.strings_at(before, "tools")
+    tools.retain({ n => n != "advisor" })
+    let builtin = pi.builtin.defs()
+    let reaches: Vec<(str, pi.tool.Reach)> = []
+    let off: Vec<str> = []
+    for d in a.host.defs {
+        let usual = d.reach
+        for b in builtin { if b.name == d.name { usual = b.reach } }
+        if tools.contains(d.name) { usual = pi.tool.Reach.Direct }
+        else if usual == pi.tool.Reach.Direct || a.host.ext.inactive.contains(d.name) { off.push(d.name.clone()) }
+        reaches.push((d.name.clone(), usual))
+    }
+    let (provider, model) = pi.mode.split_ref(pi.tool.text_at(before, "model")) ?? ("", "")
+    a.mode.snapshot = .Some(pi.mode.Snapshot { provider, model, thinking: pi.tool.text_at(before, "thinking"), tools, reaches, off })
+}
+
+fn Agent.restore_recorded_mode(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let found = a.recorded_mode()
+    let (name, before) = found ?? return
+    if name.is_empty() { return }
+    a.seed_mode(before)
+    let got = a.activate_mode(name)
+    match got {
+        .Ok(notes) => if !notes.is_empty() { a.host.notes.push("Warning: Mode \"$name\": $notes") },
+        .Err(_) => a.leave_mode(),
+    }
+}
+
+/// When the program starts: the mode of `--start-mode`, else the one the session recorded.
+pub fn Agent.begin_mode(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    if a.mode.begun { return }
+    a.mode.begun = true
+    if a.start_mode.trim().is_empty() { a.restore_recorded_mode() } else { a.apply_start_mode() }
+}
+
+/// The flag holds for every session that starts, over what the session or the user chose.
+fn Agent.apply_start_mode(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let start = a.start_mode.trim().clone()
+    if start == pi.mode.DEFAULT {
+        let found = a.recorded_mode()
+        if found is .Some((name, before)) { if !name.is_empty() { a.seed_mode(before); a.leave_mode() } }
+        a.record_mode()
+        return
+    }
+    let got = a.activate_mode(start)
+    match got {
+        .Ok(notes) => {
+            if !notes.is_empty() { a.host.notes.push("Warning: Mode \"$start\": $notes") }
+            a.record_mode()
+        }
+        .Err(why) => a.host.notes.push("Warning: $why"),
+    }
+}
+
+/// Reads the active mode again after the tools were loaded anew.
+pub fn Agent.reapply_mode(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let name = a.mode.name()
+    if name.is_empty() { return }
+    let got = a.activate_mode(name)
+    if got is .Err(_) { a.leave_mode() }
+}
+
+/// Another session takes over: its tools are not to be mixed with what this mode changed.
+pub fn Agent.detach_mode(mut a: Agent) -> Option<pi.mode.Snapshot> {
+    if a.mode.active.is_none() { return .None }
+    let snap = a.mode.snapshot.take()
+    a.mode.active = .None
+    a.mode.section = ""
+    if snap is .Some(s) { a.restore_mode_tools(s) }
+    snap
+}
+
+/// The session in front takes its own mode; without one, what the last mode changed goes back.
+pub fn Agent.attach_mode(mut a: Agent, before: Option<pi.mode.Snapshot>) needs { pi.World, std.tasks.Tasks } {
+    let flag = !a.start_mode.trim().is_empty()
+    if !flag { if a.recorded_mode() is .Some((name, _)) { if !name.is_empty() { a.restore_recorded_mode(); return } } }
+    if before is .Some(s) {
+        a.restore_mode_model(s)
+        let level = a.model.clamp(s.thinking)
+        if level != a.thinking { a.set_thinking(level) }
+    }
+    if flag { a.apply_start_mode() }
+}
+
+/// A client over RPC has no editor to carry the standby line, so it gets a widget.
+fn Agent.mode_widget(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let name = a.mode.name()
+    if a.ui_mode != "rpc" || name == a.mode.told { return }
+    a.mode.told = name.clone()
+    let lines = if name.is_empty() { "" } else { ",\"widgetLines\":[${pi.tool.quoted(pi.mode.standby(name))}],\"widgetPlacement\":\"aboveEditor\"" }
+    io.emit("{\"type\":\"extension_ui_request\",\"id\":\"mode-standby\",\"method\":\"setWidget\",\"widgetKey\":\"pi-mode-standby\"$lines}")
+}
+
+/// The system prompt before handlers see it, with the mode's section.
+fn Agent.base_system(a: Agent) -> str {
+    let p = pi.context.prompt(a.res, a.host, a.custom, a.appended, a.model)
+    if !a.mode.section.is_empty() { p.sections.push(("mode", a.mode.section.clone())) }
+    pi.context.render(p)
+}
+
+fn Agent.lend_mode(mut a: Agent) {
+    a.host.task_rule = if a.mode.active is .Some(m) {
+        .Some(pi.mode.TaskRule { model: if a.mode.no_subagent_model { "" } else { m.subagent_model.clone() }, thinking: m.subagent_thinking.clone(), force: !m.leader_override })
+    } else { .None }
+    a.host.advisor = if a.mode.active is .Some(m) && !m.advisor_model.is_empty() {
+        .Some(pi.mode.Advisor { ref: m.advisor_model.clone(), thinking: m.advisor_thinking.clone(), models: a.models.clone() })
+    } else { .None }
+}
+
+/// `/mode` with an argument, where there is no screen to ask on.
+pub fn Agent.mode_command(mut a: Agent, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let arg = args.trim()
+    if arg.is_empty() || arg == "list" {
+        let out: Vec<str> = ["default (built-in)"]
+        for m in a.mode_store().list() {
+            out.push("${m.name}${if m.enabled { "" } else { " (disabled)" }}${if m.name == a.mode.name() { " ← active" } else { "" }}")
+        }
+        return pi.tool.ok(std.text.join(out, "\n"))
+    }
+    if arg == "new" || arg == "edit" { return pi.tool.bad("/mode $arg needs the terminal screen; or edit modes.json") }
+    let (said, token) = a.switch_mode(if arg == "off" { pi.mode.DEFAULT } else { arg.clone() })
+    if token == "error" { pi.tool.bad(said) } else { pi.tool.ok(said) }
+}

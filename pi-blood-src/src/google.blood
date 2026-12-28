@@ -1,0 +1,391 @@
+namespace pi.google
+
+fn quirk_text(m: pi.model.Model, key: str) -> str { pi.tool.text_at(pi.compat.of(m).set, key) }
+
+/// The major version in a Gemini model id, such as 4 for `gemini-4-argon`, also behind a host's prefix.
+pub fn major_version(id: str) -> Option<u64> {
+    let low = std.text.lower(id)
+    let from: u64 = 0
+    loop {
+        let at = low.find_from("gemini", from) ?? return .None
+        from = at + 6
+        let i = from
+        if low[i..].starts_with("-live") { i += 5 }
+        if i >= low.len() || low.byte(i) != '-' { continue }
+        i += 1
+        let end = i
+        while end < low.len() && low.byte(end) >= '0' && low.byte(end) <= '9' { end += 1 }
+        if end > i { return .Some(std.num.parse_u64(low[i..end]) ?? return .None) }
+    }
+}
+
+fn gemini_3(id: str) -> bool { (major_version(id) ?? 0) >= 3 }
+
+/// `gemini-3-pro`, `gemini-3.8-flash` and the like.
+fn pro_or_flash_3(low: str) -> bool {
+    let at = low.find("gemini-3") ?? return false
+    let i = at + 8
+    if i < low.len() && low.byte(i) == '.' {
+        i += 1
+        while i < low.len() && low.byte(i) >= '0' && low.byte(i) <= '9' { i += 1 }
+    }
+    low[i..].starts_with("-pro") || low[i..].starts_with("-flash")
+}
+
+/// Whether the model takes `thinkingLevel` instead of a token budget.
+pub fn uses_level(m: pi.model.Model) -> bool {
+    let set = quirk_text(m, "thinkingConfig")
+    if !set.is_empty() { return set == "level" }
+    let id = std.text.lower(m.id)
+    pro_or_flash_3(id) || (major_version(id) ?? 0) >= 4 || id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" || id.contains("gemma-4") || id.contains("gemma4")
+}
+
+/// Whether function calls and their responses carry ids.
+pub fn requires_call_id(m: pi.model.Model) -> bool {
+    pi.anthropic.quirk(m, "requiresToolCallId", m.id.starts_with("claude-") || m.id.starts_with("gpt-oss-") || gemini_3(m.id))
+}
+
+pub fn strict_tools(m: pi.model.Model) -> bool { pi.anthropic.quirk(m, "supportsStrictMode", gemini_3(m.id)) }
+
+/// Google's name for a thinking level of this model, or what is wrong with its mapping.
+pub fn level_of(m: pi.model.Model, level: str) -> Result<str, str> {
+    let mapped = m.mapped(level).filter({ v => !v.is_empty() })
+    let found = if mapped is .Some(v) { std.text.lower(v) } else { level.clone() }
+    if "minimal low medium high xhigh".split(" ").contains(found) { return .Ok(found) }
+    let shown = if mapped is .Some(v) { v.clone() } else { "undefined" }
+    .Err("Unsupported Google thinking level mapping for ${m.provider}/${m.id}: $level -> $shown")
+}
+
+fn budget(m: pi.model.Model, q: pi.provider.Ask, level: str) -> i64 {
+    let step = if level == "xhigh" { "high" } else { level.clone() }
+    for (name, tokens) in q.budgets { if name == step { return tokens.to_i64() } }
+    let lite = m.id.contains("2.5-flash-lite")
+    let pro = m.id.contains("2.5-pro")
+    if !pro && !lite && !m.id.contains("2.5-flash") { return -1 }
+    if step == "minimal" { if lite { 512 } else { 128 } }
+    else if step == "low" { 2048 }
+    else if step == "medium" { 8192 }
+    else if pro { 32768 } else { 24576 }
+}
+
+/// `generationConfig.thinkingConfig`, "" when the model does not think.
+fn thinking_config(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    if !m.has("r") { return "" }
+    let clamped = if q.thinking == "off" { "off" } else { m.clamp(q.thinking) }
+    if clamped != "off" {
+        let level = match level_of(m, clamped) {
+            .Ok(l) => l
+            .Err(_) => "high"
+        }
+        if uses_level(m) { return "{\"includeThoughts\":true,\"thinkingLevel\":\"${std.text.upper(level)}\"}" }
+        return "{\"includeThoughts\":true,\"thinkingBudget\":${budget(m, q, level)}}"
+    }
+    let lowest = m.clamp("off")
+    if !uses_level(m) || lowest == "off" { return "{\"thinkingBudget\":0}" }
+    let level = match level_of(m, lowest) {
+        .Ok(l) => l
+        .Err(_) => "low"
+    }
+    "{\"thinkingLevel\":\"${std.text.upper(level)}\"}"
+}
+
+/// Why this request cannot be made, or "".
+pub fn refusal(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    for d in q.tools {
+        if d.sampling != "require" { continue }
+        let why = "Tool \"${d.name}\" requires JSON-schema constrained sampling, but "
+        if !strict_tools(m) { return "${why}strict tools are unsupported." }
+        if strict_of(d).is_none() { return "${why}its schema cannot be made strict." }
+    }
+    if m.has("r") && q.thinking != "off" {
+        let clamped = m.clamp(q.thinking)
+        if clamped != "off" { if level_of(m, clamped) is .Err(why) { return why.clone() } }
+    }
+    ""
+}
+
+fn strict_of(d: pi.tool.Def) -> Option<str> {
+    let v = std.json.Value.parse(d.schema) ?? return .None
+    pi.openai.strict_schema(v)
+}
+
+const SUBSCHEMAS: str = "additionalProperties unevaluatedProperties propertyNames items prefixItems additionalItems unevaluatedItems contains allOf anyOf oneOf not if then else contentSchema";
+
+const NAME_MAPS: str = "properties patternProperties $$defs definitions dependentSchemas dependencies";
+
+/// Gemini ignores `const` but honors `enum`. `names` says the members are names, not keywords.
+pub fn const_as_enum(v: std.json.Value, names: bool) -> str {
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { parts.push(const_as_enum(x.to_owned(), false)) } }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    let .Object { keys, values } = v else { return v.encode() }
+    let single = !names && v.get_view("enum").is_none() && (if v.get_view("const") is .Some(c) { c.is_str() || c.is_number() } else { false })
+    let parts: Vec<str> = []
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        if single && key == "const" {
+            parts.push("\"enum\":[${values[i].encode()}]")
+            continue
+        }
+        let value = if names || SUBSCHEMAS.split(" ").contains(key) { const_as_enum(values[i].clone(), false) }
+            else if NAME_MAPS.split(" ").contains(key) { const_as_enum(values[i].clone(), true) }
+            else { values[i].encode() }
+        parts.push("${pi.tool.quoted(key)}:$value")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The function declarations of the request, "" without tools.
+fn declarations(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let out: Vec<str> = []
+    for d in q.tools {
+        if d.reach != pi.tool.Reach.Direct { continue }
+        let schema = d.schema.clone()
+        if !d.sampling.is_empty() && strict_tools(m) { if strict_of(d) is .Some(s) { schema = s.clone() } }
+        let parsed = std.json.Value.parse(schema) ?? std.json.Value.Null
+        out.push("{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parametersJsonSchema\":${const_as_enum(parsed, false)}}")
+    }
+    std.text.join(out, ",")
+}
+
+fn calling_mode(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let choice = std.text.replace(q.tool_choice, "\"", "")
+    if choice == "none" { return "NONE" }
+    if choice == "any" { return "ANY" }
+    for d in q.tools { if !d.sampling.is_empty() && strict_tools(m) && strict_of(d).is_some() { return "VALIDATED" } }
+    if choice.is_empty() { "" } else { "AUTO" }
+}
+
+/// Thought signatures are base64 bytes, standard or URL-safe.
+fn signed(s: str) -> bool {
+    if s.is_empty() || s.len() % 4 != 0 { return false }
+    let end = s.len()
+    while end > 0 && s.len() - end < 2 && s.byte(end - 1) == '=' { end -= 1 }
+    if end == 0 { return false }
+    for i in 0..end {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+fn signature_at(r: pi.message.Reply, at: u64) -> str {
+    for (i, s) in r.signatures { if i == at { return s.clone() } }
+    ""
+}
+
+fn signing(sign: str) -> str { if sign.is_empty() { "" } else { ",\"thoughtSignature\":${pi.tool.quoted(sign)}" } }
+
+fn inline_data(i: pi.tool.Image) -> str { "{\"inlineData\":{\"mimeType\":${pi.tool.quoted(i.mime)},\"data\":${pi.tool.quoted(i.data)}}}" }
+
+fn text_part(text: str) -> str { "{\"text\":${pi.tool.quoted(text)}}" }
+
+/// One content turn; `responses` marks the turn that collects a batch's function responses.
+struct Turn { role: str, parts: Vec<str>, responses: bool = false }
+
+/// The conversation as Gemini `contents`, a JSON array.
+pub fn contents(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let out: Vec<Turn> = []
+    let renames: Vec<(str, str)> = []
+    let with_id = requires_call_id(m)
+    let multimodal = if major_version(m.id) is .Some(v) { v >= 3 } else { true }
+    for x in pi.provider.repair(q.messages.clone()) {
+        match x {
+            .System { .. } => {}
+            .User { text, images, .. } => {
+                let parts: Vec<str> = []
+                if images.len() == 0 || !text.is_empty() { parts.push(text_part(text)) }
+                for i in images { parts.push(inline_data(i)) }
+                out.push(Turn { role: "user", parts })
+            }
+            .Assistant { reply } => {
+                let same = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
+                let parts: Vec<str> = []
+                for k in 0..reply.blocks.len() {
+                    let kept = if same { signature_at(reply, k) } else { "" }
+                    let sign = if signed(kept) { kept.clone() } else { "" }
+                    match reply.blocks[k] {
+                        .Text { text } => {
+                            if text.trim().is_empty() && sign.is_empty() { continue }
+                            parts.push("{\"text\":${pi.tool.quoted(text)}${signing(sign)}}")
+                        }
+                        .Thinking { text, signature } => {
+                            if !same { continue }
+                            let own = if signed(signature) { signature.clone() } else { "" }
+                            if text.trim().is_empty() && own.is_empty() { continue }
+                            parts.push("{\"thought\":true,\"text\":${pi.tool.quoted(text)}${signing(own)}}")
+                        }
+                        .Call { id, name, args } => {
+                            let sent = if same || !with_id { id.clone() } else { wire_id(id) }
+                            if sent != id { renames.push((id.clone(), sent.clone())) }
+                            let ident = if with_id { ",\"id\":${pi.tool.quoted(sent)}" } else { "" }
+                            parts.push("{\"functionCall\":{\"name\":${pi.tool.quoted(name)},\"args\":${if args.is_empty() { "{}" } else { args }}$ident}${signing(sign)}}")
+                        }
+                    }
+                }
+                if parts.len() > 0 { out.push(Turn { role: "model", parts }) }
+            }
+            .Result { call, tool, text, images, failed, .. } => {
+                let id = call.clone()
+                for (old, new) in renames { if old == call { id = new.clone() } }
+                let pictures: Vec<str> = []
+                if m.has("i") { for i in images { pictures.push(inline_data(i)) } }
+                let value = if !text.trim().is_empty() { text.clone() } else if pictures.len() > 0 { "(see attached image)" } else { "" }
+                let nested = if pictures.len() > 0 && multimodal { ",\"parts\":[${std.text.join(pictures, ",")}]" } else { "" }
+                let ident = if with_id { ",\"id\":${pi.tool.quoted(id)}" } else { "" }
+                let part = "{\"functionResponse\":{\"name\":${pi.tool.quoted(tool)},\"response\":{\"${if failed { "error" } else { "output" }}\":${pi.tool.quoted(value)}}$nested$ident}}"
+                let joined = false
+                if out.len() > 0 {
+                    let at = out.len() - 1
+                    if out[at].responses { out[at].parts.push(part.clone()); joined = true }
+                }
+                if !joined { out.push(Turn { role: "user", parts: [part.clone()], responses: true }) }
+                if pictures.len() > 0 && !multimodal {
+                    let parts: Vec<str> = [text_part("Tool result image:")]
+                    parts.append_cloned(pictures)
+                    out.push(Turn { role: "user", parts })
+                }
+            }
+        }
+    }
+    let turns: Vec<str> = []
+    for t in out { turns.push("{\"role\":\"${t.role}\",\"parts\":[${std.text.join(t.parts, ",")}]}") }
+    "[${std.text.join(turns, ",")}]"
+}
+
+fn wire_id(id: str) -> str {
+    let safe = pi.openai.safe_id(id)
+    safe[0..std.num.min<u64>(safe.len(), 64)].clone()
+}
+
+/// The `streamGenerateContent` request.
+pub fn body(m: pi.model.Model, asked: pi.provider.Ask) -> str {
+    let q = pi.provider.lay(asked, false, pi.transcript.Support.None).q
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\":")
+    out.push_str(contents(m, q))
+    if !q.system.is_empty() { out.push_str(",\"systemInstruction\":{\"parts\":[${text_part(q.system)}]}") }
+    out.push_str(",\"generationConfig\":{\"maxOutputTokens\":${q.max_tokens}")
+    if !q.temperature.is_empty() { out.push_str(",\"temperature\":${q.temperature}") }
+    let thinking = thinking_config(m, q)
+    if !thinking.is_empty() { out.push_str(",\"thinkingConfig\":$thinking") }
+    out.push_byte('}')
+    let tools = declarations(m, q)
+    if !tools.is_empty() {
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[$tools]}]")
+        let mode = calling_mode(m, q)
+        if !mode.is_empty() { out.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"$mode\"}}") }
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// Keeps `sign` for block `at`; a later delta without one does not clear it.
+fn keep_signature(mut f: pi.stream.Fold, at: u64, sign: str) {
+    if sign.is_empty() { return }
+    f.r.signatures.retain({ s => s.0 != at })
+    f.r.signatures.push((at, sign.clone()))
+}
+
+fn keep_thought(mut f: pi.stream.Fold, sign: str) {
+    if sign.is_empty() || f.r.blocks.len() == 0 { return }
+    let at = f.r.blocks.len() - 1
+    if f.r.blocks[at].clone() is .Thinking { text, .. } { f.r.blocks[at] = pi.message.Block.Thinking { text: text.clone(), signature: sign.clone() } }
+}
+
+fn known_reasons() -> str { "BLOCKLIST PROHIBITED_CONTENT SPII SAFETY IMAGE_SAFETY IMAGE_PROHIBITED_CONTENT IMAGE_RECITATION IMAGE_OTHER RECITATION FINISH_REASON_UNSPECIFIED OTHER LANGUAGE MALFORMED_FUNCTION_CALL UNEXPECTED_TOOL_CALL TOO_MANY_TOOL_CALLS NO_IMAGE MISSING_THOUGHT_SIGNATURE MALFORMED_RESPONSE ESCALATION PUP_LIMITED_DISABLED MODEL_ARMOR" }
+
+fn vendor(f: pi.stream.Fold) -> str { if f.r.api == "google-vertex" { "Google Vertex" } else { "Google" } }
+
+fn blocked(f: pi.stream.Fold, feedback: std.json.Value) -> str {
+    let out = "${vendor(f)} prompt blocked: ${pi.tool.text_at(feedback, "blockReason")}"
+    let more = pi.tool.text_at(feedback, "blockReasonMessage")
+    if !more.is_empty() { out.push(". $more") }
+    let ratings: Vec<str> = []
+    if feedback.get_view("safetyRatings") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(r) = list.at_view(i) else { break }
+            let category = pi.tool.text_at(r, "category")
+            let chance = pi.tool.text_at(r, "probability")
+            if !category.is_empty() { ratings.push(if chance.is_empty() { category } else { "$category ($chance)" }) }
+        }
+    }
+    if ratings.len() > 0 { out.push(". Safety rating${if ratings.len() == 1 { "" } else { "s" }}: ${std.text.join(ratings, ", ")}") }
+    out
+}
+
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    let v = std.json.Value.parse(data)?
+    if v.get_view("error") is .Some(e) { f.refuse(pi.tool.text_at(e, "message")); return }
+    f.chunks += 1
+    if v.get_view("promptFeedback") is .Some(p) {
+        if f.blocked.is_empty() && !pi.tool.text_at(p, "blockReason").is_empty() { f.blocked = blocked(f, p) }
+    }
+    if f.r.response_id.is_empty() { f.r.response_id = pi.tool.text_at(v, "responseId") }
+    if v.get_view("usageMetadata") is .Some(u) {
+        let input = pi.tool.count_at(u, "promptTokenCount", 0)
+        let cached = std.num.min<u64>(pi.tool.count_at(u, "cachedContentTokenCount", 0), input)
+        let thoughts = pi.tool.count_at(u, "thoughtsTokenCount", 0)
+        f.r.usage.input = input - cached
+        f.r.usage.cache_read = cached
+        f.r.usage.output = pi.tool.count_at(u, "candidatesTokenCount", 0) + thoughts
+        f.r.usage.reasoning = thoughts
+    }
+    let .Some(list) = v.get_view("candidates") else { return }
+    let .Some(c) = list.at_view(0) else { return }
+    if c.get_view("content") is .Some(content) {
+        if content.get_view("parts") is .Some(parts) {
+            for i in 0..parts.len() {
+                let .Some(p) = parts.at_view(i) else { break }
+                take_part(mut f, p)
+            }
+        }
+    }
+    let why = pi.tool.text_at(c, "finishReason")
+    if why.is_empty() { return }
+    f.settle()
+    f.r.raw_stop = why.clone()
+    if why == "MAX_TOKENS" || why == "CONTINUATION" { f.r.stop = pi.message.Stop.Length }
+    else if why == "STOP" { f.r.stop = if f.r.calls().len() > 0 { pi.message.Stop.ToolUse } else { pi.message.Stop.Stop } }
+    else if known_reasons().split(" ").contains(why) { f.refuse("Provider stopped with: $why") }
+    else { f.refuse("Unhandled stop reason: $why") }
+}
+
+fn take_part(mut f: pi.stream.Fold, p: std.json.Value) {
+    let sign = pi.tool.text_at(p, "thoughtSignature")
+    if p.get_view("text") is .Some(t) {
+        let text = t.as_str() ?? ""
+        if pi.tool.flag_at(p, "thought", false) {
+            f.begin(pi.stream.Kind.Thinking)
+            f.grow(pi.stream.Kind.Thinking, text)
+            keep_thought(mut f, sign)
+        } else {
+            f.begin(pi.stream.Kind.Text)
+            f.grow(pi.stream.Kind.Text, text)
+            keep_signature(mut f, f.r.blocks.len() - 1, sign)
+        }
+    }
+    if p.get_view("functionCall") is .Some(call) {
+        let slot = f.r.blocks.len()
+        let name = pi.tool.text_at(call, "name")
+        let id = pi.tool.text_at(call, "id")
+        let taken = false
+        for b in f.r.blocks { if b is .Call { id: other, .. } { if other == id { taken = true } } }
+        if id.is_empty() || taken { id = "${name}_${f.r.at_ms}_$slot" }
+        f.call(slot, id, name)
+        let args = pi.tool.raw_at(call, "args")
+        f.args(slot, if args.is_empty() { "{}" } else { args })
+        f.called(slot)
+        keep_signature(mut f, slot, sign)
+    }
+}
+
+/// Call when the stream has ended.
+pub fn finish(mut f: pi.stream.Fold) {
+    if f.r.stop != pi.message.Stop.Pending { return }
+    f.settle()
+    if !f.blocked.is_empty() { let why = f.blocked.clone(); f.refuse(why); return }
+    f.refuse("${vendor(f)} stream ended without a finish reason after receiving ${f.chunks} ${if f.chunks == 1 { "chunk" } else { "chunks" }}")
+}

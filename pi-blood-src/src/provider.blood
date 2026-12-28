@@ -1,0 +1,561 @@
+namespace pi.provider
+
+/// One request, before it takes a provider's shape.
+pub struct Ask {
+    system: str,
+    tools: Vec<pi.tool.Def>,
+    messages: Vec<pi.message.Message>,
+    max_tokens: u64,
+    thinking: str = "off",
+    session: str = "",
+    /// `tool_choice` as JSON text; "" leaves it to the provider.
+    tool_choice: str = "",
+    /// Prompt cache retention: "none", "short" or "long"; "" means `PI_CACHE_RETENTION`, else short.
+    cache: str = "",
+    /// Token budgets per thinking level, over the defaults.
+    budgets: Vec<(str, u64)> = [],
+    /// Request headers that win over every other one.
+    headers: Vec<(str, str)> = [],
+    /// Sampling temperature as JSON number text.
+    temperature: str = "",
+    /// `messages` carry the system messages, which then are the prompt and tools; `system` is not read and
+    /// `tools` are those the run can execute.
+    transcript: bool = false,
+    /// The key is a Sign in with ChatGPT token.
+    signed_in: bool = false,
+    /// OpenAI's `service_tier`.
+    service_tier: str = "",
+    /// Bedrock: the AWS region and profile the caller chose, the variables stored with its key, and cost tags
+    /// as a JSON object.
+    aws_region: str = "",
+    profile: str = "",
+    env: Vec<(str, str)> = [],
+    request_metadata: str = "",
+    /// The request body an extension rewrote; "" builds it from the fields above.
+    payload: str = "",
+    /// Sampling parameters as a JSON object; its members override the request's.
+    sampling: str = "",
+    /// Retries of a refused request inside this call; 0 leaves retrying to the agent.
+    max_retries: u64 = 0,
+    /// Keep the raw stream events in the reply.
+    observe: bool = false,
+    max_retry_delay_ms: u64 = 60000,
+    /// How many of them are used up.
+    retried: u64 = 0,
+    /// Sends `strict: "prefer"` tools non-strict, after Anthropic rejected them.
+    loose_strict: bool = false,
+    /// Anthropic message threads: "create" or "none" to resend a request whose thread was refused.
+    thread: str = "",
+    /// Codex only (`pi.codex_ws`): "auto", "websocket", "websocket-cached" or "sse", and its time limits.
+    transport: str = "auto",
+    connect_ms: u64 = 15000,
+    idle_ms: u64 = 300000,
+    /// How long to wait for the response headers.
+    header_ms: u64 = 600000,
+    sweet_reminder: str = "",
+}
+
+/// A request laid out for one wire API: `q.system` is the leading prompt, `q.tools` the request's own tool list
+/// and `q.messages` the rest. A later system message keeps only the tool changes it has to say in place.
+pub struct Laid {
+    q: Ask,
+    /// The leading tools that are declared in place instead of in the request's list.
+    first: Vec<pi.tool.Def> = [],
+    /// Every tool the transcript declares, to read the calls in the history by.
+    declared: Vec<pi.tool.Def> = [],
+}
+
+/// `native`: the model takes system messages mid-conversation.
+pub fn lay(q: Ask, native: bool, support: pi.transcript.Support) -> Laid {
+    let all = if q.transcript { q.messages.clone() } else { pi.transcript.lead(q.system, q.tools, q.messages) }
+    if !native { all = pi.transcript.collapse(all) }
+    let split = pi.transcript.split(all, support)
+    let out = q.clone()
+    out.transcript = false
+    out.system = ""
+    out.tools = split.tools.clone()
+    out.messages = []
+    let laid = Laid { q: out, declared: pi.transcript.declared(all) }
+    let k: u64 = 0
+    for i in 0..all.len() {
+        if all[i] is .System { change, at_ms } {
+            let c = change.clone()
+            let folded = k < split.folded
+            k += 1
+            if i == 0 {
+                laid.q.system = c.render()
+                if !folded { laid.first = c.added.clone() }
+                continue
+            }
+            if folded { c.added = []; c.removed = [] }
+            laid.q.messages.push(pi.message.Message.System { change: c, at_ms })
+        } else { laid.q.messages.push(all[i].clone()) }
+    }
+    laid
+}
+
+/// Providers reject a tool call without its result, which an abort or crash can leave behind.
+pub fn repair(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
+    let out: Vec<pi.message.Message> = []
+    let open: Vec<pi.tool.Call> = []
+    // A system message between a call and its result waits until the results are there.
+    let held: Vec<pi.message.Message> = []
+    for m in messages {
+        if m is .System { .. } && !open.is_empty() { held.push(m.clone()); continue }
+        if m is .Result { call, .. } {
+            if open.find_index({ c => c.id == call }).is_none() { continue }
+            open.retain({ c => c.id != call })
+            out.push(m.clone())
+            if open.is_empty() { for h in held { out.push(h.clone()) }; held.clear() }
+            continue
+        }
+        fill(mut out, mut open)
+        for h in held { out.push(h.clone()) }
+        held.clear()
+        if m is .Assistant { reply } {
+            if reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted { continue }
+            open = reply.calls()
+            if reply.blocks.any({ b => b is .Call { args, .. } && !pi.json_repair.tool_arguments(args).1.is_empty() }) {
+                let fixed = reply.clone()
+                for i in 0..fixed.blocks.len() {
+                    if fixed.blocks[i].clone() is .Call { id, name, args } {
+                        fixed.blocks[i] = pi.message.Block.Call { id: id.clone(), name: name.clone(), args: pi.json_repair.tool_arguments(args).0 }
+                    }
+                }
+                out.push(pi.message.Message.Assistant { reply: fixed })
+                continue
+            }
+        }
+        out.push(m.clone())
+    }
+    fill(mut out, mut open)
+    for h in held { out.push(h.clone()) }
+    out
+}
+
+fn fill(mut out: Vec<pi.message.Message>, mut open: Vec<pi.tool.Call>) {
+    for c in open {
+        out.push(pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: "No result provided", images: [], failed: true, at_ms: 0 })
+    }
+    open.clear()
+}
+
+pub fn base_of(m: pi.model.Model) -> str needs { std.sys.Env } {
+    if m.provider == "azure" { if pi.azure.base(m) is .Ok(b) { return b.clone() } }
+    if m.provider == "anthropic" && m.base == "https://api.anthropic.com" { return std.sys.Env.var("ANTHROPIC_BASE_URL") ?? m.base.clone() }
+    if m.provider == "openai" && m.base == "https://api.openai.com/v1" { return std.sys.Env.var("OPENAI_BASE_URL") ?? m.base.clone() }
+    let b = m.base.clone()
+    for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] { if std.sys.Env.var_non_empty(name) is .Some(v) { b = std.text.replace(b, "{$name}", v) } }
+    b
+}
+
+/// `q` as it is sent: every call has its result, and the cache retention is decided.
+pub fn prepare(q: Ask) -> Ask needs { std.sys.Env } {
+    let a = q.clone()
+    a.messages = repair(q.messages)
+    if a.cache.is_empty() { a.cache = if std.sys.Env.var("PI_CACHE_RETENTION") is .Some("long") { "long" } else { "short" } }
+    a
+}
+
+fn pinned(list: Vec<(str, str)>, name: str) -> bool { list.any({ h => std.text.lower(h.0) == name }) }
+
+pub fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
+    let want = std.text.lower(name)
+    list.retain({ h => std.text.lower(h.0) != want })
+    if !value.is_empty() { list.push((name.clone(), value.clone())) }
+}
+
+/// The headers of a request, later ones winning: auth, the model's own (`own`, resolved), session affinity, the caller's.
+pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec<(str, str)> needs { pi.World } {
+    if m.api == "openai-codex-responses" { return pi.codex.headers(m, q, key, own) }
+    let out: Vec<(str, str)> = []
+    for (name, value) in pi.identity.headers(m.provider, m.base, pi.identity.App {}) {
+        put_header(mut out, name, value)
+        if name == "x-opencode-client" && !q.session.is_empty() { put_header(mut out, "x-opencode-session", q.session) }
+    }
+    if m.api == "anthropic-messages" {
+        let configured = m.clone()
+        configured.headers = own.clone()
+        for (name, value) in pi.anthropic.headers(configured, q, pi.anthropic.Options {}, key) {
+            match value {
+                .Some(v) => put_header(mut out, name, v)
+                .None => { let gone = std.text.lower(name); out.retain({ h => std.text.lower(h.0) != gone }) }
+            }
+        }
+        return out
+    }
+    if m.api.starts_with("google-") || m.api == "pi-messages" || m.api == "mistral-conversations" || m.provider == "azure" { put_header(mut out, "user-agent", "pi-blood/${pi.VERSION}") }
+    if !key.is_empty() {
+        if m.provider == "cloudflare-ai-gateway" { put_header(mut out, "cf-aig-authorization", "Bearer $key") }
+        else if key.starts_with("Bearer ") { put_header(mut out, "authorization", key) }
+        else if m.api.starts_with("google-") && m.api != pi.interactions.API { put_header(mut out, "x-goog-api-key", key) }
+        else if m.api == pi.azure.RESPONSES { put_header(mut out, "api-key", key) }
+        else { put_header(mut out, "authorization", "Bearer $key") }
+    }
+    for (name, value) in own { put_header(mut out, name, value) }
+    if m.api == "openai-completions" { for (name, value) in pi.openai.affinity(m, q) { put_header(mut out, name, value) } }
+    if m.api == "openai-responses" { for (name, value) in pi.responses.affinity(m, q) { put_header(mut out, name, value) } }
+    for (name, value) in q.headers { put_header(mut out, name, value) }
+    if m.api == "mistral-conversations" && !q.session.is_empty() && q.cache != "none" && !pinned(own, "x-affinity") && !pinned(q.headers, "x-affinity") { put_header(mut out, "x-affinity", q.session) }
+    put_header(mut out, "user-agent", pi.sweet_harness.user_agent())
+    out
+}
+
+/// The address and body of the request for `q`.
+pub fn payload(m: pi.model.Model, q: Ask, key: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let base = base_of(m)
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let a = prepare(q)
+    a.signed_in = pi.responses.signed_in(m, key)
+    if m.api == pi.bedrock.API { return (base, if q.payload.is_empty() { bedrock_body(m, a) } else { q.payload.clone() }) }
+    let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body(m, a)) }
+        else if m.api == "openai-responses" { ("$base/responses", pi.responses.body(m, a)) }
+        else if m.api == pi.azure.RESPONSES { (pi.azure.responses_url(base), pi.responses.body(m, a)) }
+        else if m.api == "openai-codex-responses" { (pi.codex.url(base), pi.codex.body(m, a)) }
+        else if m.api == pi.interactions.API { ("$base/interactions:createPerUserQuota", pi.interactions.body(m, a)) }
+        else if m.api == "google-generative-ai" { ("$base/models/${m.id}:streamGenerateContent?alt=sse", pi.google.body(m, a)) }
+        else if m.api == "google-vertex" { (vertex_url(m, key, a.env), pi.google.body(m, a)) }
+        else if m.api == "mistral-conversations" { ("$base/v1/chat/completions", pi.mistral.body(m, a)) }
+        else if m.api == "pi-messages" { ("$base/messages", pi.pi_messages.body(m, a)) }
+        else { ("$base/chat/completions", pi.openai.body(m, a)) }
+    // An extension that replaced the request may not take streaming away: only a stream is read.
+    // Azure names the deployment; the catalog id stays on the reply.
+    let named = if m.provider == "azure" && pi.azure.deployment(m.id) != m.id { pi.models_config.merge(body, std.json.Value.parse("{\"model\":${pi.tool.quoted(pi.azure.deployment(m.id))}}") ?? std.json.Value.Null, 0, []) } else { body }
+    let sent = if q.payload.is_empty() { named } else if m.api == "anthropic-messages" { streaming(q.payload) } else { q.payload.clone() }
+    (url, sent)
+}
+
+fn bedrock_body(m: pi.model.Model, q: Ask) -> str needs { std.sys.Env } {
+    match pi.bedrock.body(m, q) { .Ok(b) => b.clone(), .Err(_) => "" }
+}
+
+fn streaming(body: str) -> str {
+    let v = std.json.Value.parse(body) ?? return body.clone()
+    let out: Vec<str> = ["\"stream\":true"]
+    if v is .Object { keys, values } {
+        for i in 0..values.len() { if keys[i] != "stream" { out.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> needs { pi.World, std.tasks.Tasks } {
+    let a = prepare(q)
+    a.signed_in = pi.responses.signed_in(m, key)
+    let own = pi.model.headers_of(m, key)
+    let (url, full) = payload(m, q, key)
+    let body = pi.anthropic_threads.apply(m, q, full)
+    try {
+        // The Codex backend takes zstd, which is what its own client sends.
+        let r = if m.api == "openai-codex-responses" {
+            http.ClientRequest.post(url).with_bytes_body(std.compress.zstd.compress(std.bytes.of_str(body).view_of())).with_header("content-type", "application/json")?.with_header("content-encoding", "zstd")?
+        } else { http.ClientRequest.post(url).with_json_body(body) }
+        r = r.with_header("accept", "text/event-stream")?
+        for (name, value) in headers(m, a, key, own) { r = r.with_header(name, value)? }
+        .Some(r.with_timeout(http.ClientTimeout { headers_ms: q.header_ms, total_ms: 0, idle_ms: q.idle_ms }))
+    } catch { _ => Option.None }
+}
+
+/// Whether a request to `m` would leave with nothing to sign it: no key and no header that does it. A server on
+/// plain HTTP is one the user runs themselves and may want none.
+pub fn unsigned(models: pi.model.Registry, m: pi.model.Model) -> bool needs { pi.World, std.tasks.Tasks } {
+    models.key(m, false).is_empty() && !m.base.starts_with("http://") && m.api != pi.virtual_models.API && !has_auth(pi.model.headers_of(models.with_env(m), ""))
+}
+
+/// Whether configured headers sign the request without a key.
+fn has_auth(list: Vec<(str, str)>) -> bool {
+    list.any({ h =>
+        let name = std.text.lower(h.0)
+        let value = h.1.trim()
+        (name == "authorization" || name == "x-api-key" || name == "cf-aig-authorization" || name == "x-goog-api-key") && !value.is_empty() && value != "Bearer"
+    })
+}
+
+fn vertex_url(m: pi.model.Model, key: str, env: Vec<(str, str)>) -> str needs { std.sys.Env } {
+    match pi.vertex.url(m, if key.starts_with("Bearer ") { "" } else { key }, pi.vertex.setup(env)) {
+        .Ok(url) => url.clone()
+        .Err(_) => ""
+    }
+}
+
+fn error_text(raw: str) -> str {
+    let v = std.json.Value.parse(raw) ?? return raw[0..raw.floor_char_boundary(std.num.min<u64>(raw.len(), 1000))].clone()
+    if v.get_view("error") is .Some(e) {
+        let text = if e.as_str() is .Some(s) { s } else { pi.tool.text_at(e, "message") }
+        if !text.is_empty() { return text }
+    }
+    raw.clone()
+}
+
+/// What to say about a refused request.
+pub fn http_failure(status: u16, raw: str) -> str {
+    let text = "HTTP $status: ${error_text(raw)}"
+    // OpenCode names an exhausted subscription in the error's type, which decides that waiting will not help.
+    if raw.contains("UsageLimitError") {
+        if (try std.json.Value.parse(raw)) is .Ok(v) { if v.get_view("error") is .Some(e) { return "${pi.tool.text_at(e, "type")}: $text" } }
+    }
+    if raw.contains("subscription_sharing") {
+        let code = ""
+        if (try std.json.Value.parse(raw)) is .Ok(v) { if v.get_view("error") is .Some(e) { code = pi.tool.text_at(e, "code") } }
+        return pi.responses.usage_hint("$code: $text")
+    }
+    text
+}
+
+/// The data of a last event that the stream ended without a blank line after, when it is whole.
+pub fn unterminated(mut parser: http.SseParser) -> Option<str> {
+    let at: u64 = 0
+    let got = try parser.step("\n\n", mut at)
+    let .Ok(.Some(ev)) = move got else { return .None }
+    if ev.data != "[DONE]" && (try std.json.Value.parse(ev.data)) is .Err(_) { return .None }
+    .Some(ev.data.clone())
+}
+
+/// `later`, with what the attempt before it heard from the server.
+fn after(earlier: pi.message.Reply, later: pi.message.Reply) -> pi.message.Reply {
+    let out = later.clone()
+    let responses = earlier.responses.clone()
+    for r in later.responses { responses.push(r.clone()) }
+    let raw = earlier.raw.clone()
+    for e in later.raw { raw.push(e.clone()) }
+    out.responses = responses
+    out.raw = raw
+    out
+}
+
+/// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
+/// reply and whether trying again may help.
+pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    stream_live(m, q, key, io, { _ => () })
+}
+
+/// [[stream]], with `tap` called for each piece of the response.
+pub fn stream_live(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let there = m.clone()
+    // What a model can do depends on where it really is.
+    if m.api == "anthropic-messages" { there.base = base_of(m) }
+    let (reply, retryable) = answer(there, q, key, io, { mut r => tap(mut r) })
+    reply.duration_ms = .Some(pi.now_ms() - reply.at_ms)
+    (reply, retryable)
+}
+
+fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
+    if m.api == pi.virtual_models.API { f.refuse("Virtual model ${m.provider}/${m.id} must be routed before streaming"); return (f.r.clone(), false) }
+    if "pi-image pi-decision typesafe-system-one openai-decisions".split(" ").contains(m.api) { f.refuse("${m.provider}/${m.id} is not a chat model"); return (f.r.clone(), false) }
+    pi.proxy.secure(base_of(m))
+    if m.api == "openai-codex-responses" { pi.proxy.scope(prepare(q).env, base_of(m)) }
+    if m.api == pi.bedrock.API { return pi.bedrock.answer(m, prepare(q), key, io, mut f, { mut r => tap(mut r) }) }
+    let chat = m.api == "openai-completions"
+    f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
+    let responses = m.api == "openai-responses" || m.api == pi.azure.RESPONSES
+    f.tier = q.service_tier.clone()
+    f.inputs = pi.grammar.properties(m, q.tools)
+    let unfit = pi.grammar.problem(m, q.tools, q.messages)
+    if !unfit.is_empty() { f.refuse(unfit); return (f.r.clone(), false) }
+    // A plain-http server is a local one, which needs no key.
+    if key.is_empty() && m.api != "pi-messages" && m.api != "google-vertex" && !m.base.starts_with("http://") && !has_auth(headers(m, q, key, pi.model.headers_of(m, key))) {
+        f.refuse("No API key for provider: ${m.provider}")
+        return (f.r.clone(), false)
+    }
+    if m.provider == "azure" { if pi.azure.base(m) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) } }
+    if !"anthropic-messages openai-completions openai-responses openai-codex-responses google-generative-ai google-vertex pi-messages mistral-conversations azure-openai-responses google-interactions bedrock-converse-stream".split(" ").contains(m.api) {
+        f.refuse("Provider ${m.provider} has no API implementation for \"${m.api}\"")
+        return (f.r.clone(), false)
+    }
+    if responses {
+        let sent = q.clone()
+        sent.signed_in = pi.responses.signed_in(m, key)
+        f.r.level = pi.responses.recorded_effort(m, sent)
+    }
+    let codex = m.api == "openai-codex-responses"
+    if codex {
+        if pi.codex.account_id(key).is_empty() { f.refuse("Failed to extract accountId from token"); return (f.r.clone(), false) }
+        f.r.level = pi.codex.recorded_effort(m, q)
+    }
+    if m.api == "anthropic-messages" {
+        let why = pi.anthropic.refusal(m, q)
+        if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
+        f.r.level = pi.anthropic.reply_effort(m, q)
+        let account = pi.anthropic.account_refusal(key)
+        if !account.is_empty() { f.refuse(account); return (f.r.clone(), false) }
+    }
+    if m.api.starts_with("google-") {
+        let why = pi.google.refusal(m, q)
+        if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
+    }
+    if m.api == "pi-messages" && key.is_empty() { f.refuse("No API key provided for provider \"${m.provider}\""); return (f.r.clone(), false) }
+    let auth = key.clone()
+    if key == pi.federation.MARKER {
+        auth = ""
+        if !has_auth(headers(m, q, "", pi.model.headers_of(m, ""))) {
+            match pi.federation.token(base_of(m)) {
+                .Ok(token) => auth = "${pi.federation.TOKEN}$token"
+                .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+            }
+        }
+    }
+    if m.api == "google-vertex" {
+        if q.env.is_empty() && !pi.bedrock.stored_env(m.provider).is_empty() {
+            let again = q.clone()
+            again.env = pi.bedrock.stored_env(m.provider)
+            return answer(m, again, key, io, { mut r => tap(mut r) })
+        }
+        let billed = if pi.vertex.api_key(key).is_empty() { pi.vertex.quota_project() } else { "" }
+        if !billed.is_empty() && !q.headers.any({ h => h.0 == "x-goog-user-project" }) {
+            let again = q.clone()
+            again.headers.push(("x-goog-user-project", billed))
+            return answer(m, again, key, io, { mut r => tap(mut r) })
+        }
+        if pi.vertex.url(m, key, pi.vertex.setup(q.env)) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) }
+        if pi.vertex.api_key(key).is_empty() {
+            match pi.vertex.access_token() {
+                .Ok(token) => auth = "Bearer $token"
+                .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+            }
+        }
+    }
+    let .Some(req) = request(m, q, auth) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
+    let token = io.stop.token()
+    let stopped = false
+    let refused: Option<pi.provider_retry.Failure> = .None
+    let loosened = ""
+    let last = false
+    let rethread = ("", "", "")
+    // Only the user configures a provider's address, so a cleartext or private one is their choice.
+    let plain = req.url.starts_with("http://")
+    let local = http.StreamConfig { allow_http: plain, allow_private_ips: true }
+    let problem = try {
+        let s = http.HttpStream.open_with_cancel(req, local, token)?
+        defer http.HttpStream.close(move s)
+        // Upstream's Google SDK reports a refused request without its headers; the Interactions API does not use it.
+        f.r.responses.push((s.status(), if !s.is_ok() && m.api.starts_with("google-") && m.api != pi.interactions.API { [] } else { pi.classify.header_list(s.raw_headers()) }))
+        if !s.is_ok() {
+            let raw = s.read_all_text()?
+            if m.api == "pi-messages" { pi.pi_messages.failed(mut f, req.url, s.status(), raw) }
+            else if m.api == pi.interactions.API {
+                let said = pi.interactions.refused(s.status(), s.header("retry-after") ?? "", raw, m.id)
+                f.refuse(said.message)
+                last = said.last
+            }
+            else { f.refuse(if m.api == "mistral-conversations" { "Mistral API error (${s.status()}): ${raw.trim()[0..raw.trim().floor_char_boundary(std.num.min<u64>(raw.trim().len(), 4000))]}" } else if codex { pi.codex.http_failure(s.status(), raw, pi.now_ms()) } else if chat || responses { pi.error_body.refused(m, s.status(), raw) } else { http_failure(s.status(), raw) }) }
+            if !last { refused = .Some(pi.provider_retry.failure(s.status(), f.r.error, s)) }
+            if m.api == "anthropic-messages" { loosened = pi.anthropic.retry_loose(m, q, s.status(), raw) }
+            if q.thread.is_empty() && pi.anthropic_threads.threaded(m, q) {
+                let (mode, reason) = pi.anthropic_threads.refused(s.status(), raw)
+                if !mode.is_empty() { rethread = (mode.clone(), reason.clone(), error_text(raw)) }
+            }
+        } else {
+            let parser = http.SseParser.new()
+            loop {
+                let .Some(ev) = s.next_sse_with_cancel(mut parser, token)? else { break }
+                // A `null` event is skipped, as upstream's decoder does.
+                if q.observe && ev.data != "[DONE]" && ev.data.trim() != "null" { f.r.raw.push(ev.data.clone()) }
+                if m.api == "anthropic-messages" { pi.anthropic.feed(mut f, ev.event, ev.data)? }
+                else if responses { pi.responses.fold(mut f, ev.data)? }
+                else if codex { pi.codex.fold(mut f, ev.data)? }
+                else if m.api == pi.interactions.API { pi.interactions.fold(mut f, ev.data)? }
+                else if m.api.starts_with("google-") { pi.google.fold(mut f, ev.data)? }
+                else if m.api == "pi-messages" { pi.pi_messages.fold(mut f, ev.data)? }
+                else if m.api == "mistral-conversations" { pi.mistral.fold(mut f, ev.data)? }
+                else { pi.openai.fold(mut f, ev.data)? }
+                for e in f.events { io.update(f.r.usage, e) }
+                f.events.clear()
+                tap(mut f.r)
+                if io.stop.is_cancelled() { stopped = true; break }
+                if m.api == "pi-messages" && f.ended { break }
+                // The backend can keep the connection open after the reply.
+                if (codex || m.api == pi.interactions.API) && f.terminal { break }
+            }
+            // The last event may end with the connection instead of a blank line.
+            if codex && !stopped && !f.terminal {
+                let tail = std.bytes.Bytes.new()
+                tail.push_str("\n\n")
+                let at: u64 = 0
+                while (try http.SseParser.step(mut parser, tail, mut at)) is .Ok(.Some(ev)) { pi.codex.fold(mut f, ev.data)? }
+            }
+            if !codex && !stopped && unterminated(mut parser) is .Some(data) {
+                if m.api == "anthropic-messages" { pi.anthropic.fold(mut f, data)? }
+                else if responses { pi.responses.fold(mut f, data)? }
+                else if m.api == pi.interactions.API { pi.interactions.fold(mut f, data)? }
+                else if m.api.starts_with("google-") { pi.google.fold(mut f, data)? }
+                else if m.api == "pi-messages" { pi.pi_messages.fold(mut f, data)? }
+                else if m.api == "mistral-conversations" { pi.mistral.fold(mut f, data)? }
+                else { pi.openai.fold(mut f, data)? }
+            }
+            if m.api == "anthropic-messages" { pi.anthropic.finish(mut f) }
+            if m.api == "pi-messages" && !stopped { pi.pi_messages.finish(mut f) }
+            if codex && !stopped { pi.codex.finish(mut f, q.service_tier) }
+            if m.api == pi.interactions.API { if !stopped { pi.interactions.finish(mut f) } }
+            else if m.api.starts_with("google-") && !stopped { pi.google.finish(mut f) }
+            if m.api == "mistral-conversations" && !stopped { pi.mistral.finish(mut f) }
+            if chat && !stopped { pi.openai.finish(mut f, m) } else if responses && !stopped { pi.responses.finish(mut f) } else { f.settle() }
+            // An aborted reply leaves its blocks open, as upstream does, whether the abort was seen here or by a read.
+            if !stopped && !io.stop.is_cancelled() { for e in f.events { io.update(f.r.usage, e) } }
+            if f.r.stop == pi.message.Stop.Pending { f.refuse("The stream ended before a terminal response event.") }
+        }
+        ""
+    } catch {
+        std.json.Bad { .. } => "The provider sent malformed JSON.",
+        http.ClientError.Request { method, url, kind } =>
+            if m.api == pi.interactions.API && kind is .Timeout { phase: .Header } { "Google response headers timed out after ${q.header_ms}ms" }
+            else if m.api == "mistral-conversations" && kind is .Timeout { phase: .Header } { "Mistral response headers timed out after ${q.header_ms}ms" }
+            else if codex && kind is .Timeout { phase: .Header } { "Codex SSE response headers timed out after ${q.header_ms}ms" }
+            else { "Connection error: ${http.ClientError.Request { method, url, kind }.describe()}" },
+        http.ClientError.Response { method, url, status, headers, body, kind } => "Connection error: ${http.ClientError.Response { method, url, status, headers, body, kind }.describe()}",
+    }
+    if !problem.is_empty() { f.settle(); f.refuse(problem) }
+    if !rethread.0.is_empty() && !q.payload.is_empty() {
+        f.r.rethread = rethread.0.clone()
+        f.r.diagnostics.push(pi.anthropic_threads.diagnostic(rethread.1, rethread.2, pi.now_ms()))
+    } else if !rethread.0.is_empty() && !io.stop.is_cancelled() {
+        // What the refused request answered is told before what the next one does.
+        tap(mut f.r)
+        let again = q.clone()
+        again.thread = rethread.0.clone()
+        let (reply, retry) = stream_live(m, again, key, io, { mut r => tap(mut r) })
+        let out = after(f.r, reply)
+        out.diagnostics.push(pi.anthropic_threads.diagnostic(rethread.1, rethread.2, pi.now_ms()))
+        return (out, retry)
+    }
+    // A payload a handler wrote is not ours to loosen: the caller builds the request again and asks it.
+    if !loosened.is_empty() && !q.payload.is_empty() {
+        f.r.loosen = true
+        f.r.diagnostics.push(loosened.clone())
+    } else if !loosened.is_empty() && !io.stop.is_cancelled() {
+        // What the refused request answered is told before what the next one does.
+        tap(mut f.r)
+        let again = q.clone()
+        again.loose_strict = true
+        let (reply, retry) = stream_live(m, again, key, io, { mut r => tap(mut r) })
+        let out = after(f.r, reply)
+        out.diagnostics.push(loosened.clone())
+        return (out, retry)
+    }
+    // The reply is unusable and is sent again; without this it would fail the same way.
+    if m.api == "anthropic-messages" && f.r.error.contains("(schema_enforcement_failed)") && pi.anthropic.preferred_strict(m, q) {
+        f.r.diagnostics.push(pi.anthropic.fallback("schema_enforcement_failed", ""))
+    }
+    if key == pi.federation.MARKER { if refused is .Some(why) { if why.status == 401 { pi.federation.forget() } } }
+    if refused is .Some(why) && !io.stop.is_cancelled() {
+        let policy = pi.provider_retry.Policy { max_retries: q.max_retries, max_delay_ms: q.max_retry_delay_ms, base_ms: if codex { 1000 } else { 500 } }
+        match pi.provider_retry.next(policy, why, q.retried, token) {
+            .Again => {
+                let again = q.clone()
+                again.retried += 1
+                let (reply, retry) = stream_live(m, again, key, io, { mut r => tap(mut r) })
+                return (after(f.r, reply), retry)
+            }
+            .TooLong(limit) => f.r.error = if codex { limit.clone() } else { "$limit. ${f.r.error}" }
+            .Stop => {}
+        }
+    }
+    if stopped || io.stop.is_cancelled() {
+        f.r.stop = pi.message.Stop.Aborted
+        f.r.error = "Request was aborted"
+    }
+    // A gateway reports its own costs.
+    if m.api == "anthropic-messages" { pi.anthropic.price(m, mut f.r) } else if m.api != "pi-messages" { m.price(mut f.r.usage) }
+    if responses || codex { pi.responses.tiered(m, mut f.r.usage, f.tier) }
+    if pi.anthropic_threads.threaded(m, q) { f.r.thread = pi.anthropic_threads.record(m, q, payload(m, q, key).1, f.r) }
+    (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
+}

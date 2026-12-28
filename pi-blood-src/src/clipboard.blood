@@ -1,0 +1,311 @@
+namespace pi.clipboard
+
+// The system clipboard through system programs: pbcopy, pbpaste and osascript on macOS; wl-clipboard,
+// xclip, xsel, Termux:API or PowerShell (WSL) on Linux; else the terminal's OSC 52.
+
+const MAX_OSC52: u64 = 100000
+
+/// What the choice of a clipboard program depends on.
+pub struct Machine { os: str, env: Map<str, str>, path: str }
+
+pub fn Machine.current() -> Machine needs { pi.World } {
+    let env: Map<str, str> = Map.new<str, str>()
+    for name in ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION", "PI_CLIPBOARD_OSC52", "WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "TERMUX_VERSION", "WT_SESSION", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if !value.is_empty() { env.insert(name.clone(), value) }
+    }
+    Machine { os: if std.sys.Fs.exists("/usr/bin/pbcopy") ?? false { "darwin" } else { "linux" }, env, path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin" }
+}
+
+fn Machine.has(m: Machine, name: str) -> bool { m.env.contains(name) }
+
+pub fn Machine.wsl(m: Machine) -> bool needs { pi.Crew } {
+    if m.os != "linux" { return false }
+    if m.has("WSL_DISTRO_NAME") || m.has("WSL_INTEROP") || m.has("WSLENV") { return true }
+    let release = std.text.lower(std.sys.Fs.read_text("/proc/version") ?? "")
+    release.contains("microsoft") || release.contains("wsl")
+}
+
+/// `.None` means the program failed, is missing, ran too long or wrote more than `limit` bytes. It runs
+/// from `/` in its own process group, so a clipboard daemon neither pins our directory nor stops with us.
+pub fn command(program: str, args: Vec<str>, input: Option<str>, timeout_ms: u64, limit: u64) -> Option<Vec<u8>> needs { pi.Crew } {
+    let cmd = std.sys.command("/bin/sh")
+    // A writer that stays behind as a daemon must not hold our output pipe.
+    let quiet = if input is .Some(_) { ">/dev/null 2>&1" } else { "2>/dev/null" }
+    cmd.args = ["-c", "exec \"$$0\" \"$$@\" $quiet", program.clone()]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = "/"
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    if input is .Some(text) { let _ = try child.write_all(text) }
+    child.close_stdin()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    let out = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || out.len() > limit { std.sys.IoChild.abort(move child); return .None }
+        let got = try child.read_stdout_within(mut out, std.num.min<u64>(deadline - now, 100000000))
+        match got {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => if !(e.kind is .TimedOut) { break },
+        }
+    }
+    if out.len() > limit { std.sys.IoChild.abort(move child); return .None }
+    let now = std.sys.Clock.now()
+    let exit = child.wait_within(if now < deadline { deadline - now } else { 1000000 }) ?? .None
+    let .Some(status) = exit else { std.sys.IoChild.abort(move child); return .None }
+    let _ = try std.sys.IoChild.close_exit(move child)
+    if status is .Code { code: 0 } { .Some(std.bytes.Bytes.into_vec(move out)) } else { .None }
+}
+
+/// Runs `name` from the machine's search path.
+fn Machine.run(m: Machine, name: str, args: Vec<str>, input: Option<str>, timeout_ms: u64) -> Option<Vec<u8>> needs { pi.Crew } {
+    for dir in m.path.split(":") {
+        if dir.is_empty() { continue }
+        let full = "$dir/$name"
+        if std.sys.Fs.exists(full) ?? false { return command(full, args, input, timeout_ms, 50 * 1024 * 1024) }
+    }
+    .None
+}
+
+pub struct Copied {
+    ok: bool,
+    /// The escape sequence the caller must write to the terminal, or "".
+    osc: str,
+    /// Why nothing was copied, or "".
+    error: str,
+}
+
+fn osc52(text: str) -> Option<str> {
+    let encoded = std.enc.base64_str(std.bytes.of_str(text), std.enc.Base64.Standard)
+    if encoded.len() > MAX_OSC52 { return .None }
+    .Some("\x1b]52;c;$encoded\x07")
+}
+
+/// Windows programs read the text from a file: their stdin decoding mangles non-ASCII text.
+fn copy_windows(m: Machine, text: str) -> bool needs { pi.Crew } {
+    let file = pi.spill(std.bytes.of_str(text), ".txt")
+    if file.is_empty() { return false }
+    let done = false
+    if m.run("wslpath", ["-w", file.clone()], .None, 1000) is .Some(raw) {
+        let windows = std.text.replace(std.text.from_utf8_lossy(raw).trim(), "'", "''")
+        if !windows.is_empty() {
+            let script = "Set-Clipboard -Value ([System.IO.File]::ReadAllText('$windows', [System.Text.Encoding]::UTF8))"
+            done = m.run("powershell.exe", ["-NoProfile", "-Command", script], .None, 5000).is_some()
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(file)
+    done
+}
+
+pub fn copy(m: Machine, text: str) -> Copied needs { pi.Crew } {
+    let tools: Vec<(str, Vec<str>)> = []
+    if m.os == "darwin" { tools.push(("pbcopy", [])) }
+    else {
+        if m.has("TERMUX_VERSION") { tools.push(("termux-clipboard-set", [])) }
+        if m.has("WAYLAND_DISPLAY") { tools.push(("wl-copy", ["-t", "text/plain"])) }
+        if m.has("DISPLAY") {
+            tools.push(("xclip", ["-selection", "clipboard"]))
+            tools.push(("xsel", ["--clipboard", "--input"]))
+        }
+    }
+    let copied = false
+    for (name, args) in tools {
+        if m.run(name, args.clone(), .Some(text.clone()), 5000).is_some() { copied = true; break }
+    }
+    let osc = ""
+    if !copied && m.wsl() {
+        if m.has("WT_SESSION") { osc = osc52(text) ?? "" }
+        copied = !osc.is_empty() || copy_windows(m, text)
+    }
+    // OSC 52 cannot be verified, so a desktop with a display reports the failure instead. Without one it is
+    // the only route, and a remote session always sends it to reach the user's own clipboard.
+    let remote = m.has("SSH_CONNECTION") || m.has("SSH_CLIENT") || m.has("MOSH_CONNECTION") || (m.env.lookup("PI_CLIPBOARD_OSC52") ?? "") == "1"
+    let headless = m.os == "linux" && !m.has("DISPLAY") && !m.has("WAYLAND_DISPLAY") && !m.has("TERMUX_VERSION")
+    let oversized = false
+    if osc.is_empty() && (remote || (!copied && headless)) {
+        if osc52(text) is .Some(sequence) { osc = sequence.clone(); copied = true } else { oversized = true }
+    }
+    if copied { return Copied { ok: true, osc, error: "" } }
+    let why = if oversized { "Clipboard unavailable: text exceeds the OSC 52 size limit" }
+        else if m.has("TERMUX_VERSION") { "Clipboard unavailable: install the Termux:API app and `termux-api` package" }
+        else if m.os == "linux" && m.has("WAYLAND_DISPLAY") { "Clipboard unavailable: install `wl-clipboard` (`wl-copy`) or check Wayland access" }
+        else if m.os == "linux" && m.has("DISPLAY") { "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access" }
+        else { "Clipboard unavailable" }
+    Copied { ok: false, osc: "", error: why }
+}
+
+fn some_text(raw: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8_lossy(raw)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn read_text(m: Machine) -> Option<str> needs { pi.Crew } {
+    let tools: Vec<(str, Vec<str>)> = []
+    if m.has("TERMUX_VERSION") { tools.push(("termux-clipboard-get", [])) }
+    if m.os == "darwin" { tools.push(("pbpaste", [])) }
+    else {
+        if m.has("WAYLAND_DISPLAY") { tools.push(("wl-paste", ["--no-newline", "--type", "text"])) }
+        if m.has("DISPLAY") {
+            tools.push(("xclip", ["-selection", "clipboard", "-out"]))
+            tools.push(("xsel", ["--clipboard", "--output"]))
+        }
+    }
+    for (name, args) in tools {
+        // An empty answer is an answer: it must not fall through to stale X11 content.
+        if m.run(name, args.clone(), .None, 5000) is .Some(raw) { return some_text(raw.clone()) }
+    }
+    native_text(m)
+}
+
+fn x11(m: Machine, image: bool) -> pi.x11.Got needs { pi.Crew } {
+    if m.os == "darwin" || !m.has("DISPLAY") { return .Unavailable }
+    let authority = m.env.lookup("XAUTHORITY") ?? "${m.env.lookup("HOME") ?? ""}/.Xauthority"
+    pi.x11.read(m.env.lookup("DISPLAY") ?? "", authority, image)
+}
+
+/// The display itself, when no program could be asked. A read that fails says nothing.
+fn native_text(m: Machine) -> Option<str> needs { pi.Crew } {
+    match x11(m, false) {
+        .Data { bytes, latin1 } => if latin1 { .Some(pi.x11.latin1(bytes.view_of())) } else { some_text(bytes.clone()) },
+        _ => .None,
+    }
+}
+
+pub struct Picture { bytes: Vec<u8>, mime: str }
+
+fn base_mime(t: str) -> str { std.text.lower((t.split(";"))[0].trim()) }
+
+fn preferred(list: Vec<u8>) -> Option<str> {
+    let types: Vec<str> = []
+    for line in std.text.from_utf8_lossy(list).lines() { if !line.trim().is_empty() { types.push(line.trim()) } }
+    for want in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        for t in types { if base_mime(t) == want { return .Some(t.clone()) } }
+    }
+    for t in types { if base_mime(t).starts_with("image/") { return .Some(t.clone()) } }
+    .None
+}
+
+/// What a backend knows: `.None` it failed, `.Some(.None)` the clipboard holds no image.
+fn offered(m: Machine, program: str, list: Vec<str>, fetch: Vec<str>, at: u64) -> Option<Option<Picture>> needs { pi.Crew } {
+    let types = m.run(program, list, .None, 1000) ?? return .None
+    let chosen = preferred(types) ?? return .Some(.None)
+    let args = fetch.clone()
+    args[at] = chosen.clone()
+    let data = m.run(program, args, .None, 3000) ?? return .None
+    if data.len() == 0 { return .Some(.None) }
+    .Some(.Some(Picture { bytes: data.clone(), mime: base_mime(chosen) }))
+}
+
+fn windows_picture(m: Machine) -> Option<Picture> needs { pi.Crew } {
+    let file = "/tmp/pi-wsl-clip-${pi.random_hex(8)}.png"
+    let raw = m.run("wslpath", ["-w", file.clone()], .None, 1000) ?? return .None
+    let windows = std.text.replace(std.text.from_utf8_lossy(raw).trim(), "'", "''")
+    if windows.is_empty() { return .None }
+    // The script fills a file that is already ours alone: /tmp is everybody's.
+    if (try pi.write_private(file, "")) is .Err(_) { return .None }
+    defer { let _ = try std.sys.Fs.remove_tree(file) }
+    let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $$path = '$windows'; $$img = [System.Windows.Forms.Clipboard]::GetImage(); if ($$img) { $$img.Save($$path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }"
+    let out = m.run("powershell.exe", ["-NoProfile", "-Command", script], .None, 5000) ?? return .None
+    let got: Vec<u8> = []
+    if std.text.from_utf8_lossy(out).trim() == "ok" { got = std.sys.Fs.read(file) ?? [] }
+    if got.len() == 0 { .None } else { .Some(Picture { bytes: got, mime: "image/png" }) }
+}
+
+/// The pasteboard through AppleScript, which is on every macOS. `.Err` when the script itself fails.
+fn mac_picture(m: Machine) -> Result<Option<Picture>, str> needs { pi.Crew } {
+    let file = "/tmp/pi-pasteboard-${pi.random_hex(8)}"
+    // The script fills a file that is already ours alone: /tmp is everybody's.
+    if (try pi.write_private(file, "")) is .Err(_) { return .Err("the clipboard cannot be read") }
+    defer { let _ = try std.sys.Fs.remove_tree(file) }
+    let script = "set target to POSIX file \"$file\"\ntry\nset png to the clipboard as «class PNGf»\non error number -1700\nreturn \"empty\"\nend try\nset f to open for access target with write permission\nwrite png to f\nclose access f\nreturn \"ok\""
+    let out = m.run("osascript", ["-e", script], .None, 5000) ?? return .Err("the clipboard cannot be read")
+    let got: Vec<u8> = []
+    if std.text.from_utf8_lossy(out).trim() == "ok" { got = std.sys.Fs.read(file) ?? [] }
+    if got.len() == 0 { return .Ok(.None) }
+    .Ok(.Some(Picture { bytes: got, mime: "image/png" }))
+}
+
+/// The image on the clipboard, in a format providers accept.
+pub fn read_image(m: Machine) -> Result<Option<Picture>, str> needs { pi.Crew } {
+    if m.has("TERMUX_VERSION") { return .Ok(.None) }
+    let found: Option<Option<Picture>> = .None
+    if m.os == "darwin" {
+        match mac_picture(m) {
+            .Ok(p) => found = .Some(p.clone()),
+            .Err(why) => return .Err(why.clone()),
+        }
+    } else {
+        let wsl = m.wsl()
+        if m.has("WAYLAND_DISPLAY") || (m.env.lookup("XDG_SESSION_TYPE") ?? "") == "wayland" || wsl {
+            found = offered(m, "wl-paste", ["--list-types"], ["--type", "", "--no-newline"], 1)
+        }
+        if found.is_none() { found = offered(m, "xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"], ["-selection", "clipboard", "-t", "", "-o"], 3) }
+        let empty = if found is .Some(inner) { inner.is_none() } else { true }
+        if empty && wsl { if windows_picture(m) is .Some(p) { found = .Some(.Some(p.clone())) } }
+        if found.is_none() {
+            match x11(m, true) {
+                .Data { bytes, .. } => found = .Some(.Some(Picture { bytes: bytes.clone(), mime: pi.images.sniff(bytes) })),
+                .Failed => return .Err("Could not read X11 clipboard"),
+                _ => (),
+            }
+        }
+    }
+    let inner = found ?? return .Ok(.None)
+    let picture = inner ?? return .Ok(.None)
+    if picture.mime == "image/png" || picture.mime == "image/jpeg" || picture.mime == "image/webp" || picture.mime == "image/gif" { return .Ok(.Some(picture.clone())) }
+    let png = pi.images.to_png(picture.bytes) ?? return .Ok(.None)
+    .Ok(.Some(Picture { bytes: png.clone(), mime: "image/png" }))
+}
+
+const FILE_LIST: str = "use framework \"Foundation\"
+use framework \"AppKit\"
+set pasteboard to current application's NSPasteboard's generalPasteboard()
+set wanted to current application's NSDictionary's dictionaryWithObject:true forKey:(current application's NSPasteboardURLReadingFileURLsOnlyKey)
+set found to pasteboard's readObjectsForClasses:{current application's NSURL} options:wanted
+set out to \"pi-files\"
+repeat with entry in found
+set out to out & (character id 0) & (entry's |path|() as text)
+end repeat
+return out";
+
+/// The files a file manager put on the clipboard, such as a Finder copy. Only macOS names them.
+pub fn file_paths(m: Machine) -> Result<Vec<str>, str> needs { pi.Crew } {
+    let out: Vec<str> = []
+    if m.os != "darwin" { return .Ok(out) }
+    let raw = m.run("osascript", ["-e", FILE_LIST], .None, 5000) ?? return .Err("Failed to paste from clipboard: the clipboard cannot be read")
+    let text = std.text.from_utf8_lossy(raw)
+    if !text.starts_with("pi-files\0") { return .Ok(out) }
+    let list = text["pi-files\0".len()..].clone()
+    if list.ends_with("\n") { list = list[0..list.len() - 1].clone() }
+    for path in list.split("\0") {
+        for c in path.chars() {
+            let n = c.to_u64()
+            if n < 32 || n >= 127 && n < 160 { return .Err("Failed to paste from clipboard: Clipboard file path contains control characters") }
+        }
+        out.push(path.clone())
+    }
+    .Ok(out)
+}
+
+pub enum Contents { Files { paths: Vec<str> }, Text { text: str }, Failed { why: str } }
+
+/// All that ctrl+v asks of the clipboard programs.
+pub fn contents(m: Machine) -> Contents needs { pi.Crew } {
+    let files = match file_paths(m) { .Ok(f) => f.clone(), .Err(why) => return .Failed { why: why.clone() } }
+    if files.len() > 0 { return .Files { paths: files } }
+    match paste(m) { .Ok(text) => .Text { text: text.clone() }, .Err(why) => .Failed { why: why.clone() } }
+}
+
+/// What ctrl+v puts into the editor: the path of a file that holds the image, else the text, else "".
+pub fn paste(m: Machine) -> Result<str, str> needs { pi.Crew } {
+    let found = read_image(m)
+    let picture = match found { .Ok(p) => p.clone(), .Err(why) => return .Err("Failed to paste from clipboard: $why") }
+    if picture is .Some(p) {
+        let ext = if p.mime == "image/jpeg" { "jpg" } else { p.mime["image/".len()..].clone() }
+        let path = pi.spill(p.bytes, ".$ext")
+        return if path.is_empty() { .Err("Failed to paste from clipboard: cannot write the image file") } else { .Ok(path) }
+    }
+    .Ok(read_text(m) ?? "")
+}

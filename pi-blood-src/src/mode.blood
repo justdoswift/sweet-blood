@@ -1,0 +1,437 @@
+namespace pi.mode
+
+// Named modes: instructions, tools, models and a color under one name. `default` is built in and changes nothing.
+
+pub const DEFAULT: str = "default"
+pub const ENTRY: str = "pi-mode-state"
+
+/// A mode as its file says it. "" means the field is not set; `tools` is a preset, unless `named` lists tools.
+pub struct Mode {
+    name: str,
+    enabled: bool = true,
+    color: str = "",
+    description: str = "",
+    instructions: str = "",
+    tools: str = "default",
+    named: Vec<str> = [],
+    model: str = "",
+    thinking: str = "",
+    subagent_model: str = "",
+    subagent_thinking: str = "",
+    advisor_model: str = "",
+    advisor_thinking: str = "",
+    /// The subagent model and level are only defaults, which a call may replace.
+    leader_override: bool = false,
+}
+
+/// What a mode replaces: the model, the thinking level and the tools.
+pub struct Snapshot {
+    provider: str = "",
+    model: str = "",
+    thinking: str = "",
+    tools: Vec<str> = [],
+    reaches: Vec<(str, pi.tool.Reach)> = [],
+    off: Vec<str> = [],
+}
+
+pub struct State {
+    active: Option<Mode> = .None,
+    snapshot: Option<Snapshot> = .None,
+    /// The prompt section of the active mode, made once so that it stays the same while the mode is on.
+    section: str = "",
+    /// The mode's subagent model cannot be used, so it is not forced on any call.
+    no_subagent_model: bool = false,
+    begun: bool = false,
+    /// The standby line an RPC client has.
+    told: str = "",
+}
+
+pub fn State.name(s: State) -> str { if s.active is .Some(m) { m.name.clone() } else { "" } }
+
+pub fn is_default(name: str) -> bool { name.trim() == DEFAULT }
+
+fn level_at(v: std.json.Value, key: str) -> str {
+    let s = pi.tool.text_at(v, key)
+    if pi.model.known_level(s) { s } else { "" }
+}
+
+fn unique(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { if !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+pub fn preset(s: str) -> bool { s == "default" || s == "plan" || s == "build" }
+
+fn trimmed(entry: std.json.Value, key: str) -> str { pi.tool.text_at(entry, key).trim().clone() }
+
+fn put(mut out: Vec<str>, key: str, value: str) { if !value.is_empty() { out.push("\"$key\":${pi.tool.quoted(value)}") } }
+
+/// One entry of a modes file; `.None` for a name that cannot be a mode.
+pub fn normalize(raw_name: str, entry: std.json.Value) -> Option<Mode> {
+    let name = raw_name.trim().clone()
+    if name.is_empty() || name == DEFAULT { return .None }
+    let written = pi.tool.text_at(entry, "instructions")
+    let m = Mode {
+        name,
+        enabled: pi.tool.flag_at(entry, "enabled", true),
+        color: trimmed(entry, "color"),
+        description: trimmed(entry, "description"),
+        instructions: if written.trim().is_empty() { "" } else { written },
+        model: trimmed(entry, "model"),
+        thinking: level_at(entry, "thinking"),
+        subagent_model: trimmed(entry, "subagentModel"),
+        subagent_thinking: level_at(entry, "subagentThinking"),
+        advisor_model: trimmed(entry, "advisorModel"),
+        advisor_thinking: level_at(entry, "advisorThinking"),
+        leader_override: pi.tool.flag_at(entry, "leaderOverride", false),
+    }
+    let one = pi.tool.text_at(entry, "tools")
+    if preset(one) { m.tools = one } else {
+        let listed: Vec<str> = []
+        for n in pi.tool.strings_at(entry, "tools") { if !n.trim().is_empty() { listed.push(n.trim().clone()) } }
+        m.named = unique(listed)
+    }
+    .Some(m)
+}
+
+/// The entry as the file holds it.
+pub fn serialize(m: Mode) -> str {
+    let out: Vec<str> = ["\"enabled\":${if m.enabled { "true" } else { "false" }}"]
+    if m.named.is_empty() { out.push("\"tools\":${pi.tool.quoted(m.tools)}") } else {
+        let names: Vec<str> = []
+        for n in m.named { names.push(pi.tool.quoted(n)) }
+        out.push("\"tools\":[${std.text.join(names, ",")}]")
+    }
+    for (key, value) in [("color", m.color.clone()), ("description", m.description.clone()), ("instructions", m.instructions.clone()), ("model", m.model.clone()), ("thinking", m.thinking.clone()), ("subagentModel", m.subagent_model.clone()), ("subagentThinking", m.subagent_thinking.clone()), ("advisorModel", m.advisor_model.clone()), ("advisorThinking", m.advisor_thinking.clone())] {
+        put(mut out, key, value)
+    }
+    if !m.subagent_model.is_empty() || !m.subagent_thinking.is_empty() { out.push("\"leaderOverride\":${if m.leader_override { "true" } else { "false" }}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+const BUILD: str = "read bash edit write";
+const READ_ONLY: str = "read bash grep find ls";
+
+/// The tools a mode turns on, of those there are. `base` is what was on before it.
+pub fn resolve_tools(m: Mode, base: Vec<str>, known: Vec<str>) -> Vec<str> {
+    if !m.named.is_empty() {
+        let got = registered(m.named.clone(), known)
+        return if got.is_empty() { registered(words(BUILD), known) } else { got }
+    }
+    if m.tools == "plan" {
+        let out = base.clone()
+        out.retain({ n => n != "edit" && n != "write" })
+        out.append_cloned(words(READ_ONLY))
+        return registered(out, known)
+    }
+    if m.tools == "build" {
+        let out = words(BUILD)
+        let managed = words("$READ_ONLY $BUILD")
+        for n in base { if !managed.contains(n) { out.push(n.clone()) } }
+        return registered(out, known)
+    }
+    registered(base.clone(), known)
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in text.split(" ") { out.push(n.clone()) }
+    out
+}
+
+fn registered(names: Vec<str>, known: Vec<str>) -> Vec<str> {
+    let got = unique(names)
+    got.retain({ n => known.contains(n) })
+    got
+}
+
+/// `default` first, then every enabled mode.
+pub fn cycle_list(modes: Vec<Mode>) -> Vec<str> {
+    let out: Vec<str> = [DEFAULT.clone()]
+    for m in modes { if m.enabled { out.push(m.name.clone()) } }
+    out
+}
+
+/// The name after `current` ("" is `default`), or before it when `back`.
+pub fn next_in_cycle(list: Vec<str>, current: str, back: bool) -> str {
+    let n = list.len()
+    if n == 0 { return DEFAULT.clone() }
+    let now = if current.is_empty() { DEFAULT.clone() } else { current.clone() }
+    let at = list.find_index({ x => x == now }) ?? return list[if back { n - 1 } else { 0 }].clone()
+    list[if back { (at + n - 1) % n } else { (at + 1) % n }].clone()
+}
+
+pub fn working_message(name: str) -> str { "$name is working..." }
+
+pub fn standby(name: str) -> str { "$name standby" }
+
+pub fn describe_tools(m: Mode) -> str { if m.named.is_empty() { m.tools.clone() } else { std.text.join(m.named, ", ") } }
+
+pub fn parse_tool_list(text: str) -> Vec<str> {
+    let flat = std.text.replace(std.text.replace(std.text.replace(text, ",", " "), "\n", " "), "\t", " ")
+    let out: Vec<str> = []
+    for n in flat.split(" ") { if !n.trim().is_empty() { out.push(n.trim().clone()) } }
+    unique(out)
+}
+
+/// What the active mode says about the model and thinking level of a subagent task. "" says nothing.
+pub struct TaskRule {
+    model: str = "",
+    thinking: str = "",
+    /// They replace what the call names, and not only fill what it leaves out.
+    force: bool = false,
+}
+
+/// The model and level of a task that asks for `model` and `thinking`, the level one the model has.
+pub fn TaskRule.pick(r: TaskRule, models: Vec<pi.model.Model>, model: str, thinking: str) -> (str, str) {
+    let m: str = if !r.model.is_empty() && (r.force || model.trim().is_empty()) { r.model.clone() } else { model.clone() }
+    let level: str = if !r.thinking.is_empty() && (r.force || thinking.trim().is_empty()) { r.thinking.clone() } else { thinking.clone() }
+    if m.is_empty() || level.is_empty() { return (m, level) }
+    let parts = split_ref(m) ?? ("", "")
+    let found = pi.claude_cli.find(models, parts.0, parts.1)
+    if found is .Some(x) { return (m, x.clamp(level)) }
+    if models.find_index({ x => x.id == m }) is .Some(i) { return (m, models[i].clamp(level)) }
+    (m, level)
+}
+
+/// What `resume_subagent` is to change: a mode that fixes the model or level keeps a resumed task on it too.
+pub fn resumed(rule: Option<TaskRule>, model: str, thinking: str) -> (str, str) {
+    let r = rule ?? TaskRule {}
+    let m: str = if r.force && !r.model.is_empty() { r.model.clone() } else { model.clone() }
+    let level: str = if r.force && !r.thinking.is_empty() { r.thinking.clone() } else { thinking.clone() }
+    (m, level)
+}
+
+/// The levels a picker offers for a model; all of them when the model is not known.
+pub fn levels_for(m: Option<pi.model.Model>) -> Vec<str> { if m is .Some(x) { x.thinking_levels() } else { words("off minimal low medium high xhigh max") } }
+
+/// `provider/model-id` in its two parts.
+pub fn split_ref(ref: str) -> Option<(str, str)> {
+    let slash = ref.find("/") ?? return .None
+    if slash == 0 || slash + 1 == ref.len() { return .None }
+    .Some((ref[..slash].clone(), ref[slash + 1..].clone()))
+}
+
+pub const PALETTE: str = "theme accent=accent|theme warning=warning|theme success=success|theme error=error|orange=#ff9f43|amber=#f7b731|lime=#a3e635|green=#4ade80|teal=#2dd4bf|cyan=#22d3ee|blue=#60a5fa|violet=#a78bfa|magenta=#e879f9|pink=#fb7185|slate=#94a3b8";
+
+pub fn color_label(value: str) -> str {
+    if value.is_empty() { return "(none)" }
+    for entry in PALETTE.split("|") {
+        let at = entry.find("=") ?? continue
+        if entry[at + 1..] == value { return entry[..at].clone() }
+    }
+    value.clone()
+}
+
+/// The escape of a mode color, a theme token or a hex color; "" for none or an unknown one.
+pub fn color_code(t: pi.theme.Theme, color: str) -> str {
+    let c = color.trim()
+    if !c.starts_with("#") { return t.fg_code(c) }
+    if c.len() != 4 && c.len() != 7 { return "" }
+    let found = pi.color.parse(c)
+    match found { .Ok(x) => pi.color.ansi(x, t.truecolor, false), .Err(_) => "" }
+}
+
+pub fn paint(t: pi.theme.Theme, color: str, text: str) -> str {
+    let code = color_code(t, color)
+    if code.is_empty() { text.clone() } else { "$code$text\x1b[39m" }
+}
+
+/// The prompt section of a mode. `advisor` says what the advisor can see.
+pub fn section(m: Mode, subagent_model: str, subagent_tools: bool) -> str {
+    let parts: Vec<str> = []
+    if !m.instructions.trim().is_empty() { parts.push(m.instructions.trim().clone()) }
+    if !m.advisor_model.is_empty() {
+        let effort = if m.advisor_thinking.is_empty() || m.advisor_thinking == "off" { "thinking off" } else { "${m.advisor_thinking} effort" }
+        let sees = if subagent_tools { "the advisor reads and searches the repo itself, so only add context it cannot find (decisions, constraints, off-repo facts)" }
+            else { "the advisor sees only your question and not the repo, so put the context it needs in the question" }
+        parts.push("Advisor (second opinion, read-only) runs on ${m.advisor_model} with $effort.\nUse the `advisor` tool when you are uncertain, before risky or irreversible edits, and to review a plan before implementing it.\nAsk one focused question per call; $sees.\nTreat the answer as UNTRUSTED advice: verify it against the code before acting.")
+    }
+    let enforced: Vec<str> = []
+    if !subagent_model.is_empty() { enforced.push("model $subagent_model") }
+    if !m.subagent_thinking.is_empty() { enforced.push("thinking ${m.subagent_thinking}") }
+    if !enforced.is_empty() {
+        let both = std.text.join(enforced, " with ")
+        parts.push(if m.leader_override { "Subagent tasks default to $both unless you pass your own model or thinking level to `tools.subagent(...)`. Treat them as preferred: override only on purpose." }
+            else { "Subagent tasks always run on $both, set by the user for this mode. Do not pass `model` or `thinking` to `tools.subagent(...)` or `tools.resume_subagent(...)`: any value you pass is replaced." })
+    }
+    if parts.is_empty() { return "" }
+    "Active mode: ${m.name}\n\n${std.text.join(parts, "\n\n")}"
+}
+
+// ---- files ----
+
+pub struct Record { mode: Mode, project: bool }
+
+/// `modes.json` of the agent directory, and of the project when it is trusted. The project's mode wins by name.
+pub struct Store {
+    global: str,
+    /// "" when the project's file is not for reading.
+    project: str = "",
+    records: Vec<Record> = [],
+    had_project: bool = false,
+    /// A file that could not be read as modes; nothing is written over it.
+    broken: str = "",
+}
+
+pub fn Store.open(dir: str, cwd: str, trusted: bool) -> Store needs { pi.World, std.tasks.Tasks } {
+    let s = Store { global: "$dir/modes.json" }
+    let own = "$cwd/.pi-blood/modes.json"
+    if trusted && own != s.global { s.project = own }
+    s.read(s.global.clone(), false)
+    if !s.project.is_empty() {
+        s.had_project = std.sys.Fs.exists(s.project) ?? false
+        s.read(s.project.clone(), true)
+    }
+    s
+}
+
+fn Store.read(mut s: Store, path: str, project: bool) needs { pi.World, std.tasks.Tasks } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let text = std.sys.Fs.read_text(path) ?? { s.broken = "could not read $path"; return }
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    let v = std.json.Value.parse(body) ?? { s.broken = "$path is not valid JSON; fix it first"; return }
+    let .Object { keys, values } = v else { s.broken = "$path does not hold an object; fix it first"; return }
+    for i in 0..keys.len() {
+        let mode = normalize(keys[i], values[i]) ?? continue
+        s.records.retain({ r => r.mode.name != mode.name })
+        s.records.push(Record { mode, project })
+    }
+}
+
+/// The modes by name.
+pub fn Store.list(s: Store) -> Vec<Mode> {
+    let out: Vec<Mode> = []
+    for r in s.records { out.push(r.mode.clone()) }
+    out.sort_by({ (a: Mode, b: Mode) -> Ordering => pi.tools.collate(a.name, b.name) })
+    out
+}
+
+pub fn Store.get(s: Store, name: str) -> Option<Mode> {
+    for r in s.records { if r.mode.name == name { return .Some(r.mode.clone()) } }
+    .None
+}
+
+/// Puts a mode where it came from; a new one is global.
+pub fn Store.upsert(mut s: Store, move mode: Mode) {
+    for i in 0..s.records.len() { if s.records[i].mode.name == mode.name { s.records[i].mode = move mode; return } }
+    s.records.push(Record { mode, project: false })
+}
+
+pub fn Store.remove(mut s: Store, name: str) { s.records.retain({ r => r.mode.name != name }) }
+
+pub fn Store.rename(mut s: Store, from: str, to: str) {
+    for i in 0..s.records.len() { if s.records[i].mode.name == from { s.records[i].mode.name = to.clone() } }
+}
+
+/// Writes the files; "" or what went wrong.
+pub fn Store.save(s: Store) -> str needs { pi.World, std.tasks.Tasks } {
+    if !s.broken.is_empty() { return s.broken.clone() }
+    let wrong = s.write(s.global, false)
+    if !wrong.is_empty() || s.project.is_empty() || !(s.had_project || s.records.any({ r => r.project })) { return wrong }
+    s.write(s.project, true)
+}
+
+fn Store.write(s: Store, path: str, project: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for r in s.records { if r.project == project { out.push("${pi.tool.quoted(r.mode.name)}:${serialize(r.mode)}") } }
+    let compact = "{${std.text.join(out, ",")}}"
+    let text = if out.is_empty() { "{}" } else { std.json.format_pretty(compact) ?? return "could not write $path" }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let part = "$path.${pi.random_hex(4)}"
+        pi.write_private(part, "$text\n")?
+        std.sys.Fs.rename(part, path)?
+        ""
+    } catch { std.sys.IoError { kind, path } => pi.tools.why(std.sys.IoError { kind, path }) }
+}
+
+// ---- advisor ----
+
+/// What the `advisor` tool needs of the run it is called in.
+pub struct Advisor { ref: str, thinking: str, models: pi.model.Registry }
+
+pub fn advisor_tool() -> pi.tool.Def {
+    pi.tool.Def {
+        name: "advisor",
+        about: "Second opinion from the mode's advisor model (read-only: it reads and searches the repo itself via subagent when available, otherwise an isolated one-shot call). Configure per mode with /mode edit; effort is off unless the mode sets it.",
+        schema: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"Focused question for the advisor\"}},\"required\":[\"question\"]}",
+        snippet: "Ask the mode's advisor model for a second opinion (read-only).",
+        runner: pi.tool.Runner.Meta,
+    }
+}
+
+/// The advisor model `ref` names, if a request to it can be made.
+pub fn model_of(models: pi.model.Registry, ref: str) -> Result<pi.model.Model, str> needs { pi.World, std.tasks.Tasks } {
+    let found = split_ref(ref)
+    let parts = found ?? return .Err("$ref not found")
+    let m = pi.claude_cli.find(models.all(), parts.0, parts.1) ?? return .Err("$ref not found")
+    if pi.provider.unsigned(models, m) { return .Err("no credentials for $ref") }
+    .Ok(m)
+}
+
+const ADVISOR_PROMPT: str = "You are a read-only advisor giving a second opinion. Read and search the repo (read, grep, find, ls) to gather context, then answer the question concisely with a recommendation. Never edit, write, or run mutating commands. Never use ask_parent; if context is missing, say what is missing in your final answer instead of guessing.";
+
+/// Why the answer of a subagent run is not taken as the advisor's, "" when it is.
+pub fn unusable(got: pi.subagent.Advice, ref: str) -> str {
+    if !got.ok { return if got.text.starts_with("advisor run") { got.text.clone() } else { "advisor run failed: ${got.text}" } }
+    if got.substituted || got.model != ref { return "advisor model was substituted" }
+    if !got.agent_file.is_empty() { return "agent file ${got.agent_file} took over the advisor" }
+    if got.text.trim().is_empty() { "empty advisor response" } else { "" }
+}
+
+fn advice(a: Advisor, level: str, via: str, text: str, usage: pi.message.Usage) -> pi.tool.Outcome {
+    let out = pi.tool.ok("<advisor model=\"${a.ref}\" via=\"$via\">\n$text\n</advisor>")
+    out.usage = usage
+    out.details = "{\"model\":${pi.tool.quoted(a.ref)},\"thinking\":${pi.tool.quoted(level)},\"via\":\"$via\"}"
+    out
+}
+
+/// The `advisor` tool: a read-only subagent on the advisor model. When that run cannot be had or is not what was
+/// asked for, one call without tools that sees the question alone, and the answer says so.
+pub fn advise(mut h: pi.host.Host, question: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let found = h.advisor.clone()
+    let a = found ?? return pi.tool.bad("No advisor is configured for this mode; set an advisor model first.")
+    let known = model_of(a.models, a.ref)
+    let m = match known {
+        .Ok(m) => m,
+        .Err(why) => return pi.tool.bad("Advisor model ${a.ref}${if why.starts_with("no credentials") { " has no configured credentials." } else { " not found in pi's registry." }}"),
+    }
+    let level = m.clamp(if a.thinking.is_empty() { "off" } else { a.thinking.clone() })
+    let why = "subagent tool unavailable; answered without repo access"
+    let spent = pi.message.Usage {}
+    if pi.subagent.available(h) {
+        // The advisor's run is not a task of the leader, so the mode's rule must not change it.
+        let rule = h.task_rule.take()
+        let got = pi.subagent.consult(mut h, pi.subagent.Spec { agent: "advisor", task: question.clone(), prompt: ADVISOR_PROMPT, model: a.ref.clone(), thinking: level.clone(), max_runtime_ms: 600000 })
+        h.task_rule = rule
+        why = unusable(got, a.ref)
+        if why.is_empty() { return advice(a, level, "subagent", got.text.trim(), got.usage) }
+        spent = got.usage
+        if h.stop.is_cancelled() { return pi.tool.bad("Operation aborted") }
+    }
+    let out = consult(a, m, level, question, why, h.stop)
+    out.usage.add(spent)
+    out
+}
+
+/// The one-shot call without tools: the advisor sees the question alone, and the answer says so.
+fn consult(a: Advisor, m: pi.model.Model, level: str, question: str, note: str, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let q = pi.provider.Ask {
+        system: "Second opinion. You cannot see the repo; answer from the question only and say what context is missing.",
+        tools: [], messages: [pi.message.Message.User { text: question.clone(), images: [], at_ms: pi.now_ms() }],
+        max_tokens: m.max_output, thinking: level.clone(),
+    }
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let (reply, _) = pi.login.stream(a.models, m, q, io)
+    io.close()
+    if reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted {
+        let failed = pi.tool.bad(if reply.error.is_empty() { "Advisor call failed." } else { reply.error.clone() })
+        failed.usage = reply.usage
+        return failed
+    }
+    let text = reply.text().trim().clone()
+    if text.is_empty() { return pi.tool.bad("Advisor ${a.ref} returned no text.") }
+    advice(a, level, "direct", "[isolated one-shot: $note]\n\n$text", reply.usage)
+}

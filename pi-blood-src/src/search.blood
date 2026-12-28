@@ -1,0 +1,247 @@
+namespace pi.search
+
+const MAX_LINE: u64 = 500;
+const ALL: u64 = 18446744073709551615;
+/// Files past this size are data, not source; ripgrep-style search would drown in them.
+const MAX_FILE: u64 = 33554432;
+
+fn without_dot(text: str) -> str {
+    let t = text.clone()
+    while t.starts_with("./") { t = t[2..].clone() }
+    t
+}
+
+/// A pattern with a slash is anchored at the search directory; one without matches names at any depth.
+fn glob_of(text: str, fold: bool) -> walk.Glob {
+    let t = text.clone()
+    if t.contains("/") && !t.starts_with("/") && !t.starts_with("**/") { t = "/$t" }
+    if fold { walk.Glob.parse_case_insensitive(t) } else { walk.Glob.parse(t) }
+}
+
+/// What the glob parser behind fd says about a pattern that does not close what it opens.
+fn broken(pattern: str) -> str {
+    let class = false
+    let groups: u64 = 0
+    let escaped = false
+    for c in pattern.chars() {
+        if escaped { escaped = false } else if c == '\\' { escaped = true }
+        else if class { if c == ']' { class = false } }
+        else if c == '[' { class = true }
+        else if c == '{' { groups += 1 }
+        else if c == '}' && groups > 0 { groups -= 1 }
+    }
+    if class { return "error parsing glob '$pattern': unclosed character class; missing ']'" }
+    if groups > 0 { return "error parsing glob '$pattern': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" }
+    ""
+}
+
+fn in_repository(root: str) -> bool needs { pi.Crew } {
+    let dir = root.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return true }
+        let up = std.path.parent(dir) ?? return false
+        if up == dir || up.is_empty() { return false }
+        dir = up.clone()
+    }
+}
+
+fn walker(root: str, gitignore: walk.GitIgnorePolicy) -> walk.Walk {
+    let o = walk.Options.new([root.clone()])
+    o.hidden = true
+    o.enter_git = true
+    o.gitignore = gitignore
+    walk.Walk.new(o)
+}
+
+pub fn find(pattern: str, root: str, limit: u64, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
+    if pi.tools.followed(root).is_none() { return pi.tool.bad("Path not found: $root") }
+    let wanted = without_dot(pattern)
+    let wrong = broken(wanted)
+    if !wrong.is_empty() { return pi.tool.bad("[fd error]: $wrong") }
+    // fd reads .gitignore outside a repository too, and stops at a nested one inside.
+    // Walks do not follow links, so one given as the folder to search is followed here.
+    let top = pi.paths.canonical(root)
+    // An absolute pattern below the search folder is the same pattern anchored there.
+    if wanted.starts_with("/") {
+        let under = if wanted.starts_with("$root/") { root.len() } else if wanted.starts_with("$top/") { top.len() } else { 0 }
+        if under == 0 { return pi.tool.ok("No files found matching pattern") }
+        wanted = wanted[under..].clone()
+    }
+    let g = glob_of(wanted, wanted == std.text.lower(wanted))
+    let w = walker(top, if in_repository(root) { walk.GitIgnorePolicy.RepoOnly } else { walk.GitIgnorePolicy.Always })
+    let out = ""
+    let n: u64 = 0
+    let more = false
+    while w.next() is .Some(e) {
+        if stop.is_cancelled() { return pi.tool.bad("Operation aborted") }
+        let dir = e.kind is .Dir
+        if e.rel.is_empty() || !g.matches(e.rel, if dir { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue }
+        if n == limit { more = true; break }
+        if n > 0 { out.push("\n") }
+        out.push(e.rel)
+        if dir { out.push("/") }
+        n += 1
+    }
+    if n == 0 { return pi.tool.ok("No files found matching pattern") }
+    let notes: Vec<str> = []
+    let details: Vec<str> = []
+    if more {
+        notes.push("$limit results limit reached. Use limit=${limit * 2} for more, or refine pattern")
+        details.push("\"resultLimitReached\":$limit")
+    }
+    pi.tools.listed(out, notes, details)
+}
+
+fn escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c < 128 && "\\.+*?()|[]{}^$$#&-~".contains(std.text.from_scalar(c)) { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// Ripgrep reads a file that starts with a UTF-16 mark as UTF-16.
+fn decoded(move raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() < 2 || !((raw[0] == 0xff && raw[1] == 0xfe) || (raw[0] == 0xfe && raw[1] == 0xff)) { return raw }
+    let little = raw[0] == 0xff
+    let text = ""
+    let high: u64 = 0
+    let at: u64 = 2
+    while at + 1 < raw.len() {
+        let a = raw[at].to_u64()
+        let b = raw[at + 1].to_u64()
+        let unit = if little { b * 256 + a } else { a * 256 + b }
+        at += 2
+        if unit >= 0xd800 && unit < 0xdc00 { high = unit; continue }
+        let c = if unit >= 0xdc00 && unit < 0xe000 { if high == 0 { 0xfffd } else { 0x10000 + (high - 0xd800) * 1024 + (unit - 0xdc00) } } else { unit }
+        high = 0
+        std.text.push_char(mut text, std.text.Char.check(c.to_u32()) ?? continue)
+    }
+    let out: Vec<u8> = []
+    let bytes: [u8] = text
+    for x in bytes { out.push(x) }
+    out
+}
+
+/// Lines past the byte limit are counted and not kept, so memory follows the limit and not the matches.
+struct Tally { limit: u64, n: u64 = 0, more: bool = false, cut: bool = false, lines: u64 = 0, bytes: u64 = 0, out: std.bytes.Bytes }
+
+fn show(mut t: Tally, rel: str, number: u64, line: [u8], hit: bool) {
+    let text = std.text.from_utf8_lossy(line)
+    if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    let (short, was_cut) = pi.truncate.line(text, MAX_LINE)
+    if was_cut { t.cut = true }
+    let mark = if hit { ":" } else { "-" }
+    let row = "$rel$mark$number$mark $short"
+    if t.bytes <= pi.truncate.MAX_BYTES + 1 {
+        if t.lines > 0 { t.out.push_byte('\n') }
+        t.out.push_str(row)
+    }
+    t.bytes += row.len() + 1
+    t.lines += 1
+}
+
+fn scan(m: regex.Matcher, d: [u8], rel: str, context: u64, mut t: Tally) {
+    // A NUL near the start marks a binary file, as in ripgrep and git.
+    let probe = std.num.min<u64>(d.len(), 8192)
+    if std.bytes.find_byte(d, 0, probe, 0) < probe { return }
+    if m.find_bytes_at(d, 0).is_none() { return }
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+        if at < d.len() { starts.push(at) }
+    }
+    let shown: u64 = 0
+    let until: u64 = 0
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] - 1 } else if d[d.len() - 1] == '\n' { d.len() - 1 } else { d.len() }
+        let line = d[starts[i]..end]
+        let hit = m.is_match_bytes_at(line, 0)
+        if hit && t.n < t.limit {
+            t.n += 1
+            let from = std.num.max<u64>(shown, if i > context { i - context } else { 0 })
+            for k in from..i { show(mut t, rel, k + 1, d[starts[k]..starts[k + 1] - 1], false) }
+            show(mut t, rel, i + 1, line, true)
+            shown = i + 1
+            until = i + 1 + std.num.min<u64>(context, starts.len())
+            continue
+        }
+        // Past the limit only another match shows that it cut something off.
+        if hit { t.more = true }
+        if i < until && i >= shown {
+            show(mut t, rel, i + 1, line, false)
+            shown = i + 1
+        }
+        if t.more && i + 1 >= until { return }
+    }
+}
+
+/// `--glob` of ripgrep: a leading `!` leaves out what matches, folders and all.
+fn wanted(g: Option<walk.Glob>, negated: bool, rel: str) -> bool {
+    let .Some(x) = g else { return true }
+    if !negated { return x.matches(rel, walk.EntryKind.File) }
+    if x.matches(rel, walk.EntryKind.File) { return false }
+    let d: [u8] = rel
+    for i in 0..d.len() { if d[i] == '/' { if x.matches(rel[..i].clone(), walk.EntryKind.Dir) { return false } } }
+    true
+}
+
+pub fn grep(v: std.json.Value, root: str, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
+    let given = pi.tool.text_at(v, "pattern")
+    if v.get_view("pattern") is .None { return pi.tool.bad("grep needs a pattern.") }
+    let pattern = if pi.tool.flag_at(v, "literal", false) { escaped(given) } else { given.clone() }
+    if pi.tool.flag_at(v, "ignoreCase", false) { pattern = "(?i)$pattern" }
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? return pi.tool.bad("Invalid pattern: $given")
+    let only = pi.tool.text_at(v, "glob")
+    let negated = only.starts_with("!")
+    if negated { only = only[1..].clone() }
+    only = without_dot(only)
+    let g: Option<walk.Glob> = if only.is_empty() { .None } else { .Some(glob_of(only, false)) }
+    let context: u64 = 0
+    if v.get_view("context") is .Some(c) {
+        let asked = c.as_f64() ?? 0.0
+        if asked > 0.0 { context = std.num.min<f64>(asked, 9007199254740991.0).to_u64() }
+    }
+    let t = Tally { limit: pi.tool.limit_at(v, "limit", 100), out: std.bytes.Bytes.new() }
+    let st = pi.tools.followed(root) ?? return pi.tool.bad("Path not found: $root")
+    if !(st.kind is .Dir) {
+        let raw = std.sys.Fs.read(root) ?? return pi.tool.bad("$root could not be read")
+        scan(m, decoded(move raw), pi.context.leaf(root), context, mut t)
+    } else {
+        // ponytail: one file at a time; split the walk across tasks if searches of huge trees get slow.
+        let w = walker(pi.paths.canonical(root), walk.GitIgnorePolicy.RepoOnly)
+        while w.next() is .Some(e) {
+            if stop.is_cancelled() { return pi.tool.bad("Operation aborted") }
+            if t.more { break }
+            if !(e.kind is .File) || !wanted(g.clone(), negated, e.rel) { continue }
+            if (std.sys.Fs.stat(e.path) ?? continue).len > MAX_FILE { continue }
+            let raw = std.sys.Fs.read(e.path) ?? continue
+            scan(m, decoded(move raw), e.rel, context, mut t)
+        }
+    }
+    if t.n == 0 { return pi.tool.ok("No matches found") }
+    let text = t.out.to_str() ?? ""
+    let cut = pi.truncate.head(text, ALL)
+    let out = text[..cut.end].clone()
+    let notes: Vec<str> = []
+    let details: Vec<str> = []
+    if t.more {
+        notes.push("${t.limit} matches limit reached. Use limit=${t.limit * 2} for more, or refine pattern")
+        details.push("\"matchLimitReached\":${t.limit}")
+    }
+    if cut.truncated() {
+        notes.push("${pi.truncate.size(pi.truncate.MAX_BYTES)} limit reached")
+        let c = cut
+        c.total_lines = t.lines
+        c.total_bytes = t.bytes - 1
+        details.push("\"truncation\":${c.json(out, ALL)}")
+    }
+    if t.cut {
+        notes.push("Some lines truncated to $MAX_LINE chars. Use read tool to see full lines")
+        details.push("\"linesTruncated\":true")
+    }
+    if notes.len() > 0 { out.push("\n\n[${std.text.join(notes, ". ")}]") }
+    pi.tool.Outcome { text: out, details: if details.len() == 0 { "" } else { "{${std.text.join(details, ",")}}" } }
+}

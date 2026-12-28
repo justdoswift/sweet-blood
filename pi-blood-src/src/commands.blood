@@ -1,0 +1,367 @@
+namespace pi.commands
+
+pub const LIST: str = "model=Choose a model: /model [pattern]
+scoped-models=Turn models on and off for Ctrl+P
+llama=Manage llama.cpp router models
+thinking=Set the thinking level
+new=Start a new session
+resume=Resume another session: /resume [id]
+tree=Go back to an earlier message
+fork=Start a new session from an earlier message
+clone=Copy this conversation into a new session
+compact=Summarize older messages: /compact [focus]
+name=Name this session
+session=Show session details and cost
+mcp=Show MCP servers; /mcp login|logout|reconnect|enable|disable <server>, /mcp exposure <server> <mode>
+tools=List tools
+settings=Change settings
+mode=Switch, create or manage modes: /mode [name|off|new|edit|list]
+reload=Reload extensions, MCP servers, skills, templates and instructions
+trust=Load this project's own extensions, servers and skills from now on
+copy=Copy the last answer
+export=Export the session: /export [file.html|file.jsonl]
+import=Resume a session from a JSONL file: /import <file>
+share=Share the session as a link
+bug=Collect a bug report: /bug [description]
+login=Sign in to a provider: /login [provider]
+logout=Remove a provider's credentials: /logout <provider>
+fast=OpenAI fast processing: /fast on|off (service_tier: priority)
+ultrafast=OpenAI ultrafast processing: /ultrafast on|off (service_tier: ultrafast)
+tps-stats=Show token-per-second statistics for the current model
+subagents=List subagent runs: /subagents [peek|toggle|auto-limit on|off]
+help=Show commands and keys
+hotkeys=Show all keyboard shortcuts
+goal=Set or view the goal for a long-running task: /goal <objective>|edit|pause|resume|clear
+quit=Leave";
+
+fn money(nano: u64) -> str { let c = nano / 1000000; "$$${c / 1000}.${"${1000 + c % 1000}"[1..4]}" }
+
+pub fn session_text(a: pi.agent.Agent) -> str needs { pi.World, std.tasks.Tasks } {
+    let path = if a.session.path.is_empty() { "(not saved)" } else { a.session.path.clone() }
+    let mode = pi.settings.Settings.load(a.host.dir).cache_warming()
+    let waste = pi.cache_stats.scan(a.session, a.models.all()).totals
+    let wasted = if waste.count == 0 { "" } else { "\nCache misses: ${waste.count}, ${waste.tokens} tokens re-billed, ${money(waste.cost)}" }
+    "Session ${a.session.id}\nFile: $path\nName: ${if a.name.is_empty() { "(none)" } else { a.name.clone() }}\nMessages: ${a.messages.len()}\nTokens: ${a.usage.input} in, ${a.usage.output} out, ${a.usage.cache_read} cache read, ${a.usage.cache_write} cache write\nContext: ${pi.compact.size(a.messages)} of ${a.limits_model().context}\nCost: ${money(a.usage.cost())}${cost_lines(a)}$wasted\nCache warming: ${pi.cache_warmer.status_line(a.warmer.status(mode, pi.cache_warmer.mark(a), pi.cache_warmer.prompt_tokens(a)), pi.cache_warmer.now_ms())}"
+}
+
+/// The cost of each model, when the total alone does not say it.
+fn cost_lines(a: pi.agent.Agent) -> str {
+    let shares = pi.usage_totals.breakdown(a.session.entries)
+    let out = ""
+    if a.usage.cost() == 0 || shares.len() == 1 && shares[0].key == "${a.model.provider}/${a.model.id}" { return out }
+    for s in shares { out.push("\n  ${s.key}: ${money(s.cost)} (${s.tokens} tokens)") }
+    out
+}
+
+pub fn tools_text(h: pi.host.Host) -> str {
+    let out = ""
+    for d in h.defs {
+        let how: str = match d.reach { .Direct => "direct", .Codemode => "codemode", .Deferred => "deferred", .Hidden => "hidden" }
+        let from = match d.runner { .Extension => ", extension", .Mcp => ", MCP", _ => "" }
+        if h.ext.inactive.contains(d.name) { how = "off" }
+        let lines = d.about.lines()
+        out.push("${d.name} ($how$from): ${if lines.len() > 0 { lines[0] } else { "" }}\n")
+    }
+    out
+}
+
+fn yes(text: str) -> Option<pi.tool.Outcome> { .Some(pi.tool.ok(text)) }
+
+/// What a reload found, in a few words.
+pub fn loaded_text(a: pi.agent.Agent) -> str {
+    let out = "Reloaded: ${a.host.ext.files.len()} extensions, ${a.host.servers.len_linear()} MCP servers, ${a.res.skills.len()} skills, ${a.res.templates.len()} templates."
+    for n in a.host.notes { out.push("\n$n") }
+    out
+}
+
+fn tell(text: str, io: pi.agent.Io) needs { pi.Crew, std.tasks.Tasks } {
+    if io.out == pi.agent.Out.None { std.sys.Stdio.eprintln(text) } else { io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(text)}}") }
+}
+
+/// Reads `auth.json` and `models.json` again, after a sign-in or sign-out and before a model is chosen.
+pub fn refresh(mut a: pi.agent.Agent, network: bool = true) needs { pi.World, std.tasks.Tasks } { a.models = a.models.reloaded(network) }
+
+/// The model `pattern` names; of several providers that have it, the current one.
+pub fn find_model(a: pi.agent.Agent, pattern: str) -> Option<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if a.models.find(pattern, a.model.provider) is .Some(m) { if m.id == pattern { return .Some(m.clone()) } }
+    a.models.find(pattern, "")
+}
+
+/// The models Ctrl+P goes through: the scope of `--models` or `enabledModels`, else all that can be used.
+pub fn cycle_choices(a: pi.agent.Agent) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    let all = a.models.available()
+    if a.scope.len() == 0 { return all }
+    let out: Vec<pi.model.Model> = []
+    for s in pi.resolve.scope(a.scope.clone(), all).models { out.push(s.model.clone()) }
+    if out.len() == 0 { all } else { out }
+}
+
+/// Goes to the next model of the cycle, or with `by` below 0 the one before. A scope that names a thinking level
+/// for a model sets it. Whether the model is one of a scope, or `.None` when there is no other to go to.
+pub fn cycle(mut a: pi.agent.Agent, by: i64) -> Option<bool> needs { pi.World, std.tasks.Tasks } {
+    let list: Vec<pi.resolve.Scoped> = []
+    if a.scope.len() > 0 { for s in pi.resolve.scope(a.scope.clone(), a.models.available()).models { list.push(s.clone()) } }
+    let scoped = list.len() > 0
+    if !scoped { for m in a.models.available() { list.push(pi.resolve.Scoped { model: m.clone(), level: "" }) } }
+    let n = list.len()
+    let found = list.find_index({ s => s.model.provider == a.model.provider && s.model.id == a.model.id })
+    if n == 0 || (n == 1 && found is .Some(_)) { return .None }
+    let next: u64 = match found { .Some(k) => if by > 0 { (k + 1) % n } else { (k + n - 1) % n }, .None => if by > 0 { 0 } else { n - 1 } }
+    let s = list[next].clone()
+    let level = s.level.clone()
+    if level.is_empty() { level = pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted).thinking_for(s.model.provider, s.model.id) }
+    if level.is_empty() { level = a.thinking.clone() }
+    a.set_model(s.model, "cycle")
+    if a.model.clamp(level) != a.thinking { a.set_thinking(level) }
+    .Some(scoped)
+}
+
+/// The thinking level after the current one; `.None` for a model that has no choice.
+pub fn cycle_thinking(mut a: pi.agent.Agent) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    let levels = a.model.thinking_levels()
+    if levels.len() < 2 { return .None }
+    let at = levels.find_index({ l => l == a.thinking }) ?? 0
+    a.set_thinking(levels[(at + 1) % levels.len()].clone())
+    .Some(a.thinking.clone())
+}
+
+/// What a start says about a limited model cycle; "" without one or without startup details.
+pub fn scope_notice(a: pi.agent.Agent, details: bool, keys: Vec<str>) -> str needs { pi.World, std.tasks.Tasks } {
+    if !details || a.scope.len() == 0 { return "" }
+    let names: Vec<str> = []
+    for s in pi.resolve.scope(a.scope.clone(), a.models.available()).models {
+        names.push(if s.level.is_empty() { s.model.id.clone() } else { "${s.model.id}:${s.level}" })
+    }
+    if names.len() == 0 { return "" }
+    let shown: Vec<str> = []
+    for k in keys {
+        let parts: Vec<str> = []
+        for part in k.split("+") { if !part.is_empty() { parts.push("${std.text.upper(part[0..1])}${part[1..]}") } }
+        shown.push(std.text.join(parts, "+"))
+    }
+    let hint = if shown.len() == 0 { "" } else { " (${std.text.join(shown, "/")} to cycle)" }
+    "Model scope: ${std.text.join(names, ", ")}$hint"
+}
+
+/// Upstream's `completeProviderAuthentication`: a session without a model takes one of the provider just signed in
+/// to. `done` says what was saved; the answer adds what became of the model, and whether that is an error.
+/// `fetched`: the list of the provider was just asked for, so the disk has all there is.
+pub fn after_login(mut a: pi.agent.Agent, id: str, done: str, fetched: bool = false) -> (str, bool) needs { pi.World, std.tasks.Tasks } {
+    if !a.model.is_none() { return (done.clone(), false) }
+    refresh(mut a, !fetched)
+    let own = a.models.available()
+    own.retain({ m => m.provider == id })
+    // A Radius gateway recommends a model for the account, which the built-in list cannot know.
+    let account = !pi.radius.gateway_of(a.host.dir, id).is_empty()
+    let fallback = pi.model.default_of(id)
+    if fallback.is_empty() && !account && pi.ext_providers.hooks(a.models, id).is_null() { return ("$done, but no default model is configured for provider \"$id\". Use /model to select a model.", true) }
+    if own.len() == 0 { return ("$done, but no models are available for that provider. Use /model to select a model.", true) }
+    let wanted: Vec<str> = []
+    let recommended: Vec<(str, str)> = []
+    if account {
+        let past = a.session.context()
+        if past.provider == id { wanted.push(past.model.clone()) }
+        let set = pi.settings.Settings.load(a.host.dir)
+        if set.provider == id { wanted.push(set.model.clone()) }
+        recommended.push((id.clone(), pi.radius.recommended(a.host.dir, id)))
+    }
+    for r in a.extension_recommendations() { recommended.push(r.clone()) }
+    let chosen: Option<pi.model.Model> = .None
+    for w in wanted { if chosen is .None { if own.find_index({ m => m.id == w }) is .Some(k) { chosen = .Some(own[k].clone()) } } }
+    if chosen is .None { chosen = pi.resolve.provider_default(id, own, recommended) }
+    if chosen is .None && account { chosen = .Some(own[0].clone()) }
+    let .Some(m) = chosen else { return ("$done, but its default model \"$fallback\" is not available. Use /model to select a model.", true) }
+    a.set_model(m)
+    let level = a.thinking.clone()
+    a.set_thinking(level)
+    // An account's recommendation is not the user's preference.
+    ("$done. Selected ${m.id}", false)
+}
+
+/// After a sign-in: `show` gets the status first, then what the fetch of the provider's list brought. Without a
+/// model, a status that needs that list waits for it. The second argument of `show` is the look of the note.
+pub fn signed_in(mut a: pi.agent.Agent, id: str, label: str, done: str, stop: std.tasks.CancelSource, show: (str, str) -> (), limit_ms: u64 = pi.login_refresh.LIMIT_MS) needs { pi.World, std.tasks.Tasks } {
+    refresh(mut a, false)
+    a.relist_provider(id)
+    let fallback = pi.model.default_of(id)
+    let waits = a.model.is_none() && (!pi.radius.gateway_of(a.host.dir, id).is_empty() || !fallback.is_empty() && !a.models.available().any({ m => m.provider == id && m.id == fallback }))
+    if waits { show("$done. Refreshing model catalog…", "muted") } else {
+        let (said, bad) = after_login(mut a, id, done, true)
+        show(said, if bad { "error" } else { "muted" })
+    }
+    let late = pi.login_refresh.warning(a.models.dir, id, label, stop, limit_ms)
+    refresh(mut a, false)
+    if !late.is_empty() { show(late, "warning") }
+    if waits {
+        let (said, bad) = after_login(mut a, id, done, true)
+        show(said, if bad { "error" } else { "muted" })
+    }
+}
+
+/// The models `/model` offers.
+pub fn model_choices(mut a: pi.agent.Agent) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    refresh(mut a)
+    a.models.available()
+}
+
+/// Takes up the model of the session just opened; when it is gone, the current one stays and the answer says so.
+pub fn restore_model(mut a: pi.agent.Agent) -> str needs { pi.World, std.tasks.Tasks } {
+    let past = a.session.context()
+    let level = if past.thought { past.thinking.clone() } else { a.thinking.clone() }
+    let chosen = pi.virtual_models.selection(a.session, a.session.leaf, a.models.virtuals)
+    let (provider, id) = chosen ?? { a.thinking = a.model.clamp(level); return "" }
+    if id.is_empty() || (id == a.model.id && provider == a.model.provider) { a.thinking = a.model.clamp(level); return "" }
+    if pi.claude_cli.find(a.models.available(), provider, id) is .Some(m) {
+        a.model = m.clone()
+        a.host.limits = pi.images.Limits.read(m.resize())
+        a.thinking = m.clamp(level)
+        return ""
+    }
+    "Could not restore model $provider/$id. Using ${a.model.provider}/${a.model.id}"
+}
+
+/// `/import`. A file whose working directory is gone is taken only when `here` says to continue in this one.
+pub fn import_session(mut a: pi.agent.Agent, args: str, here: bool) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let given = args.trim()
+    if given.is_empty() { return pi.tool.bad("Usage: /import <path.jsonl>") }
+    let path = pi.tools.resolve(given, a.host.cwd, a.host.home)
+    if !(std.sys.Fs.exists(path) ?? false) { return pi.tool.bad("Failed to import session: File not found: $path") }
+    let .Some(s) = pi.session.Session.open(path) else { return pi.tool.bad("Failed to import session: ${pi.session.refusal(path)}") }
+    if !here && pi.session.missing_cwd(s, a.host.cwd) is .Some(why) { return pi.tool.bad("Failed to import session: $why") }
+    // The imported file stays as it is: the copy among our sessions, under the same name, is what grows.
+    if a.session.path.is_empty() { a.session = s } else {
+        let copy = stored_copy(a.sessions, path)
+        a.session = if copy.is_empty() { s.copy_to(a.sessions, a.host.cwd, s.id) } else { pi.session.Session.open(copy) ?? s }
+        if here && pi.session.missing_cwd(a.session, a.host.cwd) is .Some(_) { a.session.cwd = a.host.cwd.clone() }
+    }
+    a.replay()
+    a.goal_restore()
+    pi.tool.ok("Session imported from: $given")
+}
+
+/// `path` itself when it is already in `dir`, else a copy of it there under a free name. "" when it cannot be made.
+fn stored_copy(dir: str, path: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let name = std.path.file_name(path) ?? "session.jsonl"
+    let wanted = "$dir/$name"
+    if (std.sys.Fs.resolve(wanted) ?? "") == (std.sys.Fs.resolve(path) ?? path) { return path.clone() }
+    let stem = if name.ends_with(".jsonl") { name[0..name.len() - 6].clone() } else { name.clone() }
+    let target = wanted.clone()
+    let n: u64 = 1
+    while std.sys.Fs.exists(target) ?? false { target = "$dir/$stem-$n.jsonl"; n += 1 }
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        pi.write_private(target, std.sys.Fs.read(path)?)?
+    }
+    if made is .Ok(_) { target } else { "" }
+}
+
+/// Runs commands that need no screen. `.None` means `line` is a prompt.
+pub fn scripted(mut a: pi.agent.Agent, line: str, io: pi.agent.Io) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    if !line.starts_with("/") { return .None }
+    let end = line.find(" ") ?? line.len()
+    let name = line[1..end].clone()
+    let args = if end < line.len() { line[end + 1..].trim() } else { "" }
+    if name == "reload" { a.reload(); return yes(loaded_text(a)) }
+    if name == "goal" { a.goal_command(args, io); return yes("") }
+    if name == "session" { return yes(session_text(a)) }
+    if name == "tps-stats" { return yes(a.tps.report()) }
+    if name == "subagents" { return yes(pi.subagent.command(mut a, args)) }
+    if name == "export" || name == "share" {
+        return .Some(pi.tool.bad("export/share is not available in this build"))
+    }
+    if name == "import" { return .Some(import_session(mut a, args, false)) }
+    if name == "mode" { return .Some(a.mode_command(args)) }
+    if name == "tools" { a.host.connect_all(); return yes(tools_text(a.host)) }
+    if name == "name" {
+        if args.is_empty() { return .Some(pi.tool.bad("Usage: /name <name>")) }
+        a.rename(args, io)
+        return yes("Named this session \"${a.name}\"")
+    }
+    if name == "thinking" && !args.is_empty() {
+        if !pi.model.known_level(args) { return .Some(pi.tool.bad("Unknown thinking level: $args")) }
+        a.set_thinking(args)
+        return yes("Thinking: ${a.thinking}")
+    }
+    if name == "model" && !args.is_empty() {
+        let .Some(m) = pi.model_command.find(mut a, args, { s => tell(s, io) }) else { return .Some(pi.tool.bad("No model matches $args")) }
+        if pi.provider.unsigned(a.models, m) { return .Some(pi.tool.bad("No API key for ${m.provider}. Run: pi-blood auth login ${m.provider}")) }
+        a.switch_model(m)
+        return yes("Model: ${m.provider}/${m.id}")
+    }
+    if name == "new" {
+        if !a.new_session() { return yes("Cancelled by an extension") }
+        return yes("Started a new session")
+    }
+    if name == "fork" || name == "clone" {
+        if name == "clone" && a.session.leaf.is_empty() { return yes("Nothing to clone yet") }
+        let at = a.session.leaf.clone()
+        return match a.fork_session(at, true) {
+            .Done { .. } => yes(if name == "fork" { "Forked into session ${a.session.id}" } else { "Cloned to new session" }),
+            .Cancelled => yes("Cancelled by an extension"),
+            .Refused { why } => .Some(pi.tool.bad(why)),
+        }
+    }
+    if name == "resume" && !args.is_empty() {
+        let .Some(s) = pi.session.Session.open(pi.session.locate(a.sessions, a.all_sessions, args)) else { return .Some(pi.tool.bad("No session matches $args")) }
+        if !a.resume_session(s.clone()) { return yes("Cancelled by an extension") }
+        let lost = restore_model(mut a)
+        return yes("Resumed ${a.session.id} (${a.messages.len()} messages)${if lost.is_empty() { "" } else { "\nWarning: $lost" }}")
+    }
+    if name == "login" {
+        let (text, failed) = a.extension_login(args) ?? pi.login.slash(a.models.dir, args, io.stop, { s => tell(s, io) })
+        if !failed {
+            let id = args.split(" ")[0].clone()
+            let out = pi.tool.ok("")
+            signed_in(mut a, id, "Logged in to ${a.models.display_name(id)}", text, io.stop, { (said: str, look: str) -> () =>
+                // The screen and RPC show the status while the list is still fetched.
+                if !out.text.is_empty() { tell(out.text, io) }
+                out = if look == "error" { pi.tool.bad(said) } else { pi.tool.ok(said) }
+            })
+            return .Some(out)
+        }
+        return .Some(pi.tool.Outcome { text, failed })
+    }
+    if name == "logout" {
+        if args.is_empty() { return .Some(pi.tool.bad("Usage: /logout <provider>")) }
+        let wrong = pi.login.remove(a.models.dir, args)
+        if !wrong.is_empty() { return .Some(pi.tool.bad(wrong)) }
+        if a.models.override_provider == args { a.models.override_key = "" }
+        pi.commands.refresh(mut a)
+        a.relist_provider(args)
+        return yes("Removed the credentials of $args")
+    }
+    if name == "trust" {
+        let problem = pi.trust.set(a.host.dir, a.host.cwd, .Some(true))
+        if !problem.is_empty() { return .Some(pi.tool.bad(problem)) }
+        a.host.trusted = true
+        a.reload()
+        return yes("Trusted ${a.host.cwd}. ${loaded_text(a)}")
+    }
+    if name == "mcp" && !a.host.mcp_replaced() {
+        if args.starts_with("reconnect ") {
+            let server = args[10..].trim()
+            let ok = a.host.reconnect(server)
+            return .Some(pi.tool.Outcome { text: pi.admin.status(a.host), failed: !ok })
+        }
+        if args.starts_with("logout ") {
+            let wrong = a.host.sign_out(args[7..].trim())
+            return .Some(pi.tool.Outcome { text: if wrong.is_empty() { "Signed out" } else { wrong.clone() }, failed: !wrong.is_empty() })
+        }
+        if args.starts_with("login ") {
+            let name = args[6..].trim()
+            let wrong = a.host.sign_in(name, { s => tell(s, io) })
+            return .Some(pi.tool.Outcome { text: if wrong.is_empty() { "Signed in to $name" } else { wrong.clone() }, failed: !wrong.is_empty() })
+        }
+        let words = args.split(" ")
+        if words.len() > 1 && (words[0] == "enable" || words[0] == "disable" || words[0] == "exposure") {
+            let key = if words[0] == "exposure" { "exposure" } else { "enabled" }
+            let value = if words[0] == "enable" { "true" } else if words[0] == "disable" { "false" } else if words.len() > 2 { words[2].clone() } else { "" }
+            let wrong = if key == "enabled" && words.len() > 2 && words[2] == "project" { a.host.configure_project(words[1].clone(), value == "true") } else { a.host.configure(words[1].clone(), key, value) }
+            if !wrong.is_empty() { return .Some(pi.tool.bad(wrong)) }
+            a.reload()
+        }
+        a.host.connect_all()
+        return yes(pi.admin.status(a.host))
+    }
+    a.extension_command(name, args, io)
+}

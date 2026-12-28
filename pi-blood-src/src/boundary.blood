@@ -1,0 +1,108 @@
+/// Upstream's boundary drafts: a `turn_end` or `agent_before_settle` handler answers with entries to
+/// append and whether one more request follows.
+namespace pi.boundary
+
+/// Sends the event, appends the entries its handlers drafted and tells whether they ask for another request.
+fn ask(mut a: pi.agent.Agent, name: str, event: str, io: pi.agent.Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    let got = a.ask_extensions(name, "${event[0..event.len() - 1]},\"pendingMessages\":${waiting(a)}}")
+    a.flush(io)
+    let added: Vec<str> = []
+    if got.get_view("entries") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(d) { if append(mut a, d.to_owned(), io) { added.push(a.session.leaf.clone()) } }
+        }
+    }
+    // The context is current before anyone hears of the entries.
+    if added.len() > 0 { a.replay() }
+    a.release(io)
+    for id in added {
+        if a.session.at(id) is .Some(i) { io.emit("{\"type\":\"entry_appended\",\"entry\":${a.session.entries[i].raw}}") }
+    }
+    pi.tool.flag_at(got, "continue", false)
+}
+
+fn refuse(mut a: pi.agent.Agent, name: str, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    a.host.ext.errors.push("{\"type\":\"extension_error\",\"extensionPath\":\"<boundary>\",\"event\":\"$name\",\"error\":\"$name requested continuation without runnable model context\"}")
+    a.flush(io)
+}
+
+/// The queued messages the next request would take, as a JSON array; they stay queued.
+fn waiting(a: pi.agent.Agent) -> str {
+    let next: Vec<str> = std.sync.Shared.with_mutex(a.queues, { mut q =>
+        let out: Vec<str> = []
+        if q.steering.len() > 0 {
+            for x in q.steering { out.push(x.text.clone()); if a.steering_mode != "all" { break } }
+        } else {
+            for x in q.follow_up { out.push(x.text.clone()); if a.follow_up_mode != "all" { break } }
+        }
+        out
+    })
+    let all: Vec<str> = []
+    for t in next { all.push("{\"role\":\"user\",\"content\":${pi.tool.quoted(t)}}") }
+    for raw in a.held { all.push("{\"role\":\"custom\",\"content\":${pi.tool.quoted(pi.agent.custom_text(raw))}}") }
+    "[${std.text.join(all, ",")}]"
+}
+
+/// A request needs something to answer: the last message that is not a system message is not a reply.
+fn runnable(a: pi.agent.Agent) -> bool {
+    let i = a.messages.len()
+    while i > 0 {
+        i -= 1
+        if a.messages[i] is .System { .. } { continue }
+        return !(a.messages[i] is .Assistant { .. })
+    }
+    false
+}
+
+fn append(mut a: pi.agent.Agent, d: std.json.Value, io: pi.agent.Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    let kind = pi.tool.text_at(d, "type")
+    if kind == "custom" {
+        let data = pi.tool.raw_at(d, "data")
+        let _ = a.session.add_custom(pi.tool.text_at(d, "customType"), if data.is_empty() { "null" } else { data })
+    } else if kind == "custom_message" {
+        a.custom_message(d.encode(), io)
+    } else if kind == "context_edit" {
+        let replacement = d.get_view("replacement").map({ move r => r.to_owned() }) ?? std.json.Value.Null
+        let done = a.session.edit(pi.tool.text_at(d, "targetId"), if replacement.is_null() { "" } else { pi.tool.raw_at(replacement, "content") })
+        if done is .Err(why) { a.host.notes.push("Warning: $why"); return false }
+    } else if kind == "compaction" {
+        let before = pi.compact.projected(a.session, a.session.leaf, 0).tokens
+        let _ = a.session.add_compaction_with(pi.tool.text_at(d, "summary"), pi.tool.text_at(d, "firstKeptEntryId"), before, pi.tool.raw_at(d, "usage"), pi.tool.raw_at(d, "details"), true)
+    } else { return false }
+    true
+}
+
+/// `turn_end`: `event` is the line the client reads; handlers also get the ids of the turn's entries.
+pub fn turn_end(mut a: pi.agent.Agent, event: str, stop: pi.message.Stop, io: pi.agent.Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("turn_end") { return false }
+    let reply = ""
+    let results: Vec<str> = []
+    let i = a.ids.len()
+    while i > 0 {
+        i -= 1
+        if a.messages[i] is .Result { .. } { results.push(pi.tool.quoted(a.ids[i])) }
+        if a.messages[i] is .Assistant { .. } { reply = a.ids[i].clone(); break }
+    }
+    results.reverse()
+    let outcome = if stop == pi.message.Stop.Error { "error" } else if stop == pi.message.Stop.Aborted { "aborted" } else { "completed" }
+    if !ask(mut a, "turn_end", "${event[0..event.len() - 1]},\"messageEntryId\":${pi.tool.quoted(reply)},\"toolResultEntryIds\":[${std.text.join(results, ",")}],\"outcome\":\"$outcome\"}", io) { return false }
+    if runnable(a) || a.pending() > 0 { return true }
+    refuse(mut a, "turn_end", io)
+    false
+}
+
+/// What `agent_before_settle` leaves to do: another request, the queued messages, or nothing, keeping them.
+@derive(Copy, Eq)
+pub enum Settle { Again, Queued, Stop }
+
+/// `agent_before_settle`, the last chance of a handler to add to the run.
+pub fn before_settle(mut a: pi.agent.Agent, outcome: str, io: pi.agent.Io) -> Settle needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("agent_before_settle") { return Settle.Queued }
+    let more = ask(mut a, "agent_before_settle", "{\"type\":\"agent_before_settle\",\"outcome\":\"$outcome\"}", io)
+    let queued = a.pending() > 0
+    if !more && !queued { return Settle.Queued }
+    let replied = a.messages.len() > 0 && a.messages[a.messages.len() - 1] is .Assistant { .. }
+    if runnable(a) || (replied && queued) { return if more { Settle.Again } else { Settle.Queued } }
+    if more { refuse(mut a, "agent_before_settle", io) }
+    Settle.Stop
+}

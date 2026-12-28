@@ -1,0 +1,180 @@
+namespace pi.codex
+
+// The Responses API of a ChatGPT subscription (`openai-codex-responses`), over server-sent events.
+
+const DEFAULT_BASE: str = "https://chatgpt.com/backend-api";
+
+pub fn url(base: str) -> str {
+    let b = if base.trim().is_empty() { DEFAULT_BASE } else { base.clone() }
+    while b.ends_with("/") { b = b[0..b.len() - 1].clone() }
+    if b.ends_with("/codex/responses") { b } else if b.ends_with("/codex") { "$b/responses" } else { "$b/codex/responses" }
+}
+
+/// The ChatGPT account a subscription token belongs to, from its claims; "" when it names none.
+pub fn account_id(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != 3 { return "" }
+    let middle = std.text.replace(std.text.replace(std.text.replace(parts[1], "+", "-"), "/", "_"), "=", "")
+    let raw = std.enc.base64_decode_vec(middle, std.enc.Base64.UrlNoPad) ?? return ""
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? return ""
+    let .Some(claims) = v.get_view("https://api.openai.com/auth") else { return "" }
+    pi.tool.text_at(claims, "chatgpt_account_id")
+}
+
+/// `key` is the sign-in's access token; `own` the model's configured headers, resolved.
+pub fn headers(m: pi.model.Model, q: pi.provider.Ask, key: str, own: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("originator", "pi"), ("user-agent", "pi-blood/${pi.VERSION}")]
+    for h in own { pi.provider.put_header(mut out, h.0, h.1) }
+    for h in q.headers { pi.provider.put_header(mut out, h.0, h.1) }
+    pi.provider.put_header(mut out, "authorization", "Bearer $key")
+    pi.provider.put_header(mut out, "chatgpt-account-id", account_id(key))
+    pi.provider.put_header(mut out, "openai-beta", "responses=experimental")
+    pi.provider.put_header(mut out, "accept", "text/event-stream")
+    if !q.session.is_empty() && q.cache != "none" {
+        let session = pi.openai.clamp_cache_key(q.session)
+        pi.provider.put_header(mut out, "session-id", session)
+        pi.provider.put_header(mut out, "x-client-request-id", session)
+    }
+    out
+}
+
+fn flag(c: std.json.Value, key: str, other: bool) -> bool { pi.tool.flag_at(c, key, other) }
+
+/// The level asked for: "none" when a reasoning model has thinking off, "" when the model does not reason.
+fn requested(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let level = if q.thinking == "off" { "off" } else { m.clamp(q.thinking) }
+    if level != "off" { level } else if m.has("r") { "none" } else { "" }
+}
+
+/// What the provider calls the requested level; "" when the request names none.
+fn resolved(m: pi.model.Model, level: str) -> str {
+    if level.is_empty() { "" }
+    else if level == "none" { m.mapped("off") ?? "none" }
+    else { m.mapped(level) ?? level.clone() }
+}
+
+/// The level a reply to `q` is recorded with, "" when the model does not take `configuration_update`.
+pub fn recorded_effort(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let c = std.json.Value.parse(m.compat) ?? std.json.Value.Null
+    if !flag(c, "supportsMidConvoEffort", false) { return "" }
+    resolved(m, requested(m, q))
+}
+
+/// The history, with the first recorded effort taken out as the request's own, so the cached prefix holds:
+/// only later changes stay as `configuration_update` items.
+pub fn input(m: pi.model.Model, q: pi.provider.Ask) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let baseline = ""
+    let previous = ""
+    for item in pi.responses.items_of(m, pi.responses.lay(m, q), recorded_effort(m, q)) {
+        if !item.starts_with("{\"type\":\"configuration_update\"") { out.push(item.clone()); continue }
+        let effort = ""
+        if (try std.json.Value.parse(item)) is .Ok(v) { if v.get_view("reasoning") is .Some(r) { effort = pi.tool.text_at(r, "effort") } }
+        if effort == previous { continue }
+        previous = effort.clone()
+        if baseline.is_empty() { baseline = effort } else { out.push(item.clone()) }
+    }
+    (out, baseline)
+}
+
+pub fn tool_json(c: std.json.Value, d: pi.tool.Def) -> str {
+    if pi.grammar.resolve(d, flag(c, "supportsOpenAIGrammarTools", false)) is .Ok(.Some(custom)) { return pi.grammar.tool_json(d, custom) }
+    let supported = flag(c, "supportsStrictMode", true)
+    let schema = d.schema.clone()
+    let strict = false
+    if supported && !d.sampling.is_empty() {
+        if (try std.json.Value.parse(d.schema)) is .Ok(v) { if pi.openai.strict_schema(v.clone()) is .Some(s) { schema = s.clone(); strict = true } }
+    }
+    let said = if !supported { "" } else if strict { ",\"strict\":true" } else { ",\"strict\":null" }
+    "{\"type\":\"function\",\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parameters\":$schema$said}"
+}
+
+pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let (items, baseline) = input(m, q)
+    write(m, q, items, baseline, "", true)
+}
+
+/// The request for `history`, the items `input` gave or the end of them. Without `limit` it is what two
+/// requests of one conversation share, so that a connection can tell whether it may continue.
+pub fn write(m: pi.model.Model, asked: pi.provider.Ask, history: Vec<str>, baseline: str, previous: str, limit: bool) -> str {
+    let laid = pi.responses.lay(m, asked)
+    let q = laid.q.clone()
+    let c = std.json.Value.parse(m.compat) ?? std.json.Value.Null
+    let tools: Vec<str> = []
+    for d in q.tools { if d.reach == pi.tool.Reach.Direct { tools.push(tool_json(c, d)) } }
+    let inline: Vec<str> = []
+    for d in laid.first { inline.push(tool_json(c, d)) }
+    // A leading item, not `instructions`, which newer models append after the input and so lose the cache.
+    let input: Vec<str> = []
+    if previous.is_empty() { input = pi.responses.opening(m, laid, inline) }
+    for item in history { input.push(item.clone()) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":${pi.tool.quoted(m.id)},\"store\":false,\"stream\":true,\"input\":[${std.text.join(input, ",")}]")
+    if !previous.is_empty() { out.push_str(",\"previous_response_id\":${pi.tool.quoted(previous)}") }
+    out.push_str(",\"text\":{\"verbosity\":\"low\"},\"include\":[\"reasoning.encrypted_content\"]")
+    if !q.session.is_empty() && q.cache != "none" { out.push_str(",\"prompt_cache_key\":${pi.tool.quoted(pi.openai.clamp_cache_key(q.session))}") }
+    out.push_str(",\"tool_choice\":${if q.tool_choice.is_empty() { "\"auto\"" } else { q.tool_choice.clone() }},\"parallel_tool_calls\":true")
+    if limit && flag(c, "supportsMaxOutputTokens", true) { out.push_str(",\"max_output_tokens\":${std.num.max<u64>(16, pi.openai.fit_tokens(m, q))}") }
+    if !q.temperature.is_empty() { out.push_str(",\"temperature\":${q.temperature}") }
+    if !q.service_tier.is_empty() { out.push_str(",\"service_tier\":${pi.tool.quoted(q.service_tier)}") }
+    if tools.len() > 0 { out.push_str(",\"tools\":[${std.text.join(tools, ",")}]") }
+    let asked = requested(m, q)
+    if !asked.is_empty() {
+        let effort = if baseline.is_empty() { resolved(m, asked) } else { baseline }
+        if !effort.is_empty() { out.push_str(",\"reasoning\":{\"effort\":${pi.tool.quoted(effort)},\"summary\":\"auto\"}") }
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// Codex's events in the shape of the Responses API's.
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    if data.trim() == "[DONE]" { return }
+    let v = std.json.Value.parse(data)?
+    let kind = pi.tool.text_at(v, "type")
+    if kind == "error" {
+        f.terminal = true
+        let said = pi.tool.text_at(v, "message")
+        let code = pi.tool.text_at(v, "code")
+        if v.get_view("error") is .Some(e) {
+            if said.is_empty() { said = pi.tool.text_at(e, "message") }
+            if code.is_empty() { code = pi.tool.text_at(e, "code") }
+        }
+        f.refuse("Codex error: ${if !said.is_empty() { said } else if !code.is_empty() { code } else { data.clone() }}")
+    } else if kind == "response.failed" {
+        f.terminal = true
+        let said = ""
+        if v.get_view("response") is .Some(r) { if r.get_view("error") is .Some(e) { said = pi.tool.text_at(e, "message") } }
+        f.refuse(if said.is_empty() { "Codex response failed" } else { said })
+    } else if kind == "response.done" || kind == "response.completed" || kind == "response.incomplete" {
+        if v.get_view("response") is .Some(r) { if r.get_view("end_turn") is .Some(e) { f.r.end_turn = e.as_bool() } }
+        let response = pi.tool.raw_at(v, "response")
+        pi.responses.fold(mut f, "{\"type\":\"response.completed\",\"response\":${if response.is_empty() { "{}" } else { response }}}")?
+    } else { pi.responses.fold(mut f, data)? }
+}
+
+/// The backend echoes "default" for a tier it was asked for, and the asked one is what is billed.
+pub fn finish(mut f: pi.stream.Fold, asked: str) {
+    pi.responses.finish(mut f)
+    if f.tier == "default" && (asked == "flex" || asked == "priority") { f.tier = asked.clone() }
+}
+
+/// What to say about a refused request: a subscription's usage limit in plain words.
+pub fn http_failure(status: u16, raw: str, now_ms: u64) -> str {
+    let message = if raw.is_empty() { "HTTP $status" } else { raw.clone() }
+    let v = std.json.Value.parse(raw) ?? return message
+    let .Some(e) = v.get_view("error") else { return message }
+    let code = pi.tool.text_at(e, "code")
+    if code.is_empty() { code = pi.tool.text_at(e, "type") }
+    let lower = std.text.lower(code)
+    if lower.contains("usage_limit_reached") || lower.contains("usage_not_included") || lower.contains("rate_limit_exceeded") || status == 429 {
+        let plan = pi.tool.text_at(e, "plan_type")
+        let resets = pi.tool.count_at(e, "resets_at", 0) * 1000
+        let part = if plan.is_empty() { "" } else { " (${std.text.lower(plan)} plan)" }
+        let when = if resets == 0 { "" } else { " Try again in ~${if resets > now_ms { (resets - now_ms + 30000) / 60000 } else { 0 }} min." }
+        return "You have hit your ChatGPT usage limit$part.$when"
+    }
+    let said = pi.tool.text_at(e, "message")
+    if said.is_empty() { message } else { said }
+}

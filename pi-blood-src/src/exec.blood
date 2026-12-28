@@ -1,0 +1,86 @@
+namespace pi.tools
+
+/// What an extension's `exec(command, args)` gives. `killed` means stopped by us: timeout, abort or too much output.
+pub struct Ran { stdout: str, stderr: str, code: u64, killed: bool, truncated: bool }
+
+const FORCE_KILL_NS: u64 = 5000000000;
+pub const MAX_BUFFER: u64 = 268435456;
+const NOTHING: u64 = 18446744073709551615;
+
+fn text_of(mut b: std.bytes.Bytes, cut: bool) -> str {
+    let d: [u8] = b.view_of()
+    std.text.from_utf8_lossy(if cut { d[..complete(d)] } else { d })
+}
+
+/// The bytes read, 0 at the end of the stream, `NOTHING` when it stayed quiet.
+fn pull(mut child: std.sys.IoChild, errors: bool, mut into: std.bytes.Bytes) -> u64 {
+    try { if errors { child.read_stderr_within(mut into, 10000000)? } else { child.read_stdout_within(mut into, 10000000)? } } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => NOTHING,
+        _ => 0,
+    }
+}
+
+/// Runs a program without a shell. `max_buffer` bounds stdout and stderr together.
+pub fn exec(program: str, args: Vec<str>, cwd: str, stop: std.tasks.CancelSource, timeout_ms: u64 = 0, max_buffer: u64 = MAX_BUFFER) -> Ran needs { pi.Crew } {
+    exec_until(program, args, cwd, stop, timeout_ms, max_buffer, { => false })
+}
+
+/// [[exec]] that also ends once `over` says so.
+pub fn exec_until(program: str, args: Vec<str>, cwd: str, stop: std.tasks.CancelSource, timeout_ms: u64, max_buffer: u64, over: || -> bool) -> Ran needs { pi.Crew } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return Ran { stdout: "", stderr: "spawn $program ${code(e).0}", code: 1, killed: false, truncated: false } }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let pid = std.sys.IoChild.pid(child).to_i32()
+    let began = std.sys.Clock.now()
+    let exit: Option<std.sys.Exit> = .None
+    let heard = began
+    let killed_at: u64 = 0
+    let truncated = false
+    let ends: (bool, bool) = (false, false)
+    loop {
+        let now = std.sys.Clock.now()
+        if killed_at == 0 && (stop.is_cancelled() || over() || (timeout_ms > 0 && now - began >= timeout_ms * 1000000)) {
+            killed_at = now
+            if exit.is_none() { let _ = Posix.kill(pid, 15) }
+        }
+        if killed_at > 0 && exit.is_none() && now - killed_at >= FORCE_KILL_NS { let _ = Posix.kill(pid, 9) }
+        let (out_done, err_done) = ends
+        if !truncated {
+            for errors in [false, true] {
+                if truncated || (if errors { err_done } else { out_done }) { continue }
+                let got = pull(mut child, errors, mut chunk)
+                if got == 0 {
+                    if errors { err_done = true } else { out_done = true }
+                } else if got != NOTHING {
+                    heard = std.sys.Clock.now()
+                    let room = max_buffer - out.len() - err.len()
+                    let take = std.num.min<u64>(room, chunk.len())
+                    if errors { err.push_bytes(chunk.view_of()[..take]) } else { out.push_bytes(chunk.view_of()[..take]) }
+                    if take < chunk.len() {
+                        truncated = true
+                        if killed_at == 0 { killed_at = heard; if exit.is_none() { let _ = Posix.kill(pid, 15) } }
+                    }
+                    chunk.truncate(0)
+                }
+            }
+        }
+        ends = (out_done, err_done)
+        if exit.is_none() {
+            exit = if truncated || (out_done && err_done) { pi.tools.ended_soon(mut child) } else { child.try_wait() ?? .None }
+            if exit.is_some() { heard = std.sys.Clock.now() }
+        }
+        if exit.is_some() && (truncated || (out_done && err_done) || std.sys.Clock.now() - heard >= EXIT_GRACE_NS) { break }
+    }
+    release(move child)
+    let status = if exit is .Some(e) { code_of(e) } else { 1 }
+    Ran {
+        stdout: text_of(mut out, truncated), stderr: text_of(mut err, truncated),
+        code: if truncated && status == 0 { 1 } else { status }, killed: killed_at > 0, truncated,
+    }
+}

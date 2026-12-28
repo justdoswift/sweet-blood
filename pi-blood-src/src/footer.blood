@@ -1,0 +1,189 @@
+namespace pi.footer
+
+/// Token counts as the footer shows them: 999, 1.2k, 12k, 1.2M, 12M.
+pub fn tokens(n: u64) -> str {
+    if n < 1000 { "$n" }
+    else if n < 10000 { "${tenths((n + 50) / 100)}k" }
+    else if n < 1000000 { "${(n + 500) / 1000}k" }
+    else if n < 10000000 { "${tenths((n + 50000) / 100000)}M" }
+    else { "${(n + 500000) / 1000000}M" }
+}
+
+fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+/// `cwd` with the home directory written as `~`.
+pub fn cwd_label(cwd: str, home: str) -> str {
+    let base = if home.len() > 1 && home.ends_with("/") { home[0..home.len() - 1].clone() } else { home.clone() }
+    if base.is_empty() { return cwd.clone() }
+    if cwd == base { return "~" }
+    if cwd.starts_with("$base/") { "~${cwd[base.len()..]}" } else { cwd.clone() }
+}
+
+/// What the session has used, over every entry: compacted and abandoned branches cost money too.
+pub struct Totals {
+    input: u64 = 0,
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    /// Billionths of a dollar.
+    cost: u64 = 0,
+    /// The same, for replies alone: what the footer counts.
+    asked_input: u64 = 0,
+    asked_output: u64 = 0,
+    asked_cost: u64 = 0,
+    /// The latest reply's share of prompt tokens read from cache, in tenths of a percent.
+    hit: Option<u64> = Option.None,
+    /// Whether the last compaction has no reply after it, so the context size is unknown.
+    unmeasured: bool = false,
+}
+
+fn Totals.add(mut t: Totals, v: std.json.Value) {
+    let .Some(u) = v.get_view("usage") else { return }
+    t.input += pi.tool.count_at(u, "input", 0)
+    t.output += pi.tool.count_at(u, "output", 0)
+    t.cache_read += pi.tool.count_at(u, "cacheRead", 0)
+    t.cache_write += pi.tool.count_at(u, "cacheWrite", 0)
+    let .Some(c) = u.get_view("cost") else { return }
+    let .Some(total) = c.get_view("total") else { t.cost += pi.message.Usage.read(u).cost(); return }
+    let d = total.as_f64() ?? 0.0
+    if d > 0.0 { t.cost += (d * 1000000000.0 + 0.5).to_u64() }
+}
+
+pub fn totals(s: pi.session.Session) -> Totals {
+    let t = Totals {}
+    for e in s.entries {
+        let v = std.json.Value.parse(e.raw) ?? continue
+        if e.kind == "usage" || e.kind == "branch_summary" || e.kind == "compaction" {
+            t.add(v)
+            if e.kind == "compaction" { t.unmeasured = true }
+            continue
+        }
+        if e.kind != "message" { continue }
+        let .Some(m) = v.get_view("message") else { continue }
+        let role = pi.tool.text_at(m, "role")
+        if role == "toolResult" { t.add(m) }
+        if role != "assistant" { continue }
+        let (input, output, cost) = (t.input, t.output, t.cost)
+        t.add(m)
+        t.asked_input += t.input - input
+        t.asked_output += t.output - output
+        t.asked_cost += t.cost - cost
+        t.unmeasured = false
+        let .Some(u) = m.get_view("usage") else { continue }
+        let read = pi.tool.count_at(u, "cacheRead", 0)
+        let prompt = pi.tool.count_at(u, "input", 0) + read + pi.tool.count_at(u, "cacheWrite", 0)
+        t.hit = if prompt > 0 { .Some((read * 1000 + prompt / 2) / prompt) } else { .None }
+    }
+    t
+}
+
+pub struct Facts {
+    cwd: str,
+    home: str = "",
+    branch: str = "",
+    name: str = "",
+    totals: Totals = Totals {},
+    /// Context tokens in use; `.None` when unknown.
+    used: Option<u64> = Option.None,
+    window: u64 = 0,
+    auto: bool = true,
+    model: str = "no-model",
+    provider: str = "",
+    /// How many providers have models to offer.
+    providers: u64 = 1,
+    reasoning: bool = false,
+    thinking: str = "off",
+    /// Where a virtual model sent the latest request, as `id` or `id • level`.
+    routed: str = "",
+    /// "(sub)", "(payg)" or "".
+    billing: str = "",
+    /// Whether a signed-in account is used.
+    subscription: bool = false,
+    /// "fast", "ultrafast" or "".
+    tier: str = "",
+    /// Extension status texts, in key order.
+    statuses: Vec<str> = [],
+    /// `PI_EXPERIMENTAL` is on.
+    experimental: bool = false,
+}
+
+pub fn experimental() -> bool needs { std.sys.Env } { (std.sys.Env.var("PI_EXPERIMENTAL") ?? "") == "1" }
+
+/// Whether a signed-in account pays by subscription instead of by token.
+pub fn billing(provider: str, oauth: bool) -> str {
+    if provider == "kimi-coding" || (oauth && "anthropic openai openai-codex github-copilot xai".split(" ").contains(provider)) { "(sub)" } else { "" }
+}
+
+/// Where the repository around `cwd` keeps HEAD, the data that worktrees share, and its top directory.
+struct GitPaths { repo: str, common: str, head: str }
+
+fn git_paths(cwd: str) -> Option<GitPaths> needs { pi.World, std.tasks.Tasks } {
+    let dir = cwd.clone()
+    loop {
+        let git = "$dir/.git"
+        if std.sys.Fs.exists(git) ?? false {
+            if std.sys.Fs.exists("$git/HEAD") ?? false { return .Some(GitPaths { repo: dir.clone(), common: git.clone(), head: "$git/HEAD" }) }
+            // A worktree or submodule: `.git` is a file that names the real directory.
+            let link = std.sys.Fs.read_text(git) ?? return .None
+            if !link.starts_with("gitdir: ") { return .None }
+            let named = link[8..].trim()
+            let real = if named.starts_with("/") { named.clone() } else { "$dir/$named" }
+            let common = std.sys.Fs.read_text("$real/commondir") ?? ""
+            let common = common.trim()
+            let shared = if common.is_empty() { real.clone() } else if common.starts_with("/") { common.clone() } else { "$real/$common" }
+            return .Some(GitPaths { repo: dir.clone(), common: shared, head: "$real/HEAD" })
+        }
+        let up = std.path.parent(dir) ?? return .None
+        if up == dir || up.is_empty() { return .None }
+        dir = up
+    }
+}
+
+/// The branch that HEAD names. A reftable repository keeps a placeholder there, so `git` is asked.
+fn named(paths: GitPaths, git: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let head = std.sys.Fs.read_text(paths.head) ?? return ""
+    let line = head.trim()
+    if !line.starts_with("ref: refs/heads/") { return "detached" }
+    if line[16..] != ".invalid" { return line[16..].clone() }
+    let cmd = std.sys.command(git)
+    cmd.args = ["--no-optional-locks", "-C", paths.repo.clone(), "symbolic-ref", "--quiet", "--short", "HEAD"]
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 10000) ?? return "detached"
+    let got = std.text.from_utf8_lossy(out.stdout.view_of()).trim()
+    if (out.status is .Code { code: 0 }) && !got.is_empty() { got.clone() } else { "detached" }
+}
+
+/// The git branch of `cwd`: "detached" for a detached head, "" outside a repository.
+pub fn branch(cwd: str, git: str = "git") -> str needs { pi.World, std.tasks.Tasks } {
+    let paths = git_paths(cwd) ?? return ""
+    named(paths, git)
+}
+
+/// The branch as the footer follows it: the files are read on each look, git runs only after they changed and
+/// then stayed for half a second.
+pub struct Watch {
+    git: str = "git",
+    cwd: str = "",
+    seen: str = "",
+    branch: str = "",
+    due: Option<u64> = .None,
+}
+
+/// True when the branch is not what the last look answered.
+pub fn Watch.look(mut w: Watch, cwd: str, now_ms: u64) -> bool needs { pi.World, std.tasks.Tasks } {
+    let paths = git_paths(cwd)
+    let seen = if paths is .Some(p) {
+        "${std.sys.Fs.read_text(p.head) ?? ""}\n${std.sys.Fs.read_text("${p.common}/reftable/tables.list") ?? ""}"
+    } else { "" }
+    let moved = w.cwd != cwd
+    if !moved && seen != w.seen { w.due = .Some(now_ms + 500) }
+    w.seen = seen
+    let ready = if w.due is .Some(at) { now_ms >= at } else { false }
+    if !moved && !ready { return false }
+    w.cwd = cwd.clone()
+    w.due = .None
+    let next = if paths is .Some(p) { named(p, w.git) } else { "" }
+    let changed = next != w.branch
+    w.branch = next
+    changed
+}

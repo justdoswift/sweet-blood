@@ -1,0 +1,300 @@
+namespace pi.mcp
+
+/// Text of one tool result the model may see before its middle is cut out.
+pub const MAX_OUTPUT: u64 = 20480;
+
+pub enum Part { Text(str), Image(pi.tool.Image) }
+
+/// What saving a file came to; both fields are empty when there is nowhere to save.
+pub struct Saved { path: str = "", error: str = "" }
+
+pub fn save_file(data: [u8], extension: str) -> Saved needs { pi.Crew } {
+    let path = pi.spill(data, extension)
+    if path.is_empty() { Saved { error: "could not write to /tmp" } } else { Saved { path } }
+}
+
+pub fn no_save(data: [u8], extension: str) -> Saved { Saved {} }
+
+fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    for i in 0..x.len() { if x.at_view(i) is .Some(b) { out.push(b.to_owned()) } }
+    out
+}
+
+fn pretty(json: str) -> str { std.json.format_pretty(json) ?? json.clone() }
+
+fn mime_type(x: std.json.Value) -> str { pi.tool.text_at(x, "mimeType") }
+
+fn blob_of(x: std.json.Value) -> Vec<u8> {
+    std.enc.base64_decode_vec(pi.tool.text_at(x, "blob"), std.enc.Base64.Standard) ?? []
+}
+
+/// One block as a model reads it, without saving anything.
+fn plain_part(b: std.json.Value) -> Part {
+    let kind = pi.tool.text_at(b, "type")
+    if kind == "text" { return Part.Text(pi.tool.text_at(b, "text")) }
+    if kind == "image" { return Part.Image(pi.tool.Image { mime: mime_type(b), data: pi.tool.text_at(b, "data") }) }
+    if kind == "audio" { return Part.Text("[audio ${mime_type(b)} omitted]") }
+    if kind == "resource_link" { return Part.Text("${pi.tool.text_at(b, "name")}: ${pi.tool.text_at(b, "uri")}") }
+    if kind == "resource" && b.get_view("resource") is .Some(x) {
+        if x.get_view("text") is .Some(_) { return Part.Text(pi.tool.text_at(x, "text")) }
+        let mime = mime_type(x)
+        if mime.starts_with("image/") { return Part.Image(pi.tool.Image { mime, data: pi.tool.text_at(x, "blob") }) }
+        let known = if mime.is_empty() { "unknown type" } else { mime }
+        return Part.Text("[binary resource ${pi.tool.text_at(x, "uri")} ($known) omitted]")
+    }
+    Part.Text("[unsupported MCP content $kind]")
+}
+
+fn structured_only(r: std.json.Value) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let raw = pi.tool.raw_at(r, "structuredContent")
+    if !raw.is_empty() { out.push(Part.Text(pretty(raw))) }
+    out
+}
+
+/// The blocks of a result `{content, structuredContent}`, with structured content as the fallback.
+pub fn llm_content(r: std.json.Value) -> Vec<Part> {
+    let blocks = items(r, "content")
+    if blocks.len() == 0 { return structured_only(r) }
+    let out: Vec<Part> = []
+    for b in blocks { out.push(plain_part(b)) }
+    out
+}
+
+/// Like [[llm_content]], but resource links say how to read them and binary resources are saved.
+/// `read_tool` is "" when no tool reads resources.
+pub fn model_content(server: str, r: std.json.Value, read_tool: str, save: ([u8], str) -> Saved) -> Vec<Part> {
+    let blocks = items(r, "content")
+    if blocks.len() == 0 { return structured_only(r) }
+    let out: Vec<Part> = []
+    for b in blocks {
+        let kind = pi.tool.text_at(b, "type")
+        if kind == "resource_link" { out.push(Part.Text(link_text(server, b, read_tool))); continue }
+        if kind == "resource" && b.get_view("resource") is .Some(x) {
+            if x.get_view("blob") is .Some(_) && !mime_type(x).starts_with("image/") {
+                if binary_part(x, save) is .Some(p) { out.push(move p); continue }
+            }
+        }
+        out.push(plain_part(b))
+    }
+    out
+}
+
+fn link_text(server: str, b: std.json.Value, read_tool: str) -> str {
+    let details: Vec<str> = []
+    let mime = mime_type(b)
+    if !mime.is_empty() { details.push(move mime) }
+    if b.get_view("size") is .Some(n) { details.push(pi.truncate.size(n.as_u64() ?? 0)) }
+    let title = pi.tool.text_at(b, "title")
+    if title.is_empty() { title = pi.tool.text_at(b, "name") }
+    let about = pi.tool.text_at(b, "description")
+    let more = if details.len() == 0 { "" } else { " (${std.text.join(details, ", ")})" }
+    let described = if about.is_empty() { "" } else { ": $about" }
+    let read = if read_tool.is_empty() { "" } else { ". Read it with $read_tool (server \"$server\")" }
+    "[Resource ${pi.tool.text_at(b, "uri")} \"$title\"$more$described$read]"
+}
+
+fn is_text(mime: str) -> bool {
+    let whole = std.text.lower(mime)
+    let cut = whole.find(";") ?? whole.len()
+    let m = whole[0..cut].trim()
+    m.starts_with("text/") || m == "application/json" || m.ends_with("+json") || m.ends_with("+xml")
+}
+
+/// The extension of the last path segment of `uri`, `.bin` without a usable one.
+fn extension_of(uri: str) -> str {
+    let end = uri.len()
+    for mark in ["?", "#"] { end = std.num.min<u64>(end, uri.find(mark) ?? end) }
+    let path = uri[0..end].clone()
+    let n = path.len()
+    let i = n
+    while i > 0 && n - i <= 8 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '.' { return if n - i > 1 { path[i..].clone() } else { ".bin" } }
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { break }
+    }
+    ".bin"
+}
+
+/// A binary resource as text, saved to a file, or `.None` when nothing can save it.
+fn binary_part(x: std.json.Value, save: ([u8], str) -> Saved) -> Option<Part> {
+    let uri = pi.tool.text_at(x, "uri")
+    let mime = mime_type(x)
+    let data = blob_of(x)
+    if is_text(mime) { return .Some(Part.Text(std.text.from_utf8_lossy(data))) }
+    let saved = save(data, extension_of(uri))
+    let kind = "${if mime.is_empty() { "unknown type" } else { mime }}, ${pi.truncate.size(data.len())}"
+    if !saved.path.is_empty() { return .Some(Part.Text("[Binary resource $uri ($kind) saved to ${saved.path}]")) }
+    if !saved.error.is_empty() { return .Some(Part.Text("[Binary resource $uri ($kind) could not be saved: ${saved.error}]")) }
+    .None
+}
+
+/// `text` as it is when it is within [[MAX_OUTPUT]]; otherwise its two ends, and where the whole is.
+pub fn limit_text(text: str, save: ([u8], str) -> Saved) -> str {
+    if text.len() <= MAX_OUTPUT { return text.clone() }
+    let head = text.floor_char_boundary(MAX_OUTPUT / 2)
+    let tail = text.len() - (MAX_OUTPUT - MAX_OUTPUT / 2)
+    while !text.is_char_boundary(tail) { tail += 1 }
+    let removed: u64 = 0
+    for _ in text[head..tail].chars() { removed += 1 }
+    let lines = std.bytes.count_byte(text, '\n') + (if text.ends_with("\n") { 0 } else { 1 })
+    let saved = save(text, ".txt")
+    let where = if !saved.path.is_empty() { "\n\n[Full output: ${saved.path} (read it with offset/limit)]" }
+        else if !saved.error.is_empty() { "\n\n[Could not save the full output: ${saved.error}]" }
+        else { "" }
+    "Warning: truncated output (original token count: ${(text.len() + 3) / 4})\nTotal output lines: $lines\n\n${text[0..head]}…$removed chars truncated…${text[tail..]}$where"
+}
+
+/// `full` gets the file that holds the text the model is shown only part of.
+fn outcome_of(parts: Vec<Part>, failed: bool, mut full: str) -> pi.tool.Outcome needs { pi.Crew } {
+    let o = pi.tool.Outcome { text: "", failed }
+    let texts: Vec<str> = []
+    for p in parts {
+        match p {
+            .Text(t) => texts.push(t.clone()),
+            .Image(i) => o.images.push(pi.tool.Image { mime: i.mime.clone(), data: i.data.clone() }),
+        }
+    }
+    o.text = limit_text(std.text.join(texts, "\n"), { (d: [u8], e: str) -> Saved =>
+        let saved = save_file(d, e)
+        full = saved.path.clone()
+        saved
+    })
+    o
+}
+
+/// What the model sees of a `tools/call` result; scripts get it whole. `readable` says that the
+/// server's resources can be read, which resource links then point out.
+pub fn outcome(server: str, tool: str, r: std.json.Value, readable: bool) -> pi.tool.Outcome needs { pi.Crew } {
+    let failed = pi.tool.flag_at(r, "isError", false)
+    let parts = model_content(server, r, if readable { "read_mcp_resource" } else { "" }, { (d: [u8], e: str) -> Saved => save_file(d, e) })
+    if parts.len() == 0 && failed { parts.push(Part.Text("MCP tool $server/$tool returned an error")) }
+    let full = ""
+    let o = outcome_of(parts, failed, mut full)
+    let at = if full.is_empty() { "" } else { ",\"fullOutputPath\":${pi.tool.quoted(full)}" }
+    o.details = "{\"server\":${pi.tool.quoted(server)},\"tool\":${pi.tool.quoted(tool)}$at}"
+    // Scripts get the result as the server sent it, without `_meta`.
+    let members: Vec<str> = []
+    if r.get_view("content").is_none() { members.push("\"content\":[]") }
+    if r is .Object { keys, values } {
+        for i in 0..values.len() { if keys[i] != "_meta" { members.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    }
+    o.structured = "{${std.text.join(members, ",")}}"
+    o
+}
+
+/// What the model sees of a `resources/read` result; scripts get the contents without `_meta`.
+pub fn contents_outcome(server: str, uri: str, r: std.json.Value) -> pi.tool.Outcome needs { pi.Crew } {
+    let found = items(r, "contents")
+    let blocks: Vec<str> = []
+    let kept: Vec<str> = []
+    for x in found {
+        // Several contents, such as a directory, are labeled with their URIs.
+        if found.len() > 1 { blocks.push("{\"type\":\"text\",\"text\":${pi.tool.quoted("${pi.tool.text_at(x, "uri")}:")}}") }
+        blocks.push("{\"type\":\"resource\",\"resource\":${x.encode()}}")
+        let members: Vec<str> = []
+        if x is .Object { keys, values } {
+            for i in 0..values.len() { if keys[i] != "_meta" { members.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+        }
+        kept.push("{${std.text.join(members, ",")}}")
+    }
+    let wrapped = std.json.Value.parse("{\"content\":[${std.text.join(blocks, ",")}]}") ?? std.json.Value.Null
+    let parts = model_content(server, wrapped, "", { (d: [u8], e: str) -> Saved => save_file(d, e) })
+    if parts.len() == 0 { parts.push(Part.Text("Resource $uri is empty.")) }
+    let full = ""
+    let o = outcome_of(parts, false, mut full)
+    o.structured = "{\"server\":${pi.tool.quoted(server)},\"uri\":${pi.tool.quoted(uri)},\"contents\":[${std.text.join(kept, ",")}]}"
+    o
+}
+
+// ---- schemas ----
+
+const DATA_WORDS: str = " const enum default examples ";
+const MAP_WORDS: str = " properties patternProperties dependentSchemas dependencies $$defs definitions ";
+
+fn is_word(list: str, key: str) -> bool { !key.contains(" ") && list.contains(" $key ") }
+
+/// Moves the local references of a schema below `pointer`.
+fn relocate(v: std.json.Value, pointer: str) -> str {
+    if v.is_array() {
+        let out: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(relocate(x, pointer)) } }
+        return "[${std.text.join(out, ",")}]"
+    }
+    let .Object { keys, values } = v else { return v.encode() }
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        let moved = value.encode()
+        if key == "$$ref" && value.as_str() is .Some(t) && (t == "#" || t.starts_with("#/")) {
+            moved = pi.tool.quoted("$pointer${t[1..]}")
+        } else if !is_word(DATA_WORDS, key) {
+            moved = if is_word(MAP_WORDS, key) && value.is_object() { relocate_map(value, pointer) } else { relocate(value, pointer) }
+        }
+        out.push("${pi.tool.quoted(key)}:$moved")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+fn relocate_map(v: std.json.Value, pointer: str) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let out: Vec<str> = []
+    for i in 0..values.len() { out.push("${pi.tool.quoted(keys[i])}:${relocate(values[i], pointer)}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+const BLOCK_SCHEMA: str = "{\"title\":\"McpContent\",\"type\":\"object\",\"properties\":{\"type\":{\"enum\":[\"text\",\"image\",\"audio\",\"resource_link\",\"resource\"]},\"text\":{\"type\":\"string\"},\"data\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"}},\"required\":[\"type\"],\"additionalProperties\":true}";
+
+/// The `CallToolResult` a script receives; `shape` is the tool's output schema, or "".
+pub fn result_schema(shape: str) -> str {
+    let structured = if shape.is_empty() { "{}" } else {
+        let v = std.json.Value.parse(shape) ?? std.json.Value.Null
+        relocate(v, "#/properties/structuredContent")
+    }
+    "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":$BLOCK_SCHEMA},\"structuredContent\":$structured,\"isError\":{\"type\":\"boolean\"}},\"required\":[\"content\"],\"additionalProperties\":true}"
+}
+
+/// The input schema as providers want it: an object type with properties.
+pub fn input_schema(schema: str) -> str {
+    let text = if schema.is_empty() { "{}" } else { schema.clone() }
+    let v = std.json.Value.parse(text) ?? return "{\"type\":\"object\",\"properties\":{}}"
+    let .Object { keys, .. } = v else { return "{\"type\":\"object\",\"properties\":{}}" }
+    let add: Vec<str> = []
+    if v.get_view("type").is_none() { add.push("\"type\":\"object\"") }
+    if v.get_view("properties").is_none() { add.push("\"properties\":{}") }
+    if add.len() == 0 { return text }
+    let more = std.text.join(add, ",")
+    let body = text.trim()
+    if keys.len() == 0 { "{$more}" } else { "${body[0..body.len() - 1]},$more}" }
+}
+
+fn plain_property(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for c in name.chars() {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether every provider takes the property names of this schema.
+pub fn declarable(v: std.json.Value) -> bool {
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !declarable(x) { return false } } }
+        return true
+    }
+    let .Object { keys, values } = v else { return true }
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if key == "properties" && value.is_object() {
+            let .Object { keys: names, values: subs } = value else { continue }
+            for k in 0..subs.len() { if !plain_property(names[k]) || !declarable(subs[k]) { return false } }
+        } else if !is_word(DATA_WORDS, key) && !declarable(value) { return false }
+    }
+    true
+}

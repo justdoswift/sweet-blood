@@ -1,0 +1,301 @@
+/// Which model a task runs on, `subagent_models`, and the two entry points for the modes feature: `route` and
+/// `consult`.
+namespace pi.subagent
+
+/// Rewrites or fills the model and thinking level of a task before it starts. The modes feature puts its rule here:
+/// set `spec.model` ("provider/id") and `spec.thinking`; an agent file's model still wins.
+pub fn route(h: pi.host.Host, mut spec: Spec) {
+    let found = h.task_rule.clone()
+    let rule = found ?? return
+    let models: Vec<pi.model.Model> = if h.leader.models.is_empty() { [] } else { h.leader.models[0].all() }
+    let (model, thinking) = rule.pick(models, spec.model, spec.thinking)
+    spec.model = model
+    spec.thinking = thinking
+}
+
+/// What a read-only agent that ran to its end said. `ok` only when it completed; `agent_file` names a file that
+/// took the task over, and `substituted` says it did not run on the model asked for.
+pub struct Advice { ok: bool, text: str, model: str = "", agent_file: str = "", substituted: bool = false, usage: pi.message.Usage = pi.message.Usage {} }
+
+/// Runs one read-only agent to its end and returns what it said; it sends no notice. For a tool that wants a second
+/// opinion. The user stopping the leader stops it too.
+pub fn consult(mut h: pi.host.Host, spec: Spec) -> Advice needs { pi.World, std.tasks.Tasks } {
+    if !available(h) { return Advice { ok: false, text: "Subagents are not available here." } }
+    let only = spec.clone()
+    only.write = false
+    only.tools = []
+    only.needs = []
+    let run = match make_run(h, Call { mode: "single", specs: [only.clone()], concurrency: 1, notify_per_task: false, auto_await: false }) {
+        .Ok(r) => r.clone(),
+        .Err(why) => return Advice { ok: false, text: why.clone() },
+    }
+    begin(h, run)
+    let end: Option<Run> = .None
+    loop {
+        let .Some(got) = wait(h, run.id, 0) else { break }
+        if got.intercom.any({ m => m.kind == "ask" }) {
+            let _ = std.sync.Shared.with_mutex(h.agents[0], { mut b => b.reply(run.id, run.tasks[0].id, "Do not ask. Say what is missing in your final answer.") })
+        }
+        if got.interrupted {
+            let now = pi.now_ms()
+            std.sync.Shared.with_mutex(h.agents[0], { mut b => { let _ = b.cancel_run(run.id, now) } })
+            return Advice { ok: false, text: "Operation aborted" }
+        }
+        if got.run.ended { end = .Some(got.run.clone()); break }
+    }
+    let .Some(done) = end else { return Advice { ok: false, text: "The advisor did not finish." } }
+    std.sync.Shared.with_mutex(h.agents[0], { mut b => b.cover(done.id, [done.tasks[0].id.clone()]) })
+    let t = done.tasks[0].clone()
+    Advice {
+        ok: t.status == "completed", text: if t.status == "completed" { t.final_text.clone() } else if t.error.is_empty() { "advisor run ${t.status}" } else { t.error.clone() },
+        model: if t.model.is_empty() { "" } else { "${t.provider}/${t.model}" }, agent_file: t.agent_file.clone(), substituted: !t.model_note.is_empty(), usage: t.usage,
+    }
+}
+
+/// The model `asked` means: "" is the leader's, then an id of the leader's provider, `provider/id`, or an id.
+pub fn resolve_model(leader: Leader, asked: str) -> Result<pi.model.Model, str> needs { pi.World, std.tasks.Tasks } {
+    let name = asked.trim()
+    // The leader's own model resolves even where no list has it.
+    if name.is_empty() || leader.models.is_empty() || name == "${leader.model.provider}/${leader.model.id}" { return .Ok(leader.model.clone()) }
+    let available = leader.models[0].available()
+    let mine = leader.model.provider.clone()
+    if !name.contains("/") {
+        if available.find_index({ m => m.provider == mine && m.id == name }) is .Some(i) { return .Ok(available[i].clone()) }
+        if available.find_index({ m => m.provider == mine && m.id.ends_with("/$name") }) is .Some(i) { return .Ok(available[i].clone()) }
+    } else {
+        // `provider/model` first: a model id can begin like another provider's name.
+        let all = leader.models[0].all()
+        let from: u64 = 0
+        loop {
+            let at = name.find_from("/", from) ?? break
+            let provider = name[..at].clone()
+            let id = name[at + 1..].clone()
+            if at > 0 && pi.claude_cli.find(all, provider, id) is .Some(m) { return .Ok(m.clone()) }
+            from = at + 1
+        }
+    }
+    if available.find_index({ m => m.id == name }) is .Some(i) { return .Ok(available[i].clone()) }
+    .Err("Model not found: $name")
+}
+
+/// Why a child, which loads no extensions, cannot use `m`: only an extension knows it, or how to sign in for it.
+pub fn extension_only(leader: Leader, m: pi.model.Model) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    if leader.models.is_empty() || m.is_none() { return .None }
+    let virtual_ = leader.models[0].virtuals.any({ v => v.provider == m.provider && v.id == m.id })
+    if !virtual_ && !leader.models[0].registered.any({ p => p.0 == m.provider }) { return .None }
+    if !virtual_ {
+        let plain = pi.model.Registry.offline(leader.models[0].dir)
+        plain.override_key = leader.models[0].override_key.clone()
+        plain.override_provider = leader.models[0].override_provider.clone()
+        if plain.available().any({ o => o.provider == m.provider && o.id == m.id }) { return .None }
+    }
+    .Some("Model ${m.provider}/${m.id} is not available to subagents: an extension registers ${if virtual_ { "it" } else { "its provider \"${m.provider}\"" }}, and subagents run without extensions.")
+}
+
+/// Why a model cannot take a thinking level.
+pub fn thinking_problem(m: pi.model.Model, level: str) -> Option<str> {
+    if level.is_empty() || level == "off" || m.is_none() { return .None }
+    if m.mapped(level) is .Some(v) {
+        if v.is_empty() {
+            let have = m.thinking_levels()
+            return .Some("Thinking level \"$level\" is not supported by ${m.provider}/${m.id}. Supported: ${if have.is_empty() { "none — use thinking: \"off\"" } else { std.text.join(have, " | ") }}.")
+        }
+    }
+    if !m.has("r") { return .Some("Model ${m.provider}/${m.id} does not support thinking. Use thinking: \"off\".") }
+    .None
+}
+
+/// The level the check request sends: what the child will send, or the cheapest the model has.
+pub fn probe_level(m: pi.model.Model, thinking: str) -> str {
+    if !m.has("r") { return "off" }
+    if !thinking.is_empty() && thinking != "off" { return m.clamp(thinking) }
+    let have = m.thinking_levels()
+    if thinking == "off" { return if have.contains("off") || have.is_empty() { "off" } else { have[0].clone() } }
+    for l in ["low", "minimal", "medium", "high", "xhigh", "max"] { if have.contains(l) { return l.clone() } }
+    "off"
+}
+
+/// One tiny request. The error text when the provider rejects the model.
+fn probe(leader: Leader, m: pi.model.Model, thinking: str, stop: std.tasks.CancelSource) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    let q = pi.provider.Ask {
+        system: "", tools: [], messages: [pi.message.Message.User { text: "ping", images: [], at_ms: pi.now_ms() }],
+        max_tokens: 16, thinking: probe_level(m, thinking),
+    }
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let sockets = pi.codex_ws.Pool.new()
+    let (reply, _) = pi.login.stream_kept(mut sockets, leader.models[0], m, q, io)
+    sockets.close()
+    if reply.stop != pi.message.Stop.Error { return .None }
+    .Some(if reply.error.is_empty() { "provider returned an error" } else { reply.error.clone() })
+}
+
+/// A model other than the leader's is tried before a child is started on it; one the provider rejects gives way to
+/// the leader's, with a note. `opencode-go` answers only full sessions, so it is not tried.
+pub fn probe_models(h: pi.host.Host, mut run: Run) needs { pi.World, std.tasks.Tasks } {
+    let leader = h.leader.clone()
+    if leader.models.is_empty() || leader.model.is_none() { return }
+    for i in 0..run.tasks.len() {
+        let t = run.tasks[i].clone()
+        if t.model.is_empty() || t.provider == "opencode-go" || (t.provider == leader.model.provider && t.model == leader.model.id) { continue }
+        let .Ok(m) = resolve_model(leader, "${t.provider}/${t.model}") else { continue }
+        if probe(leader, m, t.thinking, h.stop) is .Some(error) {
+            if extension_only(leader, leader.model).is_some() { continue }
+            run.tasks[i].model_note = "${t.provider}/${t.model} failed preflight ($error); using session model ${leader.model.provider}/${leader.model.id}"
+            run.tasks[i].model = leader.model.id.clone()
+            run.tasks[i].provider = leader.model.provider.clone()
+            if !t.thinking.is_empty() { run.tasks[i].thinking = leader.model.clamp(t.thinking) }
+        }
+    }
+}
+
+// ---- subagent_models ----
+
+/// The user's `subagent-models.json`: it orders and hides what is listed, and never grants or blocks a model.
+pub struct Preferences { prefer: Vec<str> = [], hide: Vec<str> = [], suggested: str = "", error: str = "" }
+
+/// Whether `provider/id` matches: the whole reference, a provider name, or a pattern with `*`, in any case.
+pub fn matches_pattern(reference: str, pattern: str) -> bool {
+    let name = std.text.lower(reference)
+    let p = std.text.lower(pattern.trim())
+    if p.is_empty() { return false }
+    if !p.contains("*") { return name == p || name.starts_with("$p/") }
+    let parts = p.split("*")
+    if !name.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() - 1 {
+        let found = name.find_from(parts[i], at) ?? return false
+        at = found + parts[i].len()
+    }
+    let tail = parts[parts.len() - 1].clone()
+    name.len() >= at + tail.len() && name.ends_with(tail)
+}
+
+fn pattern_list(v: std.json.Value, field: str, mut errors: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(field) else { return out }
+    if !list.to_owned().encode().starts_with("[") { errors.push("$field must be an array of strings"); return out }
+    for i in 0..list.len() {
+        let item: str = if list.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+        if item.trim().is_empty() { errors.push("$field contains a non-string entry") } else { out.push(item.trim().clone()) }
+    }
+    out
+}
+
+pub fn parse_preferences(text: str) -> Preferences {
+    let parsed = try std.json.Value.parse(text)
+    let v = match parsed {
+        .Ok(found) => found.clone(),
+        .Err(_) => return Preferences { error: "not valid JSON" },
+    }
+    let .Object { keys, .. } = v.clone() else { return Preferences { error: "must be a JSON object" } }
+    let errors: Vec<str> = []
+    let unknown: Vec<str> = []
+    for i in 0..keys.len() { if !"prefer hide default".split(" ").contains(keys[i]) { unknown.push(keys[i].clone()) } }
+    if !unknown.is_empty() { errors.push("unknown key(s): ${std.text.join(unknown, ", ")}") }
+    let prefer = pattern_list(v, "prefer", mut errors)
+    let hide = pattern_list(v, "hide", mut errors)
+    let suggested = ""
+    if v.get_view("default") is .Some(d) {
+        suggested = (d.as_str() ?? "").trim().clone()
+        if suggested.is_empty() { errors.push("default must be a non-empty string") }
+    }
+    if !errors.is_empty() { return Preferences { error: std.text.join(errors, "; ") } }
+    Preferences { prefer, hide, suggested }
+}
+
+/// Hides first, then puts preferred matches first in the order of `prefer`. Also the patterns that matched nothing.
+pub fn apply_preferences(references: Vec<str>, prefs: Preferences) -> (Vec<str>, Vec<str>) {
+    let unused: Vec<str> = []
+    if !prefs.error.is_empty() { return (references.clone(), unused) }
+    let used: Vec<str> = []
+    let kept: Vec<str> = []
+    for r in references {
+        if prefs.hide.find_index({ p => matches_pattern(r, p) }) is .Some(i) { used.push(prefs.hide[i].clone()) } else { kept.push(r.clone()) }
+    }
+    for p in prefs.hide { if !used.contains(p) { unused.push(p.clone()) } }
+    if prefs.prefer.is_empty() { return (kept, unused) }
+    let ordered: Vec<str> = []
+    for p in prefs.prefer {
+        let hit = false
+        for r in kept {
+            if ordered.contains(r) || !matches_pattern(r, p) { continue }
+            // The first pattern a model matches decides its place.
+            if prefs.prefer.find_index({ q => matches_pattern(r, q) }) is .Some(i) { if prefs.prefer[i] == p { ordered.push(r.clone()); hit = true } }
+        }
+        if !hit { unused.push(p.clone()) }
+    }
+    for r in kept { if !ordered.contains(r) { ordered.push(r.clone()) } }
+    (ordered, unused)
+}
+
+fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    "${grouped(n / 1000)},${"${1000 + n % 1000}"[1..]}"
+}
+
+/// A price per million tokens; the catalog holds thousandths of a dollar.
+fn rate(n: u64) -> str {
+    if n == 0 { return "free" }
+    if n < 10 { return "$$0.00${n}0" }
+    let cents = (n + 5) / 10
+    "$$${cents / 100}.${"${100 + cents % 100}"[1..]}"
+}
+
+fn price(m: pi.model.Model) -> str {
+    if m.has("u") { return "unavailable (provider did not report rates)" }
+    if m.input == 0 && m.output == 0 && m.cache_read == 0 && m.cache_write == 0 && !m.has("v") && !m.has("w") { return "free" }
+    let parts: Vec<str> = ["in ${rate(m.input)}", "out ${rate(m.output)}"]
+    if m.has("v") { parts.push("cache-read unavailable") } else if m.cache_read > 0 { parts.push("cache-read ${rate(m.cache_read)}") }
+    if m.has("w") { parts.push("cache-write unavailable") } else if m.cache_write > 0 { parts.push("cache-write ${rate(m.cache_write)}") }
+    "${std.text.join(parts, ", ")} per Mtok"
+}
+
+/// The text of `subagent_models`, or why nothing can be listed.
+pub fn render_models(models: Vec<pi.model.Model>, scoped: bool, prefs: Preferences, path: str) -> Result<str, str> {
+    let references: Vec<str> = []
+    for m in models { let r = "${m.provider}/${m.id}"; if !references.contains(r) { references.push(r) } }
+    let (shown, unused) = apply_preferences(references, prefs)
+    if shown.is_empty() {
+        let why = if !references.is_empty() { "every listed model is hidden by $path — unhide one or remove `hide`" }
+            else if scoped { "the session's enabled models could not be resolved" } else { "no model has usable credentials" }
+        return .Err("No models can be listed for subagent tasks: $why. This is not an empty catalog — a task without `model` still inherits the session model, but naming one needs the references. Fix model configuration, then retry.")
+    }
+    let lines: Vec<str> = []
+    for r in shown {
+        let .Some(i) = models.find_index({ m => "${m.provider}/${m.id}" == r }) else { continue }
+        let m = models[i].clone()
+        lines.push("- model: \"$r\"\n    ${if m.name.trim().is_empty() { m.id } else { m.name }}; ${if m.context > 0 { "${grouped(m.context)} context" } else { "context window unreported" }}\n    price: ${price(m)}\n    ${if m.has("r") { "thinking levels: ${std.text.join(m.thinking_levels(), " | ")}" } else { "thinking: not supported — omit it or pass \"off\"" }}")
+    }
+    let heading = if scoped { "${shown.len()} model(s) enabled for this session. Pass the `model` value verbatim in a subagent task:" }
+        else { "${shown.len()} model(s) available — this session has no model scoping, so every model with usable credentials is listed. Pass the `model` value verbatim in a subagent task:" }
+    let text = "$heading\n${std.text.join(lines, "\n")}"
+    if !prefs.suggested.is_empty() {
+        text.push(if shown.contains(prefs.suggested) { "\n\nThis configuration suggests `model: \"${prefs.suggested}\"`. It is a preference, never applied automatically." }
+            else { "\n\nNOTE: configured default `${prefs.suggested}` is not in the displayed catalog; it is not suggested or applied." })
+    }
+    let hidden = references.len() - shown.len()
+    if hidden > 0 { text.push("\n\n$hidden enabled model(s) are hidden by your model preferences.") }
+    if !unused.is_empty() { text.push("\n\nNOTE: these preference patterns matched no listed model and did nothing: ${std.text.join(unused, ", ")}. They may target models that are not enabled.") }
+    if !prefs.error.is_empty() { text.push("\n\nWARNING: the model preferences file could not be used ($path: ${prefs.error}). Continuing with no preferences.") }
+    text.push("\n\nPrices are pi catalog list rates per Mtok, not a billing quote.")
+    .Ok(text)
+}
+
+/// The preferences in `path`: none without the file, and the reason when it cannot be used.
+pub fn load_preferences(path: str) -> Preferences needs { pi.Crew } {
+    if !(std.sys.Fs.exists(path) ?? false) { return Preferences {} }
+    let text = std.sys.Fs.read_text(path) ?? return Preferences { error: "cannot be read" }
+    parse_preferences(text)
+}
+
+fn catalog_outcome(h: pi.host.Host) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    if h.leader.models.is_empty() { return pi.tool.bad("No models can be listed for subagent tasks: this context exposes no model registry.") }
+    let available = h.leader.models[0].available()
+    let scoped = !h.leader.scoped.is_empty()
+    let models: Vec<pi.model.Model> = []
+    if scoped { for s in pi.resolve.scope(h.leader.scoped, available).models { models.push(s.model.clone()) } } else { models = available }
+    models.retain({ m => extension_only(h.leader, m).is_none() })
+    let path = "${h.dir}/subagent-models.json"
+    match render_models(models, scoped, load_preferences(path), path) { .Ok(text) => pi.tool.ok(text), .Err(why) => pi.tool.bad(why) }
+}

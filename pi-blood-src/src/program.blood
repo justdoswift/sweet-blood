@@ -1,0 +1,209 @@
+namespace pi.program
+
+// What pi tells the terminal: how to resume the session (OSC 7577) and what it is doing (OSC 7501).
+
+@derive(Eq, Show)
+pub struct Command { argv: Vec<str>, cwd: str = "" }
+
+fn base64(text: str) -> str { std.enc.base64_str(text, std.enc.Base64.Standard) }
+
+fn has_control(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c.to_u64()
+        if c < 32 || (c >= 127 && c < 160) { return true }
+        at += d.len
+    }
+    false
+}
+
+fn reportable(c: Command) -> bool {
+    if c.argv.len() == 0 || c.argv.len() > 64 { return false }
+    let program = c.argv[0].clone()
+    let bare = !program.is_empty() && !program.starts_with("-") && !program.contains("/") && !program.contains("\\")
+    if !bare && !program.starts_with("/") { return false }
+    if !c.cwd.is_empty() && !(c.cwd.starts_with("/") && !has_control(c.cwd)) { return false }
+    for a in c.argv { if has_control(a) { return false } }
+    true
+}
+
+/// The token goes last into the hash, so shell scripts can report with `sha256sum`.
+fn signed(pairs: str, token: str, pid: u64, time: u64) -> str {
+    let body = "pid=$pid:time=$time:$pairs"
+    "\x1b]7577;$body:mac=${std.enc.hex_32(std.crypto.sha256("$body:$token"))}\x1b\\"
+}
+
+/// `.None` when the protocol cannot carry the command.
+pub fn resume_report(c: Command, token: str, pid: u64, time: u64) -> Option<str> {
+    if !reportable(c) { return .None }
+    let words: Vec<str> = []
+    for a in c.argv { words.push(base64(a)) }
+    let pairs = "argv=${std.text.join(words, ",")}"
+    if !c.cwd.is_empty() { pairs.push(":cwd=${base64(c.cwd)}") }
+    let out = signed(pairs, token, pid, time)
+    if out.len() <= 2048 { .Some(out) } else { .None }
+}
+
+pub fn clear_report(token: str, pid: u64, time: u64) -> str { signed("clear=1", token, pid, time) }
+
+/// Holds what the terminal was told. Each method returns what to write to it, if anything.
+pub struct Resume {
+    token: str,
+    pid: u64 = 0,
+    /// The command the terminal holds for this process; "" when it holds none.
+    reported: str = "",
+}
+
+fn key(c: Option<Command>) -> str {
+    match c { .Some(v) => "${std.text.join(v.argv, "\0")}\0\0${v.cwd}", .None => "" }
+}
+
+fn Resume.send(mut r: Resume, c: Option<Command>, time: u64) -> Option<str> {
+    let next = match c { .Some(v) => resume_report(v, r.token, r.pid, time), .None => Option<str>.None }
+    r.reported = key(c)
+    .Some(next ?? clear_report(r.token, r.pid, time))
+}
+
+pub fn Resume.report(mut r: Resume, c: Option<Command>, time: u64) -> Option<str> {
+    if key(c) == r.reported { return .None }
+    r.send(c, time)
+}
+
+/// Once a command is reported it changes only on a session switch, which calls `report`.
+pub fn Resume.wants(r: Resume) -> bool { r.reported.is_empty() }
+
+/// After a suspend: a program that ran meanwhile may have replaced the command.
+pub fn Resume.again(mut r: Resume, c: Option<Command>, time: u64) -> Option<str> {
+    if c.is_none() && r.reported.is_empty() { return .None }
+    r.send(c, time)
+}
+
+pub fn Resume.clear(mut r: Resume, time: u64) -> Option<str> {
+    if r.reported.is_empty() { return .None }
+    r.send(Option<Command>.None, time)
+}
+
+// ---- status ----
+
+@derive(Eq, Show)
+pub struct Status { state: str, kind: str = "", message: str = "" }
+
+fn app_name(app: str) -> bool {
+    if app.is_empty() || app.len() > 32 { return false }
+    for i in 0..app.len() {
+        let c = app.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '+' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn status_report(s: Status, app: str = "pi-blood") -> str {
+    let out = "\x1b]7501;state=${s.state}"
+    if app_name(app) { out.push(":app=$app") }
+    if s.state == "blocked" && !s.kind.is_empty() { out.push(":kind=${s.kind}") }
+    let message = ""
+    let at: u64 = 0
+    while at < s.message.len() {
+        let d = std.text.decode_char(s.message, at)
+        let c = d.c.to_u64()
+        let piece = if c < 32 || (c >= 127 && c < 160) { " " } else { s.message[at..at + d.len].clone() }
+        if message.len() + piece.len() > 2048 { break }
+        message.push(piece)
+        at += d.len
+    }
+    let message = message.trim()
+    if !message.is_empty() { out.push(":msg=${base64(message)}") }
+    "$out\x1b\\"
+}
+
+pub fn first_line(text: str) -> str {
+    let l = text.split("\n")
+    let out = if l.len() > 0 { l[0].trim() } else { "" }
+    if out.is_empty() { "Error" } else { out }
+}
+
+/// A dialog that waits for the user. Later lines of a title hold details such as paths.
+pub fn blocked(source: str, kind: str, title: str) -> (str, Status) {
+    (source.clone(), Status { state: "blocked", kind: kind.clone(), message: title.split("\n")[0].trim() })
+}
+
+pub struct Reporter {
+    name: str = "",
+    active: bool = false,
+    compacting: bool = false,
+    result: Status = Status { state: "done" },
+    resting: Status = Status { state: "idle" },
+    dialogs: Vec<(str, Status)> = [],
+    last: str = "",
+}
+
+fn Reporter.current(r: Reporter) -> Status {
+    if r.dialogs.len() > 0 { return r.dialogs[r.dialogs.len() - 1].1.clone() }
+    if r.compacting { return Status { state: "working", message: "Compacting context" } }
+    let s = if r.active { Status { state: "working" } } else { r.resting.clone() }
+    if s.state == "working" || s.state == "done" { return Status { state: s.state.clone(), message: r.name.clone() } }
+    s
+}
+
+/// The sequence to write when the status changed.
+pub fn Reporter.report(mut r: Reporter) -> Option<str> {
+    let out = status_report(r.current())
+    if out == r.last { return .None }
+    r.last = out.clone()
+    .Some(out)
+}
+
+pub fn Reporter.event(mut r: Reporter, v: std.json.Value) -> Option<str> {
+    let kind = pi.tool.text_at(v, "type")
+    if kind == "agent_start" { r.active = true; r.result = Status { state: "done" } }
+    else if kind == "message_end" {
+        let .Some(m) = v.get_view("message") else { return .None }
+        if pi.tool.text_at(m, "role") != "assistant" { return .None }
+        // The latest reply decides, so a retried error is replaced by its successful retry.
+        r.result = if pi.tool.text_at(m, "stopReason") == "error" { Status { state: "error", message: first_line(pi.tool.text_at(m, "errorMessage")) } } else { Status { state: "done" } }
+    }
+    else if kind == "compaction_start" { r.compacting = true }
+    else if kind == "compaction_end" {
+        r.compacting = false
+        let aborted = pi.tool.flag_at(v, "aborted", false)
+        let why = pi.tool.text_at(v, "errorMessage")
+        if r.active {
+            if aborted { r.result = Status { state: "idle" } }
+            else if !why.is_empty() { r.result = Status { state: "error", message: first_line(why) } }
+        } else if aborted {
+            r.resting = Status { state: "idle" }
+        } else if pi.tool.text_at(v, "reason") == "manual" {
+            r.resting = if why.is_empty() { Status { state: "done" } } else { Status { state: "error", message: first_line(why) } }
+        }
+    }
+    else if kind == "agent_settled" { r.active = false; r.resting = if pi.tool.flag_at(v, "aborted", false) { Status { state: "idle" } } else { r.result.clone() } }
+    else if kind != "session_info_changed" { return .None }
+    r.report()
+}
+
+fn Reporter.drop(mut r: Reporter, source: str) {
+    let kept: Vec<(str, Status)> = []
+    for d in r.dialogs { if d.0 != source { kept.push((d.0.clone(), d.1.clone())) } }
+    r.dialogs = kept
+}
+
+/// Opening a source again replaces its dialog.
+pub fn Reporter.block(mut r: Reporter, dialog: (str, Status)) -> Option<str> {
+    r.drop(dialog.0)
+    r.dialogs.push((dialog.0.clone(), dialog.1.clone()))
+    r.report()
+}
+
+pub fn Reporter.unblock(mut r: Reporter, source: str) -> Option<str> {
+    r.drop(source)
+    r.report()
+}
+
+pub fn Reporter.reset(mut r: Reporter) -> Option<str> {
+    r.active = false
+    r.compacting = false
+    r.result = Status { state: "done" }
+    r.resting = Status { state: "idle" }
+    r.report()
+}

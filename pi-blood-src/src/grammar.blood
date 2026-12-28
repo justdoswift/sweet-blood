@@ -1,0 +1,118 @@
+/// Constrained tool sampling, upstream's `constrained-sampling.ts`: a tool whose input follows a grammar travels as
+/// an OpenAI custom tool, whose input is raw text; here its arguments stay `{property: input}`.
+namespace pi.grammar
+
+pub struct Custom { definition: str, property: str }
+
+pub fn supported(m: pi.model.Model) -> bool {
+    pi.tool.flag_at(std.json.Value.parse(m.compat) ?? std.json.Value.Null, "supportsOpenAIGrammarTools", false)
+}
+
+/// The one required string property of a grammar tool's schema.
+fn property(schema: str) -> Result<str, str> {
+    let v = std.json.Value.parse(schema) ?? std.json.Value.Null
+    if pi.tool.text_at(v, "type") != "object" { return .Err("grammar constrained sampling requires an object parameter schema") }
+    let required = pi.tool.strings_at(v, "required")
+    if required.len() != 1 { return .Err("grammar constrained sampling requires exactly one required string property") }
+    let name = required[0].clone()
+    let .Some(properties) = v.get_view("properties") else { return .Err("grammar constrained sampling requires a properties entry for $name") }
+    let .Some(p) = properties.get_view(name) else { return .Err("grammar constrained sampling requires a properties entry for $name") }
+    if pi.tool.text_at(p.to_owned(), "type") != "string" { return .Err("grammar constrained sampling property $name must have type string") }
+    .Ok(name)
+}
+
+/// How `d` travels as a custom tool; `.None` for a tool without a grammar, or a model that takes none.
+pub fn resolve(d: pi.tool.Def, supported: bool) -> Result<Option<Custom>, str> {
+    let .Some(definition) = d.grammar else { return .Ok(.None) }
+    if !supported { return .Ok(.None) }
+    if definition.trim().is_empty() { return .Err("Tool \"${d.name}\" cannot use grammar constrained sampling: no supported grammar variant was provided.") }
+    match property(d.schema) {
+        .Ok(name) => .Ok(.Some(Custom { definition: definition.clone(), property: name.clone() }))
+        .Err(why) => .Err("Tool \"${d.name}\" cannot use grammar constrained sampling: $why.")
+    }
+}
+
+pub fn tool_json(d: pi.tool.Def, c: Custom) -> str {
+    "{\"type\":\"custom\",\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":${pi.tool.quoted(c.definition)}}}"
+}
+
+/// The Chat Completions form of [[tool_json]].
+pub fn chat_tool_json(d: pi.tool.Def, c: Custom) -> str {
+    "{\"type\":\"custom\",\"custom\":{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"format\":{\"type\":\"grammar\",\"grammar\":{\"syntax\":\"lark\",\"definition\":${pi.tool.quoted(c.definition)}}}}}"
+}
+
+/// The custom tools of a request: name and input property.
+pub fn properties(m: pi.model.Model, tools: Vec<pi.tool.Def>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let can = supported(m)
+    for d in tools { if resolve(d, can) is .Ok(.Some(c)) { out.push((d.name.clone(), c.property.clone())) } }
+    out
+}
+
+/// The input property of `name`, "" for a tool that is not custom.
+pub fn property_of(list: Vec<(str, str)>, name: str) -> str {
+    for (tool, property) in list { if tool == name { return property.clone() } }
+    ""
+}
+
+/// The raw input inside the arguments of a custom call.
+pub fn input(name: str, args: str, property: str) -> Result<str, str> {
+    let v = std.json.Value.parse(args) ?? std.json.Value.Null
+    let .Some(x) = v.get_view(property) else { return .Err("Grammar tool call \"$name\" requires argument \"$property\" to be a string.") }
+    let found = x.to_owned()
+    let text = found.as_str() ?? return .Err("Grammar tool call \"$name\" requires argument \"$property\" to be a string.")
+    .Ok(text.clone())
+}
+
+/// Whether a JSON-schema tool is sent in strict mode: its strict schema, or `.None` for the schema as it is.
+pub fn strict(d: pi.tool.Def, supported: bool) -> Result<Option<str>, str> {
+    if d.sampling.is_empty() { return .Ok(.None) }
+    let why = "strict tools are unsupported"
+    if supported {
+        let v = std.json.Value.parse(d.schema) ?? std.json.Value.Null
+        match pi.openai.strict_or_why(v) {
+            .Ok(schema) => return .Ok(.Some(schema.clone()))
+            .Err(reason) => why = reason.clone()
+        }
+    }
+    if d.sampling != "require" { return .Ok(.None) }
+    .Err("Tool \"${d.name}\" requires JSON-schema constrained sampling, but $why.")
+}
+
+/// Why a request cannot be made of these tools and this history; "" when it can.
+pub fn problem(m: pi.model.Model, tools: Vec<pi.tool.Def>, messages: Vec<pi.message.Message>) -> str {
+    let responses = m.api == "openai-responses" || m.api == "openai-codex-responses"
+    let strict_default = m.api != "openai-responses"
+    let can_strict = pi.tool.flag_at(std.json.Value.parse(m.compat) ?? std.json.Value.Null, "supportsStrictMode", strict_default)
+    let takes_custom = responses || m.api == "openai-completions"
+    for d in tools {
+        if d.reach != pi.tool.Reach.Direct { continue }
+        if strict(d, can_strict) is .Err(why) { return why.clone() }
+        if takes_custom { if resolve(d, supported(m)) is .Err(why) { return why.clone() } }
+    }
+    if !takes_custom { return "" }
+    let custom = properties(m, tools)
+    if custom.len() == 0 { return "" }
+    for x in messages {
+        if x is .Assistant { reply } {
+            for b in reply.blocks {
+                if b is .Call { name, args, .. } {
+                    let property = property_of(custom, name)
+                    if !property.is_empty() { if input(name, args, property) is .Err(why) { return why.clone() } }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Lark grammar of codemode's source: it only fixes the shape of the options line.
+pub const CODEMODE: str = r#"
+start: options_source | plain_source
+options_source: OPTIONS_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+"#;

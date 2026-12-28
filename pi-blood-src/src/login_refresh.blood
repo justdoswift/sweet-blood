@@ -1,0 +1,71 @@
+namespace pi.login_refresh
+
+// The catalog refresh after a sign-in. The login is saved by then, so the refresh is bounded, and Ctrl+C
+// or a stopped run only skips it.
+
+pub const LIMIT_MS: u64 = 15000;
+
+@derive(std.Eq, Copy)
+pub enum End { Done, Failed, Skipped, TimedOut }
+
+/// Cancels `cancel` at Ctrl+C (when `keys`), when `stop` is cancelled or at `until`, and says which in `why`.
+fn watch(cancel: std.tasks.CancelSource, stop: std.tasks.CancelSource, keys: bool, until: u64, done: std.sync.Atomic<bool>, why: std.sync.Atomic<u64>) needs { pi.Crew, std.sys.Signals, std.tasks.Tasks } {
+    let got = if keys { interrupts() } else { Option<std.sys.SignalWatcher>.None }
+    while !done.load(std.sync.Ordering.Acquire) {
+        let pressed = if got is .Some(w) { (try std.sys.Signals.wait(w, .Some(20000000))) is .Ok(.Some(_)) } else { std.sys.Clock.sleep(std.time.millis(20)); false }
+        let end: u64 = if pressed || stop.token().is_cancelled() { 1 } else if std.sys.Clock.now() >= until { 2 } else { 0 }
+        if end != 0 {
+            why.store(end, std.sync.Ordering.Release)
+            cancel.cancel()
+            break
+        }
+    }
+    if move got is .Some(w) { let _ = try std.sys.SignalWatcher.close(move w) }
+}
+
+fn interrupts() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let got = try std.sys.Signals.open([std.sys.Signal.Int])
+    match move got { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+fn fetch(dir: str, id: str, stop: std.tasks.CancelToken) -> str needs { pi.World, std.tasks.Tasks } {
+    let why = if !pi.radius.gateway_of(dir, id).is_empty() {
+        pi.radius.refresh(dir, id, .Some(stop))
+    } else if pi.model.Registry.offline(dir).all().find_index({ m => m.provider == id && pi.model.builtin(id, m.id).is_some() }).is_some() {
+        pi.remote_catalog.refresh(dir, id, true, .Some(stop))
+    } else { "" }
+    if id == "openrouter" && why.is_empty() { why = pi.openrouter.refresh(dir, .Some(stop)) }
+    why
+}
+
+/// What a session says after `label` ("Saved API key for X") when the list of `id` did not arrive; "" when it did.
+pub fn warning(dir: str, id: str, label: str, stop: std.tasks.CancelSource, limit_ms: u64 = LIMIT_MS) -> str needs { pi.World, std.tasks.Tasks, std.sys.Signals } {
+    match run(dir, id, stop, false, limit_ms) {
+        .Failed => "$label, but its model catalog could not be refreshed; using cached models."
+        .TimedOut => "$label, but its model catalog refresh timed out; using cached models."
+        _ => ""
+    }
+}
+
+/// Fetches the model list of `id` now: a dynamic one stays empty until the first refresh with the credential.
+/// `keys`: Ctrl+C is a signal here, not a key the screen reads.
+pub fn run(dir: str, id: str, stop: std.tasks.CancelSource, keys: bool, limit_ms: u64 = LIMIT_MS) -> End needs { pi.World, std.tasks.Tasks, std.sys.Signals } {
+    if std.sys.Env.var("PI_OFFLINE").is_some() { return .Done }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let done = std.sync.Atomic<bool>.new(false)
+    let why = std.sync.Atomic<u64>.new(0)
+    let until = std.sys.Clock.now() + limit_ms * 1000000
+    let problem = scope {
+        let watcher = fork { watch(cancel, stop, keys, until, done, why) }
+        let problem = fetch(dir, id, cancel.token())
+        done.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move watcher)
+        problem
+    }
+    match why.load(std.sync.Ordering.Acquire) {
+        1 => .Skipped
+        2 => .TimedOut
+        _ => if problem.is_empty() { .Done } else { .Failed }
+    }
+}

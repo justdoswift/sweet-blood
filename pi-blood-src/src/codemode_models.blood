@@ -1,0 +1,297 @@
+/// The `models` global of codemode scripts: the catalog, and calls to classifier and image models. A script names a
+/// model by provider and id only, so that nothing it writes can redirect a credential.
+namespace pi.codemode_models
+
+pub const NAMES: str = "models.getModelsOfType models.getAvailableOfType models.getModelOfType models.classify models.generateImages";
+const CONTEXT_SHAPE: str = r#"{ state: { ... }, images?: [{ type: "image", data: <base64>, mimeType }], questions: { <id>: { type: "choice", instructions, criteria: { <label>: <meaning> } } | { type: "score", instructions, criteria: [<lowest level>, ..., <highest level>] } | { type: "bool", instructions, criteria: { true: <meaning>, false: <meaning> } } } }"#;
+
+/// One call that ran, for the nested call list and the session's cost.
+pub struct Ran {
+    name: str,
+    provider: str,
+    model: str,
+    status: str,
+    error: str = "",
+    ms: u64 = 0,
+    /// The usage as upstream's JSON, "" when the service reported none.
+    usage_json: str = "",
+    usage: pi.message.Usage = pi.message.Usage {},
+    images: u64 = 0,
+}
+
+pub struct Done { value: str, ran: Option<Ran> = .None }
+
+/// A model call that passed its checks and waits for the network, or the outcome it has without it. `own` is the
+/// request for a call an extension implements.
+pub struct Checked { name: str, model: pi.model.Model, ready: Result<pi.classify.Ready, pi.classify.Outcome>, own: str = "" }
+
+fn registry(dir: str, registered: Vec<(str, str)>) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.load(dir)
+    for (name, config) in registered { pi.model.add_provider(mut r, name, std.json.Value.parse(config) ?? continue) }
+    r
+}
+
+fn q(s: str) -> str { pi.tool.quoted(s) }
+
+fn arg(args: std.json.Value, i: u64) -> std.json.Value {
+    let found = args.at_view(i) ?? return std.json.Value.Null
+    found.to_owned()
+}
+
+fn is_object(v: std.json.Value) -> bool { v.encode().starts_with("{") }
+fn is_list(v: std.json.Value) -> bool { v.encode().starts_with("[") }
+fn is_string(v: std.json.Value) -> bool { v.as_str().is_some() }
+
+fn text_of(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    let found = v.get_view(key) ?? return std.json.Value.Null
+    found.to_owned()
+}
+
+fn described_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .None { "undefined" } else { describe(member(v, key)) }
+}
+
+fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if Option.Some(v.clone()) is .Some(.Object { keys, .. }) { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// A script value in an error message.
+fn describe(v: std.json.Value) -> str {
+    let code = v.encode()
+    if code == "null" { return "null" }
+    if is_list(v) { return if v.len() == 0 { "an empty array" } else { "an array" } }
+    if is_object(v) {
+        let keys = keys_of(v)
+        if keys.len() == 0 { return "{}" }
+        let first: Vec<str> = []
+        for k in keys { if first.len() < 6 { first.push(k.clone()) } }
+        return "{ ${std.text.join(first, ", ")}${if keys.len() > 6 { ", ..." } else { "" }} }"
+    }
+    if is_string(v) { return "a string" }
+    if code == "true" || code == "false" { return "a boolean" }
+    "a number"
+}
+
+fn article(word: str) -> str { "${if "aeiou".contains(word[0..1]) { "an" } else { "a" }} $word" }
+
+fn kind_of(v: std.json.Value) -> Result<str, str> {
+    let kind = text_of(v)
+    if kind != "chat" && kind != "image" && kind != "classifier" {
+        return .Err("Unknown model type ${v.encode()}. Use \"chat\", \"image\", or \"classifier\".")
+    }
+    .Ok(kind)
+}
+
+fn provider_of(v: std.json.Value) -> Result<str, str> {
+    if v.encode() == "null" { return .Ok("") }
+    let name = v.as_str() ?? return .Err("provider must be a string")
+    .Ok(name.clone())
+}
+
+// ---- the catalog ----
+
+fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if kind != "chat" { return pi.classify.listed(r, kind, provider) }
+    let out: Vec<pi.model.Model> = []
+    for m in r.all() { if provider.is_empty() || m.provider == provider { out.push(m.clone()) } }
+    out
+}
+
+fn available(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<pi.model.Model> = []
+    // One lookup per provider: a key may come from a command.
+    let keys: Map<str, str> = Map.new<str, str>()
+    for m in listed(r, kind, provider) {
+        let own = m.clone()
+        let at = "${own.provider}\n${own.key}"
+        if keys.get_view(at) is .None { keys.insert(at.clone(), r.key(own)) }
+        let key = keys.get(at) ?? ""
+        if key.is_empty() || (own.api == "openai-decisions" && pi.responses.signed_in(own, key)) { continue }
+        out.push(move own)
+    }
+    out
+}
+
+/// A catalog entry for scripts, without headers or keys.
+fn info(kind: str, m: pi.model.Model) -> str {
+    let input = if m.has("i") { r#"["text","image"]"# } else { r#"["text"]"# }
+    let window = if m.context > 0 { ",\"contextWindow\":${m.context}" } else { "" }
+    let made = if kind == "image" { pi.tool.raw_at(std.json.Value.parse(m.compat) ?? std.json.Value.Null, "output") } else { "" }
+    let output = if made.is_empty() { "" } else { ",\"output\":$made" }
+    "{\"type\":${q(kind)},\"provider\":${q(m.provider)},\"id\":${q(m.id)},\"name\":${q(m.name)},\"api\":${q(m.api)},\"baseUrl\":${q(m.base)},\"input\":$input$output$window}"
+}
+
+fn infos(kind: str, list: Vec<pi.model.Model>) -> str {
+    let out: Vec<str> = []
+    for m in list { out.push(info(kind, m)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn find(r: pi.model.Registry, kind: str, provider: str, id: str) -> Option<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    for m in listed(r, kind, provider) { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+// ---- checks ----
+
+fn classifier_problem(context: std.json.Value) -> str {
+    if !is_object(context) { return "expects a context object as its second argument, got ${describe(context)}" }
+    let state = member(context, "state")
+    if !is_object(state) { return "context.state must be an object, got ${described_at(context, "state")}" }
+    if context.get_view("images") is .Some(_) {
+        let images = member(context, "images")
+        if !is_list(images) { return "context.images must be an array, got ${describe(images)}" }
+        for i in 0..images.len() {
+            let image = arg(images, i)
+            if pi.tool.text_at(image, "type") != "image" || !is_string(member(image, "data")) || !is_string(member(image, "mimeType")) {
+                return "context.images[$i] must be an image block, got ${describe(image)}"
+            }
+        }
+    }
+    let questions = member(context, "questions")
+    let ids = keys_of(questions)
+    if ids.len() == 0 { return "context.questions must map question IDs to questions, got ${described_at(context, "questions")}" }
+    for id in ids {
+        let at = "context.questions.$id"
+        let question = member(questions, id)
+        if !is_object(question) { return "$at must be a question object, got ${describe(question)}" }
+        if !is_string(member(question, "instructions")) { return "$at.instructions must be a string" }
+        let kind = pi.tool.text_at(question, "type")
+        let criteria = member(question, "criteria")
+        if kind == "choice" {
+            let labels = keys_of(criteria)
+            if labels.len() == 0 || !labels.all({ l => is_string(member(criteria, l)) }) { return "$at is a \"choice\" question, so criteria must map each label to its meaning" }
+        } else if kind == "score" {
+            let good = is_list(criteria) && criteria.len() > 0
+            if good { for i in 0..criteria.len() { if !is_string(arg(criteria, i)) { good = false } } }
+            if !good { return "$at is a \"score\" question, so criteria must list the levels as strings, lowest first" }
+        } else if kind == "bool" {
+            if !is_string(member(criteria, "true")) || !is_string(member(criteria, "false")) { return "$at is a \"bool\" question, so criteria must be { true: string, false: string }" }
+        } else {
+            return "$at.type must be \"choice\", \"score\", or \"bool\", got ${member(question, "type").encode()}"
+        }
+    }
+    ""
+}
+
+fn images_problem(context: std.json.Value) -> str {
+    if !is_object(context) { return "expects a context object as its second argument, got ${describe(context)}" }
+    let input = member(context, "input")
+    if !is_list(input) || input.len() == 0 { return "context.input must be a non-empty array of blocks, got ${described_at(context, "input")}" }
+    for i in 0..input.len() {
+        let block = arg(input, i)
+        let kind = pi.tool.text_at(block, "type")
+        if kind == "text" && is_string(member(block, "text")) { continue }
+        if kind == "image" && is_string(member(block, "data")) && is_string(member(block, "mimeType")) { continue }
+        return "context.input[$i] must be a text or image block, got ${describe(block)}"
+    }
+    ""
+}
+
+fn images_options(options: std.json.Value, docs: str) -> Result<pi.classify.Options, str> {
+    let out = pi.classify.Options {}
+    if options.encode() == "null" { return .Ok(out) }
+    let expected = "Expected options: { aspectRatio?, size? }. See \"Generate images\" in $docs."
+    if !is_object(options) { return .Err("models.generateImages() expects an options object as its third argument, got ${describe(options)}. $expected") }
+    for key in keys_of(options) {
+        if key != "aspectRatio" && key != "size" { return .Err("models.generateImages() does not accept options.$key. $expected") }
+        let value = member(options, key)
+        let text = text_of(value).trim()
+        if text.is_empty() { return .Err("models.generateImages() options.$key must be a non-empty string, got ${describe(value)}. $expected") }
+        if key == "size" { out.size = text.clone() } else { out.aspect_ratio = text.clone() }
+    }
+    .Ok(out)
+}
+
+// ---- calls ----
+
+/// Checks a `models.classify` or `models.generateImages` call. `.Err` rejects the script's promise.
+pub fn check(dir: str, session: str, name: str, code: str, stop: std.tasks.CancelSource, labels: Vec<(str, str)>, registered: Vec<(str, str)> = []) -> Result<Checked, str> needs { pi.World, std.tasks.Tasks } {
+    let args = std.json.Value.parse(code) ?? std.json.Value.Null
+    let kind = if name == "models.classify" { "classifier" } else { "image" }
+    let docs = "$dir/docs/README.md"
+    let hint = "List the $kind models you can use with models.getAvailableOfType(\"$kind\")."
+    let given = arg(args, 0)
+    let provider = member(given, "provider")
+    let id = member(given, "id")
+    if !is_string(provider) || !is_string(id) {
+        let missing = if given.encode() == "null" { " models.getModelOfType() returns undefined for an unknown provider or id." } else { "" }
+        return .Err("$name() expects ${article(kind)} model as its first argument, got ${describe(given)}.$missing $hint")
+    }
+    let r = registry(dir, registered)
+    let reference = "${text_of(provider)}/${text_of(id)}"
+    let .Some(found) = find(r, kind, text_of(provider), text_of(id)) else {
+        for other in ["chat", "image", "classifier"] {
+            if other != kind && find(r, other, text_of(provider), text_of(id)).is_some() { return .Err("\"$reference\" is ${article(other)} model, not ${article(kind)} model. $hint") }
+        }
+        return .Err("Unknown $kind model \"$reference\". $hint")
+    }
+    let m = found.clone()
+    let context = arg(args, 1)
+    let problem = if kind == "classifier" { classifier_problem(context) } else { images_problem(context) }
+    if !problem.is_empty() {
+        let shape = if kind == "classifier" { "$CONTEXT_SHAPE. See \"Classify\" in $docs." } else { "{ input: [{ type: \"text\", text: <prompt> }, ...optional { type: \"image\", data: <base64>, mimeType } references] }. See \"Generate images\" in $docs." }
+        return .Err("$name() $problem. Expected context: $shape")
+    }
+    let o = if kind == "image" { images_options(arg(args, 2), docs)? } else { pi.classify.Options {} }
+    o.session_id = session.clone()
+    o.label_tokens = labels.clone()
+    if pi.ext_providers.implements(registered, m.provider, kind, m.api) {
+        let out = pi.classify.Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() }
+        let key = r.key(m)
+        if key.is_empty() {
+            out.stop = pi.message.Stop.Error
+            out.error = "Provider ${m.provider} is not configured"
+            return .Ok(Checked { name: name.clone(), model: m, ready: .Err(out) })
+        }
+        let headers: Vec<str> = []
+        for (header, value) in pi.model.headers_of(m, key) { headers.push("${q(header)}:${q(value)}") }
+        let own = "{\"op\":${q(if kind == "image" { "images" } else { "classify" })},\"model\":${info(kind, m)},\"context\":${context.encode()},\"options\":{\"apiKey\":${q(key)},\"headers\":{${std.text.join(headers, ",")}}}}"
+        return .Ok(Checked { name: name.clone(), model: m, ready: .Err(out), own })
+    }
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let ready = pi.classify.prepare(r, m, kind == "image", context, o, io)
+    io.close()
+    .Ok(Checked { name: name.clone(), model: m, ready })
+}
+
+/// The network part of a call, and how long it took; safe in a fork.
+pub fn Checked.run(c: Checked, stop: std.tasks.CancelSource) -> (pi.classify.Outcome, u64) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let out = match c.ready { .Ok(ready) => ready.run_apart(stop), .Err(known) => known.clone() }
+    (out, (std.sys.Clock.now() - began) / 1000000)
+}
+
+pub fn Checked.done(c: Checked, out: pi.classify.Outcome, ms: u64) -> Done {
+    let status = if out.stop == pi.message.Stop.Stop { "ok" } else if out.stop == pi.message.Stop.Aborted { "cancelled" } else { "error" }
+    let ran = Ran { name: c.name.clone(), provider: c.model.provider.clone(), model: c.model.id.clone(), status, error: out.error.clone(), ms }
+    if out.usage is .Some(u) {
+        ran.usage = u
+        ran.usage_json = pi.classify.usage_json(u, out.image_output)
+    }
+    for block in out.output { if block is .Image { .. } { ran.images += 1 } }
+    Done { value: if c.name == "models.classify" { out.classification() } else { out.images() }, ran: .Some(ran) }
+}
+
+/// Answers a question about the catalog. `.Err` rejects the script's promise.
+pub fn call(dir: str, name: str, args: str, registered: Vec<(str, str)> = []) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(args) ?? std.json.Value.Null
+    let kind = kind_of(arg(v, 0))?
+    let r = registry(dir, registered)
+    if name == "models.getModelOfType" {
+        let provider = arg(v, 1)
+        let id = arg(v, 2)
+        if !is_string(provider) || !is_string(id) {
+            return .Err("models.getModelOfType(type, provider, id) expects three strings, got (${describe(arg(v, 0))}, ${describe(provider)}, ${describe(id)}). The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"typesafe\", \"jev-latest\").")
+        }
+        let .Some(m) = find(r, kind, text_of(provider), text_of(id)) else { return .Ok(Done { value: "" }) }
+        return .Ok(Done { value: info(kind, m) })
+    }
+    let provider = provider_of(arg(v, 1))?
+    if name == "models.getAvailableOfType" { return .Ok(Done { value: infos(kind, available(r, kind, provider)) }) }
+    .Ok(Done { value: infos(kind, listed(r, kind, provider)) })
+}

@@ -1,0 +1,4 @@
+build/
+pi-blood/
+.DS_Store
+*.orig

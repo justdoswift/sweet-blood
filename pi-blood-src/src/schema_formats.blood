@@ -1,0 +1,197 @@
+namespace pi.schema
+
+// The `format` checks, from TypeBox 1.3.27 (MIT) as upstream's pi-schema adapts them. An unknown name passes.
+// ponytail: host names skip IDNA's bidi, joiner and script rules; add them when a tool schema needs them.
+
+const EMAIL: str = r#"(?i)^(?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[^"\\]|\\[\x20-\x7e])*")@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[(?:IPv6:[a-f0-9:]+|(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})\])$"#;
+const IDN_EMAIL: str = r#"(?i)^(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~\x{80}-\x{10FFFF}-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~\x{80}-\x{10FFFF}-]+)*|"(?:[^"\\]|\\.)*")@[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,62})(?<!-)(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,62})(?<!-))*$"#;
+const DURATION: str = r#"^P((\d+Y(\d+M(\d+D)?)?|\d+M(\d+D)?|\d+D)(T(\d+H(\d+M(\d+S)?)?|\d+M(\d+S)?|\d+S))?|T(\d+H(\d+M(\d+S)?)?|\d+M(\d+S)?|\d+S)|\d+W)$"#;
+const IPV4: str = r#"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$"#;
+const UUID: str = r#"(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"#;
+const JSON_POINTER: str = r#"^(?:/(?:[^~/]|~0|~1)*)*$"#;
+const POINTER_FRAGMENT: str = r#"(?i)^#(?:/(?:[a-z0-9_\-.!$&'()*+,;:=@]|%[0-9a-f]{2}|~0|~1)*)*$"#;
+const RELATIVE_POINTER: str = r#"^(?:0|[1-9][0-9]*)(?:#|(?:/(?:[^~/]|~0|~1)*)*)$"#;
+const TEMPLATE: str = r#"(?i)^(?:(?:[^\x00-\x20"<>%\\^`{|}\x7f]|%[0-9a-f]{2})|\{[+#./;?&=,!@|]?(?:[a-z0-9_]|%[0-9a-f]{2})+(?:\.(?:[a-z0-9_]|%[0-9a-f]{2})+)*(?::[1-9]\d{0,3}|\*)?(?:,(?:[a-z0-9_]|%[0-9a-f]{2})+(?:\.(?:[a-z0-9_]|%[0-9a-f]{2})+)*(?::[1-9]\d{0,3}|\*)?)*\})*$"#;
+
+fn matches(pattern: str, s: str) -> bool { found(pattern, s) ?? false }
+
+/// Whether `s` has the format `name`.
+pub fn format(name: str, s: str) -> bool {
+    if name == "date" { return date(s) }
+    if name == "time" { return time(s) }
+    if name == "date-time" {
+        let parts = std.text.replace(s, "t", "T").split("T")
+        return parts.len() == 2 && date(parts[0]) && time(parts[1])
+    }
+    if name == "duration" { return matches(DURATION, s) }
+    if name == "email" { return matches(EMAIL, s) }
+    if name == "idn-email" { return matches(IDN_EMAIL, s) }
+    if name == "hostname" { return hostname(s) }
+    if name == "idn-hostname" { return idn_hostname(s) }
+    if name == "ipv4" { return matches(IPV4, s) }
+    if name == "ipv6" { return ipv6(s) }
+    if name == "uri" { return uri(s, false, false) }
+    if name == "uri-reference" { return uri(s, true, false) }
+    if name == "iri" { return uri(s, false, true) }
+    if name == "iri-reference" { return uri(s, true, true) }
+    if name == "url" { return url(s) }
+    if name == "uuid" { return matches(UUID, s) }
+    if name == "regex" { return found(s, "") is .Some(_) }
+    if name == "json-pointer" { return matches(JSON_POINTER, s) }
+    if name == "json-pointer-uri-fragment" { return matches(POINTER_FRAGMENT, s) }
+    if name == "relative-json-pointer" { return matches(RELATIVE_POINTER, s) }
+    if name == "uri-template" { return matches(TEMPLATE, s) }
+    true
+}
+
+/// The number that `digits` ASCII digits at `at` spell, or none.
+fn digits_at(s: str, at: u64, digits: u64) -> Option<u64> {
+    if at + digits > s.len() { return .None }
+    let n: u64 = 0
+    for i in at..at + digits {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+fn date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let year = digits_at(s, 0, 4) ?? return false
+    let month = digits_at(s, 5, 2) ?? return false
+    let day = digits_at(s, 8, 2) ?? return false
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u64 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    day <= days
+}
+
+/// RFC 3339 `full-time`: the time zone is required, and a leap second must be 23:59:60 in UTC.
+fn time(s: str) -> bool {
+    if s.len() < 9 || s.byte(2) != ':' || s.byte(5) != ':' { return false }
+    let hour = digits_at(s, 0, 2) ?? return false
+    let minute = digits_at(s, 3, 2) ?? return false
+    let second = digits_at(s, 6, 2) ?? return false
+    let i: u64 = 8
+    if s.byte(i) == '.' {
+        i += 1
+        let from = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == from { return false }
+    }
+    let zone = s[i..].clone()
+    let east: i64 = 0
+    if zone != "Z" && zone != "z" {
+        if zone.len() != 6 || zone.byte(3) != ':' || (zone.byte(0) != '+' && zone.byte(0) != '-') { return false }
+        let h = digits_at(zone, 1, 2) ?? return false
+        let m = digits_at(zone, 4, 2) ?? return false
+        if h > 23 || m > 59 { return false }
+        east = (h * 60 + m).to_i64()
+        if zone.byte(0) == '-' { east = -east }
+    }
+    if hour > 23 || minute > 59 || second > 60 { return false }
+    if second < 60 { return true }
+    let utc = (hour * 60 + minute).to_i64() - east
+    ((utc % 1440) + 1440) % 1440 == 1439
+}
+
+fn ipv6(s: str) -> bool {
+    let text: str = s.clone()
+    // An IPv4 tail counts as two groups.
+    if (try text.rfind(":")) is .Ok(at) && text[at + 1..].contains(".") {
+        if !matches(IPV4, text[at + 1..]) { return false }
+        text = "${text[0..at + 1]}0:0"
+    }
+    let halves = text.split("::")
+    if halves.len() > 2 { return false }
+    let groups: u64 = 0
+    for half in halves {
+        if half.is_empty() { continue }
+        for g in half.split(":") {
+            if g.len() < 1 || g.len() > 4 { return false }
+            for i in 0..g.len() { if hex(g.byte(i)) > 15 { return false } }
+            groups += 1
+        }
+    }
+    if halves.len() == 2 { groups <= 7 } else { groups == 8 }
+}
+
+fn label(l: str, unicode: bool) -> bool {
+    if l.is_empty() || code_points(l) > 63 || l.starts_with("-") || l.ends_with("-") { return false }
+    let ace = l.len() >= 4 && std.text.lower(l[0..4]) == "xn--"
+    if ace { return l.len() > 4 && matches("^[A-Za-z0-9-]+$$", l) }
+    if l.len() >= 4 && l[2..].starts_with("--") { return false }
+    if unicode { matches(r#"^[\p{L}\p{Nd}][\p{L}\p{Nd}\p{M}\-]*$"#, l) } else { matches("^[A-Za-z0-9-]+$$", l) }
+}
+
+fn hostname(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 || s.ends_with(".") { return false }
+    s.split(".").find_index({ l => !label(l, false) }) is .None
+}
+
+fn idn_hostname(s: str) -> bool {
+    if s.is_empty() || s.contains(" ") { return false }
+    let dotted = std.text.replace(std.text.replace(std.text.replace(s, "\u{3002}", "."), "\u{ff0e}", "."), "\u{ff61}", ".")
+    code_points(dotted) <= 253 && dotted.split(".").find_index({ l => !label(l, true) }) is .None
+}
+
+/// RFC 3986 and 3987 by their parts. `relative` allows a reference without a scheme.
+fn uri(s: str, relative: bool, international: bool) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 0x20 || c == 0x7f || c == '\\' { return false }
+        if c >= 0x80 && !international { return false }
+        if c == '<' || c == '>' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' || c == '"' {
+            if !international || !relative { return false }
+        }
+        if c == '%' && !(i + 2 < s.len() && hex(s.byte(i + 1)) < 16 && hex(s.byte(i + 2)) < 16) { return false }
+    }
+    let scheme = scheme_of(s)
+    if scheme.is_empty() {
+        // A first segment with `//` after letters is a scheme that lost its colon.
+        return relative && !matches(r#"^[a-zA-Z][a-zA-Z0-9+.\-]*//"#, s)
+    }
+    let rest = s[scheme.len() + 1..].clone()
+    if international { return url(s) }
+    if !rest.starts_with("//") { return !rest.contains("[") && !rest.contains("]") }
+    let end: u64 = rest.len()
+    for i in 2..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    let after = rest[end..].clone()
+    !after.contains("[") && !after.contains("]") && authority(rest[2..end], false)
+}
+
+fn authority(a: str, needs_host: bool) -> bool {
+    let host: str = if (try a.rfind("@")) is .Ok(at) { a[at + 1..].clone() } else { a.clone() }
+    let port = ""
+    if host.starts_with("[") {
+        let close = host.find("]") ?? return false
+        let inside = host[1..close].clone()
+        let tail = host[close + 1..].clone()
+        if !(tail.is_empty() || tail.starts_with(":")) { return false }
+        if !tail.is_empty() { port = tail[1..].clone() }
+        if !ipv6(inside) && !matches(r#"(?i)^v[0-9a-f]+\.[-a-z0-9._~!$&'()*+,;=:]+$"#, inside) { return false }
+        host = "ip"
+    } else if (try host.rfind(":")) is .Ok(colon) {
+        port = host[colon + 1..].clone()
+        host = host[0..colon].clone()
+    }
+    if !(port.is_empty() || all_digits(port)) { return false }
+    if needs_host && (host.is_empty() || (!port.is_empty() && (port.len() > 5 || (digits_at(port, 0, port.len()) ?? 0) > 65535))) { return false }
+    !host.contains("[") && !host.contains("]") && !host.contains(":")
+}
+
+/// What a WHATWG URL parser accepts.
+fn url(s: str) -> bool {
+    let t = s.trim()
+    let scheme = std.text.lower(scheme_of(t))
+    if scheme.is_empty() { return false }
+    if !(scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp") { return true }
+    let rest = t[scheme.len() + 1..].clone()
+    let from: u64 = 0
+    while from < rest.len() && (rest.byte(from) == '/' || rest.byte(from) == '\\') { from += 1 }
+    let end = rest.len()
+    for i in from..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' || rest.byte(i) == '\\' { end = i; break } }
+    let a = rest[from..end].clone()
+    !a.contains(" ") && authority(a, true)
+}

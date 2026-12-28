@@ -1,0 +1,771 @@
+/// Amazon Bedrock's ConverseStream, upstream's `bedrock-converse-stream`.
+namespace pi.bedrock
+
+pub const API: str = "bedrock-converse-stream";
+pub const PROVIDER: str = "amazon-bedrock";
+
+const EMPTY: str = "<empty>";
+const NO_IMAGE: str = "(image omitted: model does not support images)";
+const NO_TOOL_IMAGE: str = "(tool image omitted: model does not support images)";
+const ERROR_IMAGE: str = "(image attached after the tool results)";
+const REDACTED_TEXT: str = "[Reasoning redacted]";
+const BINDING_BETA: str = "thinking-binding-controls-2026-08-01";
+const RETENTION_DOCS: str = "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
+
+fn q(s: str) -> str { pi.tool.quoted(s) }
+
+fn array(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+/// What decides where a request goes and how it signs in.
+pub struct Config {
+    /// "" when only the profile's own region can say.
+    area: str,
+    /// The model's address when it is used as given, else "" and the region names the host.
+    endpoint: str,
+    profile: str,
+    /// A Bedrock API key; "" signs with AWS keys.
+    bearer: str,
+    keys: Option<pi.sigv4.Credentials> = .None,
+}
+
+/// The region of a standard `bedrock-runtime` address, or "".
+fn endpoint_region(base: str) -> str {
+    let at = base.find("://") ?? return ""
+    let rest = base[at + 3..].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host = std.text.lower(rest[0..end])
+    host = host[0..host.find(":") ?? host.len()].clone()
+    let tail = if host.ends_with(".amazonaws.com.cn") { ".amazonaws.com.cn" } else if host.ends_with(".amazonaws.com") { ".amazonaws.com" } else { return "" }
+    let head = host[0..host.len() - tail.len()].clone()
+    for prefix in ["bedrock-runtime-fips.", "bedrock-runtime."] {
+        if head.starts_with(prefix) {
+            let area = head[prefix.len()..].clone()
+            return if area.is_empty() || area.contains(".") { "" } else { area }
+        }
+    }
+    ""
+}
+
+/// The region an inference profile ARN names, or "".
+fn arn_region(id: str) -> str {
+    let parts: Vec<str> = []
+    for p in id.split(":") { parts.push(p.clone()) }
+    if parts.len() < 5 || parts[0] != "arn" || !(parts[1] == "aws" || parts[1].starts_with("aws-")) || parts[2] != "bedrock" { return "" }
+    parts[3].clone()
+}
+
+fn configured_region(asked: str, scoped: Vec<(str, str)>) -> str needs { std.sys.Env } {
+    if !asked.is_empty() { return asked.clone() }
+    let r = pi.aws.env(scoped, "AWS_REGION")
+    if r.is_empty() { pi.aws.env(scoped, "AWS_DEFAULT_REGION") } else { r }
+}
+
+/// `key` is the stored or given API key, `scoped` the variables stored with it.
+pub fn config(m: pi.model.Model, q_: pi.provider.Ask, key: str, scoped: Vec<(str, str)>) -> Config needs { std.sys.Env } {
+    let chosen = q_.profile.clone()
+    if chosen.is_empty() { for (n, v) in scoped { if n == "AWS_PROFILE" { chosen = v.clone() } } }
+    let ambient_profile = std.sys.Env.var("AWS_PROFILE") ?? ""
+    let configured = configured_region(q_.aws_region, scoped)
+    let standard = endpoint_region(m.base)
+    // A built-in address is only a default: a configured area or profile overrides it, a custom one stays.
+    let explicit = standard.is_empty() || (configured.is_empty() && ambient_profile.is_empty())
+    let area = arn_region(m.id)
+    if area.is_empty() { area = configured }
+    if area.is_empty() && !standard.is_empty() && explicit { area = standard }
+    if area.is_empty() && ambient_profile.is_empty() { area = "us-east-1" }
+    let skip = pi.aws.env(scoped, "AWS_BEDROCK_SKIP_AUTH") == "1"
+    let bearer = if key == pi.aws.AMBIENT { "" } else { key.clone() }
+    if bearer.is_empty() { bearer = pi.aws.env(scoped, "AWS_BEARER_TOKEN_BEDROCK") }
+    let out = Config { area, endpoint: if explicit { m.base.clone() } else { "" }, profile: if chosen.is_empty() { ambient_profile } else { chosen.clone() }, bearer: if skip { "" } else { bearer } }
+    if skip { out.keys = .Some(pi.sigv4.Credentials { access_key: "dummy-access-key", secret_key: "dummy-secret-key" }) }
+    else if chosen.is_empty() { out.keys = pi.aws.static_keys(scoped) }
+    out
+}
+
+/// The id and, for profiles whose ARN does not say what they are, the name: as written and with separators as `-`.
+fn candidates(m: pi.model.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in [m.id.clone(), m.name.clone()] {
+        let low = std.text.lower(value)
+        let dashed = std.bytes.Bytes.new()
+        let gap = false
+        for i in 0..low.len() {
+            let c = low.byte(i)
+            if c == ' ' || c == '\t' || c == '_' || c == '.' || c == ':' {
+                if !gap { dashed.push_byte('-') }
+                gap = true
+            } else { dashed.push_byte(c); gap = false }
+        }
+        out.push(low)
+        out.push(dashed.to_str() ?? "")
+    }
+    out
+}
+
+fn named(m: pi.model.Model, any: str) -> bool {
+    let all = candidates(m)
+    any.split(" ").any({ part => all.any({ c => c.contains(part) }) })
+}
+
+pub fn is_claude(m: pi.model.Model) -> bool {
+    let id = std.text.lower(m.id)
+    let name = std.text.lower(m.name)
+    id.contains("anthropic.claude") || id.contains("anthropic/claude") || name.contains("anthropic/claude") || name.contains("claude")
+}
+
+fn adaptive(m: pi.model.Model) -> bool { named(m, "opus-4-6 opus-4-7 opus-4-8 opus-5 sonnet-4-6 sonnet-5 haiku-5 fable-5") }
+
+/// Models with a native `xhigh` effort, which also take `thinking.block_binding`.
+fn newest(m: pi.model.Model) -> bool { named(m, "opus-4-7 opus-4-8 opus-5 sonnet-5 haiku-5 fable-5") }
+
+fn caches(m: pi.model.Model, scoped: Vec<(str, str)>) -> bool needs { std.sys.Env } {
+    // An application inference profile's ARN does not name the model.
+    if !named(m, "claude") { return pi.aws.env(scoped, "AWS_BEDROCK_FORCE_CACHE") == "1" }
+    named(m, "fable-5 opus-5 sonnet-5 haiku-5 -4- claude-3-7-sonnet claude-3-5-haiku")
+}
+
+fn cache_point(retention: str) -> str { "{\"cachePoint\":{\"type\":\"default\"${if retention == "long" { ",\"ttl\":\"1h\"" } else { "" }}}}" }
+
+/// `value` without the empty property names Bedrock rejects.
+fn document(value: std.json.Value) -> str {
+    if value is .Object { keys, values } {
+        let out: Vec<str> = []
+        for i in 0..values.len() { if !keys[i].is_empty() { out.push("${q(keys[i])}:${document(values[i])}") } }
+        return "{${std.text.join(out, ",")}}"
+    }
+    if value.is_array() {
+        let out: Vec<str> = []
+        for i in 0..value.len() { if value.at_view(i) is .Some(x) { out.push(document(x.to_owned())) } }
+        return array(out)
+    }
+    value.encode()
+}
+
+fn text_block(text: str) -> str { "{\"text\":${q(text)}}" }
+
+fn image_block(i: pi.tool.Image) -> Result<str, str> {
+    let format = if i.mime == "image/jpeg" || i.mime == "image/jpg" { "jpeg" }
+        else if i.mime == "image/png" { "png" }
+        else if i.mime == "image/gif" { "gif" }
+        else if i.mime == "image/webp" { "webp" }
+        else { return .Err("Unknown image type: ${i.mime}") }
+    .Ok("{\"image\":{\"source\":{\"bytes\":${q(i.data)}},\"format\":\"$format\"}}")
+}
+
+/// Images a model cannot see are named once where they stood.
+fn placed(mut out: Vec<str>, images: u64, note: str) {
+    if images > 0 && !(out.len() > 0 && out[out.len() - 1] == text_block(note)) { out.push(text_block(note)) }
+}
+
+fn call_id(id: str) -> str {
+    let safe = pi.openai.safe_id(id)
+    safe[0..std.num.min<u64>(safe.len(), 64)].clone()
+}
+
+fn reasoning(body: str) -> str { "{\"reasoningContent\":{$body}}" }
+
+fn assistant(m: pi.model.Model, reply: pi.message.Reply, mut renames: Vec<(str, str)>) -> Vec<str> {
+    let own = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
+    let replay = pi.anthropic.quirk(m, "supportsReasoningReplay", true)
+    let out: Vec<str> = []
+    for b in reply.blocks {
+        match b {
+            .Text { text } => { if !text.trim().is_empty() { out.push(text_block(text)) } }
+            .Thinking { text, signature } => {
+                if !own || !replay { continue }
+                if signature.starts_with(pi.message.REDACTED) {
+                    let data = signature[pi.message.REDACTED.len()..].clone()
+                    // A hand-edited session can hold something else; drop the block rather than fail the request.
+                    if !data.is_empty() && (try std.enc.base64_decode_vec(data, std.enc.Base64.Standard)) is .Ok(_) { out.push(reasoning("\"redactedContent\":${q(data)}")) }
+                    continue
+                }
+                if text.trim().is_empty() { continue }
+                // Only Claude takes a signature back, and rejects reasoning without one.
+                if !is_claude(m) { out.push(reasoning("\"reasoningText\":{\"text\":${q(text)}}")) }
+                else if signature.trim().is_empty() { out.push(text_block(text)) }
+                else { out.push(reasoning("\"reasoningText\":{\"text\":${q(text)},\"signature\":${q(signature)}}")) }
+            }
+            .Call { id, name, args } => {
+                let sent = if own { id.clone() } else { call_id(id) }
+                if sent != id { renames.push((id.clone(), sent.clone())) }
+                let input = std.json.Value.parse(pi.json_repair.tool_arguments(args).0) ?? std.json.Value.Null
+                out.push("{\"toolUse\":{\"toolUseId\":${q(sent)},\"name\":${q(name)},\"input\":${if input.is_object() { document(input) } else { "{}" }}}}")
+            }
+        }
+    }
+    out
+}
+
+struct Turn { role: str, blocks: Vec<str> }
+
+fn convert(m: pi.model.Model, messages: Vec<pi.message.Message>) -> Result<Vec<Turn>, str> {
+    let out: Vec<Turn> = []
+    let renames: Vec<(str, str)> = []
+    let results: Vec<str> = []
+    // Claude rejects error results with anything but text, so their images follow all results of the turn.
+    let late: Vec<str> = []
+    let sees = m.has("i")
+    for x in pi.provider.repair(messages) {
+        if !(x is .Result { .. }) && results.len() > 0 {
+            results.append_cloned(late)
+            out.push(Turn { role: "user", blocks: results.clone() })
+            results.clear()
+            late.clear()
+        }
+        match x {
+            .User { text, images, .. } => {
+                let blocks: Vec<str> = []
+                if !text.trim().is_empty() { blocks.push(text_block(text)) }
+                if sees { for i in images { match image_block(i) { .Ok(b) => blocks.push(b.clone()), .Err(why) => return .Err(why.clone()) } } }
+                else { placed(mut blocks, images.len(), NO_IMAGE) }
+                if blocks.is_empty() { blocks.push(text_block(EMPTY)) }
+                out.push(Turn { role: "user", blocks })
+            }
+            .Assistant { reply } => {
+                let blocks = assistant(m, reply, mut renames)
+                if !blocks.is_empty() { out.push(Turn { role: "assistant", blocks }) }
+            }
+            .Result { call, tool, text, images, failed, .. } => {
+                let id = call.clone()
+                for (old, new) in renames { if old == call { id = new.clone() } }
+                let content: Vec<str> = []
+                if !text.trim().is_empty() { content.push(text_block(text)) }
+                if !sees { placed(mut content, images.len(), NO_TOOL_IMAGE) }
+                else if failed && is_claude(m) && images.len() > 0 {
+                    content.push(text_block(ERROR_IMAGE))
+                    late.push(text_block("Images from the error result of tool call $id ($tool):"))
+                    for i in images { match image_block(i) { .Ok(b) => late.push(b.clone()), .Err(why) => return .Err(why.clone()) } }
+                } else {
+                    for i in images { match image_block(i) { .Ok(b) => content.push(b.clone()), .Err(why) => return .Err(why.clone()) } }
+                }
+                if content.is_empty() { content.push(text_block(EMPTY)) }
+                results.push("{\"toolResult\":{\"toolUseId\":${q(id)},\"content\":${array(content)},\"status\":\"${if failed { "error" } else { "success" }}\"}}")
+            }
+            .System { .. } => {}
+        }
+    }
+    if results.len() > 0 {
+        results.append_cloned(late)
+        out.push(Turn { role: "user", blocks: results })
+    }
+    .Ok(out)
+}
+
+/// The request's tools, and whether any of them is strict only by preference.
+fn tool_config(m: pi.model.Model, ask: pi.provider.Ask) -> Result<(str, bool), str> {
+    let choice = std.json.Value.parse(ask.tool_choice) ?? std.json.Value.Null
+    let kind = if choice.is_object() { pi.tool.text_at(choice, "type") } else { choice.as_str() ?? ask.tool_choice.clone() }
+    if kind == "none" { return .Ok(("", false)) }
+    let supports = pi.anthropic.quirk(m, "supportsStrictMode", false)
+    let preferred = false
+    let tools: Vec<str> = []
+    for d in ask.tools {
+        if d.reach != pi.tool.Reach.Direct { continue }
+        let strict: Option<str> = .None
+        if !d.sampling.is_empty() && !(ask.loose_strict && d.sampling == "prefer") {
+            let why = "Tool \"${d.name}\" requires JSON-schema constrained sampling, but "
+            if supports { strict = pi.strict.make(d.schema) }
+            if strict.is_none() && d.sampling == "require" { return .Err(if supports { "${why}its schema cannot be made strict." } else { "${why}strict tools are unsupported." }) }
+        }
+        if strict.is_some() && d.sampling == "prefer" { preferred = true }
+        let flag = if strict.is_some() { ",\"strict\":true" } else { "" }
+        tools.push("{\"toolSpec\":{\"name\":${q(d.name)},\"description\":${q(d.about)},\"inputSchema\":{\"json\":${strict ?? d.schema}}$flag}}")
+    }
+    if tools.is_empty() { return .Ok(("", false)) }
+    let picked = if kind == "auto" { ",\"toolChoice\":{\"auto\":{}}" }
+        else if kind == "any" || kind == "required" { ",\"toolChoice\":{\"any\":{}}" }
+        else if kind == "tool" { ",\"toolChoice\":{\"tool\":{\"name\":${q(pi.tool.text_at(choice, "name"))}}}" }
+        else { "" }
+    .Ok(("{\"tools\":${array(tools)}$picked}", preferred))
+}
+
+fn effort(m: pi.model.Model, level: str) -> str {
+    if level == "xhigh" && newest(m) { return "xhigh" }
+    let mapped = m.mapped(level) ?? ""
+    if !mapped.is_empty() { return mapped }
+    if level == "minimal" || level == "low" { "low" } else if level == "medium" { "medium" } else { "high" }
+}
+
+fn budget(q_: pi.provider.Ask, level: str) -> u64 {
+    let step = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+    for (name, tokens) in q_.budgets { if name == step { return tokens } }
+    if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 16384 }
+}
+
+/// The output ceiling and thinking budget of a budget-thinking Claude when the caller capped the answer: the
+/// budget is added on top of the cap, within the model's own.
+fn fitted(m: pi.model.Model, ask: pi.provider.Ask, level: str) -> (u64, u64) {
+    let want = budget(ask, level)
+    let most = std.num.min<u64>(ask.max_tokens + want, m.max_output)
+    let roomy = ask.clone()
+    roomy.max_tokens = most
+    let ceiling = pi.openai.fit_tokens(m, roomy)
+    let room = if ceiling > 1024 { ceiling - 1024 } else { 0 }
+    (ceiling, std.num.min<u64>(want, room))
+}
+
+/// `additionalModelRequestFields`, "" for none.
+fn extra_fields(m: pi.model.Model, ask: pi.provider.Ask, level: str, tokens: u64, gov: bool) -> str {
+    if !m.has("r") { return "" }
+    let gpt = named(m, "gpt-")
+    if !is_claude(m) && !gpt {
+        // Other families take a flat effort, only of the values their map lists. Off is sent too.
+        let value = m.mapped(level) ?? ""
+        return if value.is_empty() { "" } else { "{\"reasoning_effort\":${q(value)}}" }
+    }
+    if level == "off" { return "" }
+    if is_claude(m) {
+        // GovCloud rejects `display` and `block_binding`.
+        let display = if gov { "" } else { ",\"display\":\"summarized\"" }
+        if adaptive(m) {
+            let binding = !gov && newest(m)
+            let thinking = "\"thinking\":{\"type\":\"adaptive\"$display${if binding { ",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}" } else { "" }}}"
+            let beta = if binding { ",\"anthropic_beta\":[\"$BINDING_BETA\"]" } else { "" }
+            return "{$thinking,\"output_config\":{\"effort\":${q(effort(m, level))}}$beta}"
+        }
+        return "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$tokens$display},\"anthropic_beta\":[\"interleaved-thinking-2025-05-14\"]}"
+    }
+    let table = if level == "minimal" { "low" } else { level.clone() }
+    if named(m, "gpt-oss") { return "{\"reasoning_effort\":\"${if table == "xhigh" || table == "max" { "high" } else { table }}\"}" }
+    let mapped = m.mapped(level) ?? ""
+    "{\"reasoning\":{\"effort\":${q(if mapped.is_empty() { table } else { mapped })}}}"
+}
+
+struct Built { body: str, preferred_strict: bool }
+
+/// The `ConverseStreamCommand` input, `modelId` included. A `q.max_tokens` of 0 is a caller without a cap.
+fn build(m: pi.model.Model, asked: pi.provider.Ask, scoped: Vec<(str, str)>) -> Result<Built, str> needs { std.sys.Env } {
+    let laid = pi.provider.lay(asked, false, pi.transcript.Support.None)
+    let ask = laid.q.clone()
+    let retention = if !asked.cache.is_empty() { asked.cache.clone() } else if pi.aws.env(scoped, "PI_CACHE_RETENTION") == "long" { "long" } else { "short" }
+    let caching = retention != "none" && caches(m, scoped)
+    let turns = match convert(m, ask.messages) { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    let messages: Vec<str> = []
+    for i in 0..turns.len() {
+        let blocks = turns[i].blocks.clone()
+        if caching && i == turns.len() - 1 && turns[i].role == "user" { blocks.push(cache_point(retention)) }
+        messages.push("{\"role\":\"${turns[i].role}\",\"content\":${array(blocks)}}")
+    }
+    let out: Vec<str> = ["\"modelId\":${q(m.id)}", "\"messages\":${array(messages)}"]
+    if !ask.system.is_empty() {
+        let system: Vec<str> = [text_block(ask.system)]
+        if caching { system.push(cache_point(retention)) }
+        out.push("\"system\":${array(system)}")
+    }
+    // The caller has clamped the level to the model's own.
+    let level = ask.thinking.clone()
+    let most = ask.max_tokens
+    if most == 0 && is_claude(m) { most = m.max_output }
+    let tokens = budget(ask, level)
+    if level != "off" && m.has("r") && is_claude(m) && !adaptive(m) && ask.max_tokens > 0 {
+        let (a, b) = fitted(m, ask, level)
+        most = a
+        tokens = b
+    }
+    let inference: Vec<str> = []
+    if most > 0 { inference.push("\"maxTokens\":$most") }
+    if !ask.temperature.is_empty() { inference.push("\"temperature\":${ask.temperature}") }
+    out.push("\"inferenceConfig\":{${std.text.join(inference, ",")}}")
+    let (tools, preferred) = match tool_config(m, ask) { .Ok(t) => (t.0.clone(), t.1), .Err(why) => return .Err(why.clone()) }
+    if !tools.is_empty() { out.push("\"toolConfig\":$tools") }
+    let area = configured_region(asked.aws_region, scoped)
+    let id = std.text.lower(m.id)
+    let gov = std.text.lower(area).starts_with("us-gov-") || id.starts_with("us-gov.") || id.starts_with("arn:aws-us-gov:")
+    let fields = extra_fields(m, ask, level, tokens, gov)
+    if !fields.is_empty() { out.push("\"additionalModelRequestFields\":$fields") }
+    if !asked.request_metadata.is_empty() { out.push("\"requestMetadata\":${asked.request_metadata}") }
+    .Ok(Built { body: "{${std.text.join(out, ",")}}", preferred_strict: preferred })
+}
+
+/// The request as extensions see it and may rewrite it.
+pub fn body(m: pi.model.Model, q_: pi.provider.Ask) -> Result<str, str> needs { std.sys.Env } {
+    match build(m, q_, q_.env) {
+        .Ok(b) => .Ok(b.body.clone())
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+/// The address and wire body of `input`, whose `modelId` goes into the path.
+pub fn wire(endpoint: str, input: str) -> (str, str) {
+    let v = std.json.Value.parse(input) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    if v is .Object { keys, values } {
+        for i in 0..values.len() { if keys[i] != "modelId" { out.push("${q(keys[i])}:${values[i].encode()}") } }
+    }
+    let base = endpoint.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    ("$base/model/${pi.sigv4.encode(pi.tool.text_at(v, "modelId"), false)}/converse-stream", "{${std.text.join(out, ",")}}")
+}
+
+/// Header names a caller may not set: they take part in the signature or in signing in.
+pub fn reserved(name: str) -> bool {
+    let low = std.text.lower(name)
+    low.starts_with("x-amz-") || low == "authorization" || low == "host"
+}
+
+/// The headers of a request to `url`: the caller's own, then the signature over them or the bearer token.
+pub fn headers(c: Config, keys: pi.sigv4.Credentials, url: str, body: str, custom: Vec<(str, str)>, now_ms: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("content-type", "application/json")]
+    for (name, value) in custom { if !reserved(name) { pi.provider.put_header(mut out, name, value) } }
+    if !c.bearer.is_empty() {
+        out.push(("authorization", "Bearer ${c.bearer}"))
+        return out
+    }
+    let at = url.find("://") ?? return out
+    let rest = url[at + 3..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest[0..slash].clone()
+    if url.starts_with("https://") && host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/" }
+    let query = ""
+    let mark = path.find("?") ?? path.len()
+    if mark < path.len() { query = path[mark + 1..].clone(); path = path[0..mark].clone() }
+    let area = if c.area.is_empty() { endpoint_region(url) } else { c.area.clone() }
+    for h in pi.sigv4.sign(keys, area, "bedrock", pi.sigv4.date(now_ms), pi.sigv4.Request { host, path, query, headers: out.clone(), body: body.clone() }) { out.push(h.clone()) }
+    out
+}
+
+// ---- the reply ----
+
+/// A content block that is still streaming: Bedrock's number for it, its place, and its encrypted reasoning.
+struct Open { slot: u64, at: u64, redacted: Vec<u8> = [] }
+
+/// What one response holds beside the reply.
+pub struct Events {
+    open: Vec<Open> = [],
+    /// Why the stream failed, "" while it has not.
+    failed: str = "",
+    /// The exception's name when the failure is one the diagnostics may name.
+    code: str = "",
+}
+
+fn at_key(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    std.json.Value.Null
+}
+
+fn count(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { if x.as_i64() is .Some(n) { if n > 0 { return n.to_u64() } } }
+    0
+}
+
+fn signed(mut f: pi.stream.Fold, at: u64, piece: str, redacted: bool) {
+    if f.r.blocks[at].clone() is .Thinking { text, signature } {
+        let next = if redacted { piece.clone() } else { "$signature$piece" }
+        f.r.blocks[at] = pi.message.Block.Thinking { text: text.clone(), signature: next }
+    }
+}
+
+fn is_redacted(f: pi.stream.Fold, at: u64) -> bool {
+    if f.r.blocks[at] is .Thinking { signature, .. } { return signature.starts_with(pi.message.REDACTED) }
+    false
+}
+
+fn slot_of(e: Events, slot: u64) -> Option<u64> { e.open.find_index({ o => o.slot == slot }) }
+
+/// Writes a block's encrypted reasoning into its signature.
+fn seal(mut f: pi.stream.Fold, o: Open) {
+    if !o.redacted.is_empty() { signed(mut f, o.at, "${pi.message.REDACTED}${std.enc.base64_str(o.redacted, std.enc.Base64.Standard)}", true) }
+}
+
+fn delta(mut f: pi.stream.Fold, mut e: Events, slot: u64, d: std.json.Value) {
+    let found = slot_of(e, slot)
+    if d.get_view("text") is .Some(piece) {
+        let at = if found is .Some(i) { e.open[i].at } else {
+            let made = f.add_text()
+            e.open.push(Open { slot, at: made })
+            made
+        }
+        if f.r.blocks[at] is .Text { .. } { f.extend(at, piece.as_str() ?? "") }
+        return
+    }
+    if d.get_view("toolUse") is .Some(use_) {
+        let i = found ?? return
+        if f.r.blocks[e.open[i].at] is .Call { .. } { f.extend_call(e.open[i].at, "", "", pi.tool.text_at(use_, "input")) }
+        return
+    }
+    let .Some(found_reasoning) = d.get_view("reasoningContent") else { return }
+    let r = found_reasoning.to_owned()
+    let i = if found is .Some(at) { at } else {
+        e.open.push(Open { slot, at: f.add_thinking("") })
+        e.open.len() - 1
+    }
+    let at = e.open[i].at
+    if !(f.r.blocks[at] is .Thinking { .. }) { return }
+    let text = pi.tool.text_at(r, "text")
+    if !text.is_empty() { f.extend(at, text) }
+    // A signature is Claude's or an encrypted payload, never both.
+    let signature = pi.tool.text_at(r, "signature")
+    if !signature.is_empty() && !is_redacted(f, at) && e.open[i].redacted.is_empty() { signed(mut f, at, signature, false) }
+    let data = pi.tool.text_at(r, "redactedContent")
+    if data.is_empty() { return }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(data, std.enc.Base64.Standard) else { return }
+    if e.open[i].redacted.is_empty() && !is_redacted(f, at) {
+        signed(mut f, at, pi.message.REDACTED, true)
+        f.extend(at, REDACTED_TEXT)
+    }
+    let held = e.open[i].redacted.clone()
+    for b in bytes { held.push(b) }
+    e.open[i].redacted = held
+}
+
+fn mapped_stop(mut f: pi.stream.Fold, reason: str) {
+    f.r.raw_stop = reason.clone()
+    if reason == "end_turn" || reason == "stop_sequence" { f.r.stop = pi.message.Stop.Stop }
+    else if reason == "max_tokens" || reason == "model_context_window_exceeded" { f.r.stop = pi.message.Stop.Length }
+    else if reason == "tool_use" { f.r.stop = pi.message.Stop.ToolUse }
+    else {
+        f.r.stop = pi.message.Stop.Error
+        f.r.error = if reason.is_empty() { "An unknown error occurred" } else { "Provider stopped with: $reason" }
+    }
+}
+
+fn prefix(name: str) -> str {
+    if name == "InternalServerException" { "Internal server error" }
+    else if name == "ModelStreamErrorException" { "Model stream error" }
+    else if name == "ValidationException" { "Validation error" }
+    else if name == "ThrottlingException" { "Throttling error" }
+    else if name == "ServiceUnavailableException" { "Service unavailable" }
+    else { name.clone() }
+}
+
+/// The message of a failed request or stream, in the words retry and overflow detection read.
+pub fn describe(name: str, message: str) -> str {
+    let hint = if std.text.lower(message).contains("data retention mode") { " See $RETENTION_DOCS for supported data retention modes." } else { "" }
+    if name.is_empty() { "$message$hint" } else { "${prefix(name)}: $message$hint" }
+}
+
+fn upper_first(s: str) -> str { if s.is_empty() { "" } else { "${std.text.upper(s[0..1])}${s[1..]}" } }
+
+/// Folds one message of the event stream into the reply. `observe` keeps the raw item.
+pub fn event(mut f: pi.stream.Fold, mut e: Events, m: pi.eventstream.Message, observe: bool) {
+    let kind = m.header(":message-type")
+    if kind == "error" {
+        let code = m.header(":error-code")
+        e.failed = describe("", m.header(":error-message"))
+        e.code = code
+        return
+    }
+    let name = if kind == "exception" { m.header(":exception-type") } else { m.header(":event-type") }
+    if observe { f.r.raw.push("{${q(name)}:${m.payload}}") }
+    let v = std.json.Value.parse(m.payload) ?? std.json.Value.Null
+    if kind == "exception" {
+        let said = pi.tool.text_at(v, "message")
+        e.failed = describe(upper_first(name), if said.is_empty() { m.payload.clone() } else { said })
+        return
+    }
+    let slot = count(v, "contentBlockIndex")
+    if name == "messageStart" {
+        if pi.tool.text_at(v, "role") != "assistant" { e.failed = "Unexpected assistant message start but got user message start instead" }
+    } else if name == "contentBlockStart" {
+        let start = at_key(v, "start")
+        if start.get_view("toolUse") is .Some(use_) {
+            e.open.push(Open { slot, at: f.add_call(pi.tool.text_at(use_, "toolUseId"), pi.tool.text_at(use_, "name")) })
+        }
+    } else if name == "contentBlockDelta" {
+        delta(mut f, mut e, slot, at_key(v, "delta"))
+    } else if name == "contentBlockStop" {
+        let i = slot_of(e, slot) ?? return
+        let o = e.open[i].clone()
+        e.open.retain({ x => x.slot != slot })
+        seal(mut f, o)
+        f.end_of(o.at)
+    } else if name == "messageStop" {
+        mapped_stop(mut f, pi.tool.text_at(v, "stopReason"))
+    } else if name == "metadata" {
+        let u = at_key(v, "usage")
+        if u.is_null() { return }
+        f.r.usage.input = count(u, "inputTokens")
+        f.r.usage.output = count(u, "outputTokens")
+        f.r.usage.cache_read = count(u, "cacheReadInputTokens")
+        f.r.usage.cache_write = count(u, "cacheWriteInputTokens")
+        let long: u64 = 0
+        if u.get_view("cacheDetails") is .Some(details) {
+            for i in 0..details.len() { if details.at_view(i) is .Some(d) { if pi.tool.text_at(d, "ttl") == "1h" { long += count(d.to_owned(), "inputTokens") } } }
+        }
+        f.r.usage.cache_write_1h = long
+    }
+}
+
+/// Ends what a stream left open.
+pub fn flush(mut f: pi.stream.Fold, mut e: Events) {
+    for o in e.open { seal(mut f, o) }
+    e.open.clear()
+}
+
+/// `Unknown` and over-long header values say nothing: a cut request id is not a request id.
+fn bounded(value: str) -> str {
+    let t = value.trim()
+    if t.len() > 200 { "" } else { t.clone() }
+}
+
+fn failure(mut f: pi.stream.Fold, status: u16, code: str, request_id: str) needs { pi.World } {
+    let details: Vec<str> = []
+    if status != 0 { details.push("\"status\":$status") }
+    let name = bounded(code)
+    if name.ends_with("Exception") { details.push("\"errorCode\":${q(name)}") }
+    let id = bounded(request_id)
+    if !id.is_empty() { details.push("\"requestId\":${q(id)}") }
+    if details.is_empty() { return }
+    f.r.diagnostics.push("{\"type\":\"bedrock_response_failure\",\"timestamp\":${pi.now_ms()},\"details\":{${std.text.join(details, ",")}}}")
+}
+
+/// Why Bedrock refuses the strict tools of a request, "" for any other refusal.
+fn strict_refusal(message: str) -> str {
+    for limit in ["The compiled grammar is too large", "Too many strict tools (", "Schemas contains too many parameters with union types ("] {
+        if message.contains(limit) { return "strict_tool_limits_exceeded" }
+    }
+    if message.contains("is not supported, because it is not a JSON Schema keyword") { "strict_tool_schema_unsupported" } else { "" }
+}
+
+/// The exception name and message of a refused request.
+fn refused(headers: Vec<(str, str)>, status: u16, raw: str) -> (str, str, str) {
+    let name = ""
+    for (n, v) in headers { if std.text.lower(n) == "x-amzn-errortype" { name = v.clone() } }
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    if name.is_empty() { name = pi.tool.text_at(v, "__type") }
+    name = name[0..name.find(":") ?? name.len()].clone()
+    let hash = name.find("#") ?? name.len()
+    if hash < name.len() { name = name[hash + 1..].clone() }
+    let said = pi.tool.text_at(v, "message")
+    if said.is_empty() { said = pi.tool.text_at(v, "Message") }
+    // A gateway's own body says more than the SDK's `UnknownError`.
+    let message = if said.is_empty() || name.is_empty() { "$status: ${raw.trim()}" } else { said.clone() }
+    (if name.is_empty() { "Unknown" } else { name }, message, said)
+}
+
+/// The variables stored with a provider's credential, for a request that names none.
+pub fn stored_env(provider: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(str, str)> = []
+    let dir = std.sys.Env.var("PI_BLOOD_DIR") ?? "${std.sys.Env.var("HOME") ?? ""}/.pi-blood"
+    let credential = pi.login.stored(dir, provider) ?? return out
+    if credential.get_view("env") is .Some(x) {
+        if x.to_owned() is .Object { keys, values } {
+            for i in 0..values.len() { if values[i].as_str() is .Some(s) { out.push((keys[i].clone(), s.clone())) } }
+        }
+    }
+    out
+}
+
+fn request(url: str, body: str, list: Vec<(str, str)>) -> Option<http.ClientRequest> {
+    try {
+        let req = http.ClientRequest.post(url).with_json_body(body)
+        for (name, value) in list {
+            if std.text.lower(name) != "content-type" { req = req.with_header(name, value)? }
+        }
+        .Some(req.with_header("accept", "application/vnd.amazon.eventstream")?)
+    } catch { _ => Option.None }
+}
+
+/// One reply of `pi.provider.stream`: the reply and whether trying again may help.
+pub fn answer(m: pi.model.Model, asked: pi.provider.Ask, key: str, io: pi.agent.Io, mut f: pi.stream.Fold, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let q_ = asked.clone()
+    if q_.env.is_empty() { q_.env = stored_env(m.provider) }
+    let c = config(m, q_, key, q_.env)
+    if c.area.is_empty() { c.area = pi.aws.profile_region(q_.env, c.profile) }
+    let endpoint = if !c.endpoint.is_empty() { c.endpoint.clone() }
+        else if !c.area.is_empty() { "https://bedrock-runtime.${c.area}.amazonaws.com${if c.area.starts_with("cn-") { ".cn" } else { "" }}" }
+        else { f.refuse("Region is missing: set AWS_REGION or a region in the AWS profile."); return (f.r.clone(), false) }
+    pi.proxy.scope(q_.env, endpoint)
+    let custom = pi.model.headers_of(m, key)
+    for h in q_.headers { pi.provider.put_header(mut custom, h.0, h.1) }
+    let token = io.stop.token()
+    let loose = q_.loose_strict
+    let status: u16 = 0
+    let request_id = ""
+    let events = Events {}
+    let refused_request: Option<pi.provider_retry.Failure> = .None
+    loop {
+        let attempt = q_.clone()
+        attempt.loose_strict = loose
+        let built = match build(m, attempt, q_.env) {
+            .Ok(b) => b
+            .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+        }
+        let (url, body) = wire(endpoint, if q_.payload.is_empty() { built.body.clone() } else { q_.payload.clone() })
+        let keys = pi.sigv4.Credentials { access_key: "", secret_key: "" }
+        if c.bearer.is_empty() {
+            if c.keys is .Some(k) { keys = k.clone() } else {
+                match pi.aws.resolve(q_.env, c.profile) {
+                    .Ok(k) => keys = k.clone()
+                    .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+                }
+            }
+        }
+        let again = false
+        let plain = url.starts_with("http://")
+        let .Some(req) = request(url, body, headers(c, keys, url, body, custom, pi.now_ms())) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
+        let problem = try {
+            let s = http.HttpStream.open_with_cancel(req.with_timeout(http.ClientTimeout { headers_ms: q_.header_ms, total_ms: 0, idle_ms: q_.idle_ms }), http.StreamConfig { allow_http: plain, allow_private_ips: true }, token)?
+            defer http.HttpStream.close(move s)
+            let got = pi.classify.header_list(s.raw_headers())
+            f.r.responses.push((s.status(), got.clone()))
+            for (n, v) in got { if std.text.lower(n) == "x-amzn-requestid" { request_id = v.clone() } }
+            if !s.is_ok() {
+                status = s.status()
+                let (name, message, said) = refused(got, s.status(), s.read_all_text()?)
+                // The schemas are checked before the stream starts, so a retry never repeats streamed output.
+                let reason = strict_refusal(said)
+                if !loose && built.preferred_strict && name == "ValidationException" && !reason.is_empty() {
+                    if q_.payload.is_empty() { again = true } else {
+                        f.r.loosen = true
+                        events.failed = describe(name, message)
+                    }
+                    f.r.diagnostics.push("{\"type\":\"bedrock_strict_tools_fallback\",\"timestamp\":${pi.now_ms()},\"error\":{\"message\":${q(said)}},\"details\":{\"reason\":\"$reason\"}}")
+                } else {
+                    events.failed = describe(name, message)
+                    events.code = name.clone()
+                    refused_request = .Some(pi.provider_retry.failure(s.status(), events.failed, s))
+                }
+            } else {
+                let decoder = pi.eventstream.Decoder {}
+                while events.failed.is_empty() && !io.stop.is_cancelled() {
+                    let .Some(chunk) = s.next_chunk_with_cancel(token)? else { break }
+                    decoder.push(chunk)
+                    while events.failed.is_empty() {
+                        let message = match decoder.next() {
+                            .Ok(x) => x.clone()
+                            .Err(why) => { events.failed = why.clone(); break }
+                        }
+                        let .Some(one) = message else { break }
+                        event(mut f, mut events, one, q_.observe)
+                        for x in f.events { io.update(f.r.usage, x) }
+                        f.events.clear()
+                        tap(mut f.r)
+                    }
+                }
+                if events.failed.is_empty() && f.r.stop == pi.message.Stop.Pending { events.failed = "Bedrock stream ended without a stop reason" }
+                status = 0
+            }
+            ""
+        } catch {
+            http.ClientError.Request { method, url, kind } => "Connection error: ${http.ClientError.Request { method, url, kind }.describe()}",
+            http.ClientError.Response { method, url, status, headers, body, kind } => "Connection error: ${http.ClientError.Response { method, url, status, headers, body, kind }.describe()}",
+        }
+        if !problem.is_empty() { events.failed = problem.clone() }
+        if !again { break }
+        loose = true
+    }
+    flush(mut f, mut events)
+    if io.stop.is_cancelled() {
+        f.r.stop = pi.message.Stop.Aborted
+        f.r.error = "Request was aborted"
+    } else {
+        if !events.failed.is_empty() { f.refuse(events.failed) }
+        if f.r.stop == pi.message.Stop.Error { failure(mut f, status, events.code, request_id) }
+    }
+    m.price(mut f.r.usage)
+    if refused_request is .Some(why) && !io.stop.is_cancelled() {
+        let policy = pi.provider_retry.Policy { max_retries: q_.max_retries, max_delay_ms: q_.max_retry_delay_ms, base_ms: 500 }
+        match pi.provider_retry.next(policy, why, q_.retried, token) {
+            .Again => {
+                let next = q_.clone()
+                next.retried += 1
+                return pi.provider.stream_live(m, next, key, io, { mut r => tap(mut r) })
+            }
+            .TooLong(limit) => f.r.error = "$limit. ${f.r.error}"
+            .Stop => {}
+        }
+    }
+    (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
+}

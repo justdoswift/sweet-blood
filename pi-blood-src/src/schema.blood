@@ -1,0 +1,1380 @@
+namespace pi.schema
+
+// Tool arguments, coerced and checked as upstream's pi-schema does for `validateToolArguments` (MIT): JSON Schema
+// 2020-12, then TypeBox 1.3.27's conversion rules. No state outlives a call, so tasks can use it in parallel.
+
+/// The base of a root schema without `$id`; relative references resolve against it.
+const ROOT: str = "https://json-schema.invalid/root.json";
+/// A schema that refers to itself without reading the value would otherwise never end.
+const DEEPEST: u64 = 400;
+/// An enum error lists at most this many values.
+const LISTED: u64 = 20;
+
+/// One failed keyword. `path` is a JSON Pointer into the value.
+@derive(Show, Eq)
+pub struct Fault { path: str, keyword: str, message: str }
+
+fn fault(path: str, keyword: str, message: str) -> Fault { Fault { path: path.clone(), keyword: keyword.clone(), message: message.clone() } }
+
+/// The arguments to run the tool with (`ok`), or the message the model gets.
+pub struct Checked { ok: bool, text: str }
+
+/// `schema` and `args` are JSON text.
+pub fn check(tool: str, schema: str, args: str) -> Checked {
+    let failed = "Validation failed for tool \"$tool\""
+    let root = std.json.Value.parse(schema) ?? return Checked { ok: false, text: "$failed: the tool's schema is not JSON" }
+    let given = std.json.Value.parse(args) ?? return Checked { ok: false, text: "Invalid arguments for tool \"$tool\": the arguments are not valid JSON" }
+    let given = normal(given)
+    let cx = Cx.new(root)
+    let problem = unusable(cx.root, 0)
+    if !problem.is_empty() { return Checked { ok: false, text: "$failed: $problem" } }
+    let value = coerce(mut cx, given)
+    let seen = Seen {}
+    if valid(mut cx, cx.root.clone(), ROOT, false, value, mut seen) { return Checked { ok: true, text: value.encode() } }
+    let lines: Vec<str> = []
+    for f in errors(mut cx, value) { lines.push("  - ${dotted(f.path)}: ${f.message}") }
+    let shown = try std.json.format_pretty(given.encode())
+    let shown = match shown {
+        .Ok(t) => t,
+        .Err(_) => args.clone(),
+    }
+    Checked { ok: false, text: "$failed:\n${std.text.join(lines, "\n")}\n\nReceived arguments:\n$shown" }
+}
+
+fn dotted(pointer: str) -> str {
+    if pointer.is_empty() { return "root" }
+    let parts: Vec<str> = []
+    let rest = pointer[1..].clone()
+    for p in rest.split("/") { parts.push(unescape(p)) }
+    std.text.join(parts, ".")
+}
+
+fn unescape(key: str) -> str { std.text.replace(std.text.replace(key, "~1", "/"), "~0", "~") }
+
+fn below(path: str, key: str) -> str { "$path/${std.text.replace(std.text.replace(key, "~", "~0"), "/", "~1")}" }
+
+// ---- JSON values ----
+
+fn number(x: f64) -> std.json.Value {
+    if x.trunc() == x && x > -1.0e21 && x < 1.0e21 && x > -9.2e18 && x < 9.2e18 { return std.json.Value.from_i64(x.to_i64()) }
+    std.json.Value.from_f64(x)
+}
+
+fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn flag(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+/// Numbers as JavaScript reads them: `1.0` and `1e3` are integers.
+fn normal(v: std.json.Value) -> std.json.Value {
+    if v.is_number() {
+        let t = v.encode()
+        if !(t.contains(".") || t.contains("e") || t.contains("E")) { return v.clone() }
+        return number(v.as_f64() ?? return v.clone())
+    }
+    if v.is_array() {
+        let out: Vec<std.json.Value> = []
+        for i in 0..v.len() { out.push(normal(item(v, i))) }
+        return list(out)
+    }
+    if v is .Object { keys, values } {
+        let o = Members {}
+        for i in 0..values.len() { o.set(keys[i], normal(values[i])) }
+        return o.value()
+    }
+    v.clone()
+}
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    let .Some(x) = v.at_view(i) else { return std.json.Value.Null }
+    x.to_owned()
+}
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in move items { std.buf.push(mut out, x) }
+    std.json.Value.List { items: out }
+}
+
+/// An object's members in order; a later duplicate wins.
+struct Members { keys: Vec<str> = [], values: Vec<std.json.Value> = [] }
+
+fn Members.of(v: std.json.Value) -> Members {
+    let o = Members {}
+    if v is .Object { keys, values } { for i in 0..values.len() { o.set(keys[i], values[i].clone()) } }
+    o
+}
+
+fn Members.find(o: Members, key: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+fn Members.set(mut o: Members, key: str, move v: std.json.Value) {
+    if o.find(key) is .Some(i) { o.values[i] = v; return }
+    o.keys.push(key.clone())
+    o.values.push(v)
+}
+
+fn Members.value(move o: Members) -> std.json.Value {
+    let Members { keys, values } = move o
+    let k = std.buf.new<str>()
+    for x in move keys { std.buf.push(mut k, x) }
+    let v = std.buf.new<std.json.Value>()
+    for x in move values { std.buf.push(mut v, x) }
+    std.json.Value.Object { keys: k, values: v }
+}
+
+fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    let .Some(x) = v.get_view(key) else { return std.json.Value.Null }
+    x.to_owned()
+}
+
+fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    .None
+}
+
+fn num_at(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_f64()
+}
+
+/// The members of an object keyword such as `properties`; none when it is absent or not an object.
+fn entries(node: std.json.Value, key: str) -> Members {
+    let .Some(x) = node.get_view(key) else { return Members {} }
+    Members.of(x)
+}
+
+/// The elements of an array keyword such as `anyOf`.
+fn elements(node: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = node.get_view(key) else { return out }
+    if x.is_array() { for i in 0..x.len() { out.push(item(x, i)) } }
+    out
+}
+
+fn strings(node: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in elements(node, key) { if x.as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return (a.as_f64() ?? 0.0) == (b.as_f64() ?? 1.0) }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if !same(item(a, i), item(b, i)) { return false } }
+        return true
+    }
+    if a.is_object() && b.is_object() {
+        let x = Members.of(a)
+        let y = Members.of(b)
+        if x.keys.len() != y.keys.len() { return false }
+        for i in 0..x.keys.len() {
+            let .Some(j) = y.find(x.keys[i]) else { return false }
+            if !same(x.values[i], y.values[j]) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+fn type_name(v: std.json.Value) -> str {
+    if v.is_null() { return "null" }
+    if v.is_array() { return "array" }
+    if v.is_object() { return "object" }
+    if v.is_bool() { return "boolean" }
+    if v.is_str() { return "string" }
+    if is_type(v, "integer") { "integer" } else { "number" }
+}
+
+fn is_type(v: std.json.Value, kind: str) -> bool {
+    if kind == "string" { return v.is_str() }
+    if kind == "number" || kind == "integer" {
+        if !v.is_number() { return false }
+        let x = v.as_f64() ?? return false
+        return x.is_finite() && (kind == "number" || x.trunc() == x)
+    }
+    if kind == "boolean" { return v.is_bool() }
+    if kind == "null" { return v.is_null() }
+    if kind == "array" { return v.is_array() }
+    kind == "object" && v.is_object()
+}
+
+/// The names in `type`, or none.
+fn types_of(node: std.json.Value) -> Vec<str> {
+    if str_at(node, "type") is .Some(t) {
+        let one: Vec<str> = [t.clone()]
+        return one
+    }
+    strings(node, "type")
+}
+
+// ---- references ----
+
+/// A schema and the base URI its references resolve against. `own`: that base already includes its `$id`.
+struct Node { schema: std.json.Value, base: str }
+
+struct Cx {
+    root: std.json.Value,
+    resources: Map<str, Node>,
+    anchors: Map<str, Node>,
+    dynamic: Map<str, Node>,
+    /// Resources entered, outermost first, for `$dynamicRef`.
+    scope: Vec<str>,
+    depth: u64,
+    /// Conversions of `$ref` targets, so a recursive union stays linear.
+    memo: Map<str, std.json.Value>,
+    /// The conversions under way: a pair met again is left as it is.
+    entered: Vec<str>,
+    cuts: u64,
+    /// Explanations of `$ref` targets, for the same reason.
+    told: Map<str, Vec<Fault>>,
+}
+
+fn Cx.new(root: std.json.Value) -> Cx {
+    let cx = Cx {
+        root: root.clone(), resources: Map.new<str, Node>(), anchors: Map.new<str, Node>(), dynamic: Map.new<str, Node>(),
+        scope: [], depth: 0, memo: Map.new<str, std.json.Value>(), entered: [], cuts: 0, told: Map.new<str, Vec<Fault>>(),
+    }
+    cx.resources.insert(ROOT.clone(), Node { schema: root.clone(), base: ROOT.clone() })
+    cx.index(root, ROOT)
+    cx
+}
+
+fn document(uri: str) -> str {
+    let at = uri.find("#") ?? return uri.clone()
+    uri[0..at].clone()
+}
+
+/// Records `$id` resources and anchors. Only keywords that hold subschemas are walked.
+fn Cx.index(mut cx: Cx, node: std.json.Value, base: str) {
+    if !node.is_object() { return }
+    let b = base.clone()
+    if str_at(node, "$$id") is .Some(id) {
+        let uri = resolve_uri(id, b)
+        b = document(uri)
+        cx.resources.insert(b.clone(), Node { schema: node.clone(), base: b.clone() })
+        if uri.len() > b.len() + 1 { cx.anchors.insert(uri.clone(), Node { schema: node.clone(), base: b.clone() }) }
+    }
+    if str_at(node, "$$anchor") is .Some(a) { cx.anchors.insert("$b#$a", Node { schema: node.clone(), base: b.clone() }) }
+    if str_at(node, "$$dynamicAnchor") is .Some(a) {
+        cx.anchors.insert("$b#$a", Node { schema: node.clone(), base: b.clone() })
+        cx.dynamic.insert("$b#$a", Node { schema: node.clone(), base: b.clone() })
+    }
+    for sub in subschemas(node, true) { cx.index(sub, b) }
+}
+
+fn subschemas(node: std.json.Value, definitions: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let one: Vec<str> = ["additionalProperties", "propertyNames", "contains", "not", "if", "then", "else",
+        "unevaluatedProperties", "unevaluatedItems", "additionalItems", "items"]
+    for k in one { if has(node, k) && !member(node, k).is_array() { out.push(member(node, k)) } }
+    let maps: Vec<str> = ["properties", "patternProperties", "dependentSchemas", "dependencies"]
+    if definitions { maps.push("$$defs"); maps.push("definitions") }
+    for k in maps { for v in entries(node, k).values { if !v.is_array() { out.push(v.clone()) } } }
+    let many: Vec<str> = ["allOf", "anyOf", "oneOf", "prefixItems", "items"]
+    for k in many { for v in elements(node, k) { out.push(v.clone()) } }
+    out
+}
+
+/// Why no value can be checked against the schema, or "".
+fn unusable(node: std.json.Value, depth: u64) -> str {
+    if node.is_bool() { return "" }
+    if !node.is_object() { return "A schema must be an object or a boolean, got ${node.encode()}" }
+    if str_at(node, "pattern") is .Some(p) && found(p, "") is .None { return "Invalid regular expression: /$p/" }
+    for p in entries(node, "patternProperties").keys { if found(p, "") is .None { return "Invalid regular expression: /$p/" } }
+    if depth == DEEPEST { return "" }
+    for sub in subschemas(node, false) {
+        let problem = unusable(sub, depth + 1)
+        if !problem.is_empty() { return problem }
+    }
+    ""
+}
+
+/// The schema a reference names, or none when it names nothing.
+fn Cx.resolve(cx: Cx, ref: str, base: str) -> Option<Node> {
+    let uri = resolve_uri(ref, base)
+    let doc = document(uri)
+    let fragment = if uri.len() > doc.len() { percent_decode(uri[doc.len() + 1..].clone()) } else { "" }
+    if fragment.is_empty() || fragment.starts_with("/") {
+        let .Some(root) = cx.resources.get_view(doc) else { return .None }
+        let node = root.schema.clone()
+        let b = doc.clone()
+        if fragment.is_empty() { return .Some(Node { schema: node, base: b }) }
+        let steps = fragment[1..].clone()
+        for raw in steps.split("/") {
+            let key = unescape(raw)
+            if node.is_array() {
+                let i = std.text.parse_u64(key) ?? return .None
+                if i >= node.len() { return .None }
+                node = item(node, i)
+            } else {
+                if !has(node, key) { return .None }
+                node = member(node, key)
+            }
+            if str_at(node, "$$id") is .Some(id) { b = document(resolve_uri(id, b)) }
+        }
+        return .Some(Node { schema: node, base: b })
+    }
+    if cx.anchors.get_view("$doc#$fragment") is .Some(n) { return .Some(Node { schema: n.schema.clone(), base: n.base.clone() }) }
+    .None
+}
+
+fn percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let hi = hex(s.byte(i + 1))
+            let lo = hex(s.byte(i + 2))
+            if hi < 16 && lo < 16 { out.push_byte(hi * 16 + lo); i += 3; continue }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+/// The scheme of an absolute URI, or "".
+fn scheme_of(uri: str) -> str {
+    let at = uri.find(":") ?? return ""
+    if at == 0 { return "" }
+    for i in 0..at {
+        let c = uri.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !(letter || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))) { return "" }
+    }
+    uri[0..at].clone()
+}
+
+/// RFC 3986 reference resolution. A base that cannot hold a path takes fragment references only.
+fn resolve_uri(ref: str, base: str) -> str {
+    if !scheme_of(ref).is_empty() { return ref.clone() }
+    if ref.is_empty() { return document(base) }
+    if ref.starts_with("#") { return "${document(base)}$ref" }
+    let scheme = scheme_of(base)
+    if scheme.is_empty() { return ref.clone() }
+    if ref.starts_with("//") { return "$scheme:$ref" }
+    let plain = document(base)
+    let plain: str = if (try plain.find("?")) is .Ok(q) { plain[0..q].clone() } else { plain }
+    if ref.starts_with("?") { return "$plain$ref" }
+    let start = scheme.len() + 1
+    if plain[start..].starts_with("//") {
+        let from = start + 2
+        start = if (try plain.find_from("/", from)) is .Ok(at) { at } else { plain.len() }
+    } else if !plain[start..].starts_with("/") {
+        return ref.clone()
+    }
+    let head = plain[0..start].clone()
+    let dir = plain[start..].clone()
+    let joined = if ref.starts_with("/") {
+        ref.clone()
+    } else if (try dir.rfind("/")) is .Ok(last) {
+        "${dir[0..last + 1]}$ref"
+    } else {
+        "/$ref"
+    }
+    let cut = joined.len()
+    if (try joined.find("?")) is .Ok(q) { cut = q }
+    if (try joined.find("#")) is .Ok(h) && h < cut { cut = h }
+    let path = joined[0..cut].clone()
+    let parts = path.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p == ".." { if out.len() > 1 { let _ = try out.pop() } }
+        else if p != "." { out.push(p.clone()) }
+        if (p == "." || p == "..") && i + 1 == parts.len() { out.push("") }
+    }
+    "$head${std.text.join(out, "/")}${joined[cut..]}"
+}
+
+// ---- patterns ----
+
+/// ECMAScript's `\d` and `\w` are ASCII, and it writes `\uXXXX`.
+fn translate(pattern: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let class = false
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '\\' && i + 1 < pattern.len() {
+            let n = pattern.byte(i + 1)
+            if n == 'd' { out.push_str(if class { "0-9" } else { "[0-9]" }) }
+            else if n == 'w' { out.push_str(if class { "0-9A-Za-z_" } else { "[0-9A-Za-z_]" }) }
+            else if n == 'D' && !class { out.push_str("[^0-9]") }
+            else if n == 'W' && !class { out.push_str("[^0-9A-Za-z_]") }
+            else if n == 'u' && i + 5 < pattern.len() && pattern.byte(i + 2) != '{' {
+                out.push_str("\\x{${pattern[i + 2..i + 6]}}")
+                i += 6
+                continue
+            } else if n == 'u' { out.push_str("\\x") }
+            else { out.push_byte(c); out.push_byte(n) }
+            i += 2
+            continue
+        }
+        if c == '[' { class = true }
+        if c == ']' { class = false }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `pattern` matches in `s`; none when it is not a regular expression.
+pub fn found(pattern: str, s: str) -> Option<bool> {
+    let p = translate(pattern)
+    let data = std.bytes.of_str(s)
+    let fast = try regex.Matcher.compile(p, regex.CompileOptions {})
+    if fast is .Ok(m) { return .Some(m.find_bytes_at(data.view_of(), 0).is_some()) }
+    let slow = try regex.compile_pcre(p)
+    if slow is .Ok(m) { return .Some(m.find(data.view_of()).is_some()) }
+    .None
+}
+
+// ---- check ----
+
+/// What a passing schema looked at, for `unevaluatedProperties` and `unevaluatedItems`.
+struct Seen { keys: Vec<str> = [], items: Vec<u64> = [] }
+
+fn Seen.take(mut s: Seen, move other: Seen) {
+    let Seen { keys, items } = move other
+    for k in move keys { s.keys.push(k) }
+    for i in move items { s.items.push(i) }
+}
+
+/// `own`: `base` already includes the node's `$id`.
+fn base_of(node: std.json.Value, base: str, own: bool) -> str {
+    if !own && str_at(node, "$$id") is .Some(id) { return document(resolve_uri(id, base)) }
+    base.clone()
+}
+
+fn ok(mut cx: Cx, node: std.json.Value, base: str, v: std.json.Value) -> bool {
+    let seen = Seen {}
+    valid(mut cx, node, base, false, v, mut seen)
+}
+
+fn valid(mut cx: Cx, node: std.json.Value, base: str, own: bool, v: std.json.Value, mut seen: Seen) -> bool {
+    if node.as_bool() is .Some(b) { return b }
+    if !node.is_object() || cx.depth >= DEEPEST { return false }
+    let b = base_of(node, base, own)
+    let pushed = cx.scope.len() == 0 || cx.scope[cx.scope.len() - 1] != b
+    if pushed { cx.scope.push(b.clone()) }
+    cx.depth += 1
+    let mine = Seen {}
+    let result = keywords(mut cx, node, b, v, mut mine) && unevaluated(mut cx, node, b, v, mut mine)
+    cx.depth -= 1
+    if pushed { let _ = try cx.scope.pop() }
+    if result { seen.take(mine) }
+    result
+}
+
+/// Every keyword but the two `unevaluated` ones.
+fn keywords(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, mut seen: Seen) -> bool {
+    let types = types_of(node)
+    if types.len() > 0 && types.find_index({ t => is_type(v, t) }) is .None { return false }
+    if has(node, "type") && types.len() == 0 { return false }
+    if has(node, "const") && !same(v, member(node, "const")) { return false }
+    if member(node, "enum").is_array() {
+        let hit = false
+        for x in elements(node, "enum") { if same(v, x) { hit = true; break } }
+        if !hit { return false }
+    }
+    if v.is_str() && !string_faults(node, v.as_str() ?? "").is_empty() { return false }
+    if v.is_number() && !number_faults(node, v.as_f64() ?? 0.0).is_empty() { return false }
+    if v.is_object() && !valid_object(mut cx, node, b, v, mut seen) { return false }
+    if v.is_array() && !valid_array(mut cx, node, b, v, mut seen) { return false }
+    for s in elements(node, "allOf") { if !valid(mut cx, s, b, false, v, mut seen) { return false } }
+    if member(node, "anyOf").is_array() {
+        let hit = false
+        // Every branch that passes adds what it saw.
+        for s in elements(node, "anyOf") { if valid(mut cx, s, b, false, v, mut seen) { hit = true } }
+        if !hit { return false }
+    }
+    if member(node, "oneOf").is_array() {
+        let hits: u64 = 0
+        for s in elements(node, "oneOf") { if valid(mut cx, s, b, false, v, mut seen) { hits += 1 } }
+        if hits != 1 { return false }
+    }
+    if has(node, "not") && ok(mut cx, member(node, "not"), b, v) { return false }
+    if has(node, "if") {
+        let next = if valid(mut cx, member(node, "if"), b, false, v, mut seen) { "then" } else { "else" }
+        if has(node, next) && !valid(mut cx, member(node, next), b, false, v, mut seen) { return false }
+    }
+    if str_at(node, "$$ref") is .Some(ref) {
+        let .Some(t) = cx.resolve(ref, b) else { return false }
+        if !valid(mut cx, t.schema, t.base, true, v, mut seen) { return false }
+    }
+    if str_at(node, "$$dynamicRef") is .Some(ref) {
+        let .Some(t) = cx.resolve(ref, b) else { return false }
+        let uri = resolve_uri(ref, b)
+        let doc = document(uri)
+        let name = if uri.len() > doc.len() { uri[doc.len() + 1..].clone() } else { "" }
+        let target = Node { schema: t.schema.clone(), base: t.base.clone() }
+        if !name.is_empty() && !name.starts_with("/") && str_at(target.schema, "$$dynamicAnchor") is .Some(a) && a == name {
+            for outer in cx.scope {
+                if cx.dynamic.get_view("$outer#$name") is .Some(n) { target = Node { schema: n.schema.clone(), base: n.base.clone() }; break }
+            }
+        }
+        if !valid(mut cx, target.schema, target.base, true, v, mut seen) { return false }
+    }
+    true
+}
+
+fn valid_object(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, mut seen: Seen) -> bool {
+    let o = Members.of(v)
+    for k in strings(node, "required") { if o.find(k) is .None { return false } }
+    let properties = entries(node, "properties")
+    let patterns = entries(node, "patternProperties")
+    for i in 0..o.keys.len() {
+        let k = o.keys[i]
+        let matched = false
+        if properties.find(k) is .Some(j) {
+            matched = true
+            if !ok(mut cx, properties.values[j], b, o.values[i]) { return false }
+        }
+        for j in 0..patterns.keys.len() {
+            if found(patterns.keys[j], k) ?? false {
+                matched = true
+                if !ok(mut cx, patterns.values[j], b, o.values[i]) { return false }
+            }
+        }
+        if !matched && has(node, "additionalProperties") {
+            if !ok(mut cx, member(node, "additionalProperties"), b, o.values[i]) { return false }
+            matched = true
+        }
+        if matched { seen.keys.push(k.clone()) }
+        if has(node, "propertyNames") && !ok(mut cx, member(node, "propertyNames"), b, text(k)) { return false }
+    }
+    let n = o.keys.len().to_f64()
+    if num_at(node, "minProperties") is .Some(m) && n < m { return false }
+    if num_at(node, "maxProperties") is .Some(m) && n > m { return false }
+    for (k, needs_keys, schema) in dependencies(node) {
+        if o.find(k) is .None { continue }
+        for r in needs_keys { if o.find(r) is .None { return false } }
+        if !valid(mut cx, schema, b, false, v, mut seen) { return false }
+    }
+    true
+}
+
+/// `dependentRequired`, `dependentSchemas` and `dependencies` as (key, keys it needs, schema it applies).
+fn dependencies(node: std.json.Value) -> Vec<(str, Vec<str>, std.json.Value)> {
+    let out: Vec<(str, Vec<str>, std.json.Value)> = []
+    let words: Vec<str> = ["dependentRequired", "dependentSchemas", "dependencies"]
+    for word in words {
+        let e = entries(node, word)
+        for i in 0..e.keys.len() {
+            let d = e.values[i]
+            let needs_keys: Vec<str> = []
+            if d.is_array() {
+                for j in 0..d.len() { if item(d, j).as_str() is .Some(s) { needs_keys.push(s.clone()) } }
+                out.push((e.keys[i].clone(), needs_keys, flag(true)))
+            } else if word != "dependentRequired" {
+                out.push((e.keys[i].clone(), needs_keys, d.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// The schemas of a tuple's leading items, and the schema of the items after them (none: anything).
+fn item_schemas(node: std.json.Value) -> (Vec<std.json.Value>, Option<std.json.Value>) {
+    let prefix: Vec<std.json.Value> = []
+    let rest: Option<std.json.Value> = .None
+    if member(node, "items").is_array() {
+        prefix = elements(node, "items")
+        if has(node, "additionalItems") { rest = .Some(member(node, "additionalItems")) }
+    } else {
+        prefix = elements(node, "prefixItems")
+        if has(node, "items") { rest = .Some(member(node, "items")) }
+    }
+    (prefix, rest)
+}
+
+fn valid_array(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, mut seen: Seen) -> bool {
+    let n = v.len()
+    if num_at(node, "minItems") is .Some(m) && n.to_f64() < m { return false }
+    if num_at(node, "maxItems") is .Some(m) && n.to_f64() > m { return false }
+    let (prefix, rest) = item_schemas(node)
+    for i in 0..n {
+        let schema: std.json.Value = if i < prefix.len() {
+            prefix[i].clone()
+        } else {
+            if rest is .Some(s) { s.clone() } else { continue }
+        }
+        if !ok(mut cx, schema, b, item(v, i)) { return false }
+        seen.items.push(i)
+    }
+    if has(node, "contains") {
+        let hits: u64 = 0
+        for i in 0..n { if ok(mut cx, member(node, "contains"), b, item(v, i)) { hits += 1; seen.items.push(i) } }
+        let (least, most) = contain_bounds(node)
+        if hits.to_f64() < least || hits.to_f64() > most { return false }
+    }
+    if (member(node, "uniqueItems").as_bool() ?? false) && !unique(v) { return false }
+    true
+}
+
+fn contain_bounds(node: std.json.Value) -> (f64, f64) {
+    (num_at(node, "minContains") ?? 1.0, num_at(node, "maxContains") ?? 1.0e300)
+}
+
+fn unique(v: std.json.Value) -> bool {
+    for i in 1..v.len() { for j in 0..i { if same(item(v, i), item(v, j)) { return false } } }
+    true
+}
+
+fn unevaluated(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, mut seen: Seen) -> bool {
+    if v.is_object() && has(node, "unevaluatedProperties") {
+        let o = Members.of(v)
+        for i in 0..o.keys.len() {
+            if seen.keys.contains(o.keys[i]) { continue }
+            if !ok(mut cx, member(node, "unevaluatedProperties"), b, o.values[i]) { return false }
+            seen.keys.push(o.keys[i].clone())
+        }
+    }
+    if v.is_array() && has(node, "unevaluatedItems") {
+        for i in 0..v.len() {
+            if seen.items.contains(i) { continue }
+            if !ok(mut cx, member(node, "unevaluatedItems"), b, item(v, i)) { return false }
+            seen.items.push(i)
+        }
+    }
+    true
+}
+
+/// Unicode code points, which is what JSON Schema lengths count.
+pub fn code_points(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) < 0x80 || s.byte(i) >= 0xC0 { n += 1 } }
+    n
+}
+
+fn string_faults(node: std.json.Value, s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = code_points(s).to_f64()
+    if num_at(node, "minLength") is .Some(m) && n < m { out.push(("minLength", "expected at least ${member(node, "minLength").encode()} characters")) }
+    if num_at(node, "maxLength") is .Some(m) && n > m { out.push(("maxLength", "expected at most ${member(node, "maxLength").encode()} characters")) }
+    if str_at(node, "pattern") is .Some(p) && !(found(p, s) ?? false) { out.push(("pattern", "expected to match $p")) }
+    if str_at(node, "format") is .Some(f) && !pi.schema.format(f, s) { out.push(("format", "expected format $f")) }
+    out
+}
+
+fn multiple(x: f64, d: f64) -> bool {
+    let q = x / d
+    // Decimals: 0.0075 / 0.0001 is 74.99999999999999 in floating point.
+    let near = (q + if q < 0.0 { -0.5 } else { 0.5 }).trunc()
+    let off = if q > near { q - near } else { near - q }
+    let size = if q < 0.0 { -q } else { q }
+    q.is_finite() && off <= 1.0e-15 * if size > 1.0 { size } else { 1.0 }
+}
+
+fn number_faults(node: std.json.Value, x: f64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let words: Vec<str> = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
+    for word in words {
+        let .Some(m) = num_at(node, word) else { continue }
+        let bad = if word == "minimum" {
+            x < m
+        } else if word == "maximum" {
+            x > m
+        } else if word == "exclusiveMinimum" {
+            x <= m
+        } else if word == "exclusiveMaximum" {
+            x >= m
+        } else {
+            !multiple(x, m)
+        }
+        if !bad { continue }
+        let sign = if word == "minimum" { ">=" } else if word == "maximum" { "<=" } else if word == "exclusiveMinimum" { ">" } else if word == "exclusiveMaximum" { "<" } else { "a multiple of" }
+        out.push((word.clone(), "expected $sign ${member(node, word).encode()}"))
+    }
+    out
+}
+
+// ---- errors ----
+
+/// The errors of a value that fails the schema, at least one.
+pub fn errors(mut cx: Cx, v: std.json.Value) -> Vec<Fault> {
+    cx.told = Map.new<str, Vec<Fault>>()
+    let out: Vec<Fault> = []
+    explain(mut cx, cx.root.clone(), ROOT, false, v, "", mut out)
+    if out.len() == 0 { out.push(fault("", "schema", "invalid")) }
+    out
+}
+
+fn listed(values: Vec<std.json.Value>) -> str {
+    let shown: Vec<str> = []
+    for x in values {
+        if shown.len() == LISTED { break }
+        shown.push(x.encode())
+    }
+    let rest = if values.len() > LISTED { ", ... and ${values.len() - LISTED} more" } else { "" }
+    "[${std.text.join(shown, ",")}$rest]"
+}
+
+fn explain(mut cx: Cx, node: std.json.Value, base: str, own: bool, v: std.json.Value, path: str, mut out: Vec<Fault>) {
+    if node.as_bool() is .Some(b) {
+        if !b { out.push(fault(path, "false", "no value is allowed here")) }
+        return
+    }
+    if !node.is_object() || cx.depth >= DEEPEST { return }
+    let b = base_of(node, base, own)
+    let seen = Seen {}
+    if valid(mut cx, node, b, true, v, mut seen) { return }
+    cx.depth += 1
+    let start = out.len()
+    explain_keywords(mut cx, node, b, v, path, mut out)
+    cx.depth -= 1
+    if out.len() == start && has(node, "$$dynamicRef") { out.push(fault(path, "$$dynamicRef", "does not match the dynamically referenced schema")) }
+}
+
+fn explain_keywords(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, path: str, mut out: Vec<Fault>) {
+    let start = out.len()
+    let types = types_of(node)
+    if has(node, "type") && types.find_index({ t => is_type(v, t) }) is .None {
+        out.push(fault(path, "type", "expected ${std.text.join(types, " or ")}, got ${type_name(v)}"))
+        return
+    }
+    if member(node, "enum").is_array() {
+        let values = elements(node, "enum")
+        if values.find_index({ x => same(v, x) }) is .None { out.push(fault(path, "enum", "expected one of ${listed(values)}")) }
+    }
+    if has(node, "const") && !same(v, member(node, "const")) { out.push(fault(path, "const", "expected ${member(node, "const").encode()}")) }
+    if v.is_str() { for (keyword, message) in string_faults(node, v.as_str() ?? "") { out.push(fault(path, keyword, message)) } }
+    if v.is_number() { for (keyword, message) in number_faults(node, v.as_f64() ?? 0.0) { out.push(fault(path, keyword, message)) } }
+    if v.is_object() { explain_object(mut cx, node, b, v, path, mut out) }
+    if v.is_array() { explain_array(mut cx, node, b, v, path, mut out) }
+    for s in elements(node, "allOf") { explain(mut cx, s, b, false, v, path, mut out) }
+    if member(node, "anyOf").is_array() { explain_union(mut cx, elements(node, "anyOf"), b, v, path, mut out, false) }
+    if member(node, "oneOf").is_array() { explain_union(mut cx, elements(node, "oneOf"), b, v, path, mut out, true) }
+    if has(node, "not") && ok(mut cx, member(node, "not"), b, v) { out.push(fault(path, "not", "must not match the schema in not")) }
+    if has(node, "if") {
+        let next = if ok(mut cx, member(node, "if"), b, v) { "then" } else { "else" }
+        if has(node, next) { explain(mut cx, member(node, next), b, false, v, path, mut out) }
+    }
+    if str_at(node, "$$ref") is .Some(ref) { explain_ref(mut cx, ref, b, v, path, mut out) }
+    if out.len() == start && (has(node, "unevaluatedProperties") || has(node, "unevaluatedItems")) {
+        explain_unevaluated(mut cx, node, b, v, path, mut out)
+    }
+}
+
+fn explain_ref(mut cx: Cx, ref: str, base: str, v: std.json.Value, path: str, mut out: Vec<Fault>) {
+    let .Some(t) = cx.resolve(ref, base) else { out.push(fault(path, "$$ref", "unresolved reference $ref")); return }
+    let key = "${resolve_uri(ref, base)} $path"
+    if cx.told.get_view(key) is .Some(known) {
+        for i in 0..known.len() { out.push(known[i].clone()) }
+        return
+    }
+    let found_here: Vec<Fault> = []
+    explain(mut cx, t.schema, t.base, true, v, path, mut found_here)
+    for f in found_here { out.push(f.clone()) }
+    cx.told.insert(key, found_here)
+}
+
+fn explain_object(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, path: str, mut out: Vec<Fault>) {
+    let o = Members.of(v)
+    for k in strings(node, "required") { if o.find(k) is .None { out.push(fault(below(path, k), "required", "missing")) } }
+    let properties = entries(node, "properties")
+    for i in 0..properties.keys.len() {
+        if o.find(properties.keys[i]) is .Some(j) {
+            explain(mut cx, properties.values[i], b, false, o.values[j], below(path, properties.keys[i]), mut out)
+        }
+    }
+    let patterns = entries(node, "patternProperties")
+    for i in 0..o.keys.len() {
+        let k = o.keys[i]
+        let matched = properties.find(k).is_some()
+        for j in 0..patterns.keys.len() {
+            if found(patterns.keys[j], k) ?? false {
+                matched = true
+                explain(mut cx, patterns.values[j], b, false, o.values[i], below(path, k), mut out)
+            }
+        }
+        if !matched && has(node, "additionalProperties") {
+            let extra = member(node, "additionalProperties")
+            if extra.as_bool() is .Some(false) { out.push(fault(below(path, k), "additionalProperties", "unknown field")) }
+            else { explain(mut cx, extra, b, false, o.values[i], below(path, k), mut out) }
+        }
+        if has(node, "propertyNames") && !ok(mut cx, member(node, "propertyNames"), b, text(k)) {
+            out.push(fault(below(path, k), "propertyNames", "invalid property name"))
+        }
+    }
+    let n = o.keys.len().to_f64()
+    if num_at(node, "minProperties") is .Some(m) && n < m {
+        out.push(fault(path, "minProperties", "expected at least ${member(node, "minProperties").encode()} properties"))
+    }
+    if num_at(node, "maxProperties") is .Some(m) && n > m {
+        out.push(fault(path, "maxProperties", "expected at most ${member(node, "maxProperties").encode()} properties"))
+    }
+    for (k, needs_keys, schema) in dependencies(node) {
+        if o.find(k) is .None { continue }
+        for r in needs_keys { if o.find(r) is .None { out.push(fault(below(path, r), "dependentRequired", "required when $k is present")) } }
+        explain(mut cx, schema, b, false, v, path, mut out)
+    }
+}
+
+fn explain_array(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, path: str, mut out: Vec<Fault>) {
+    let n = v.len()
+    let (prefix, rest) = item_schemas(node)
+    for i in 0..n {
+        let schema: std.json.Value = if i < prefix.len() {
+            prefix[i].clone()
+        } else {
+            if rest is .Some(s) { s.clone() } else { continue }
+        }
+        explain(mut cx, schema, b, false, item(v, i), "$path/$i", mut out)
+    }
+    if num_at(node, "minItems") is .Some(m) && n.to_f64() < m {
+        out.push(fault(path, "minItems", "expected at least ${member(node, "minItems").encode()} items"))
+    }
+    if num_at(node, "maxItems") is .Some(m) && n.to_f64() > m {
+        out.push(fault(path, "maxItems", "expected at most ${member(node, "maxItems").encode()} items"))
+    }
+    if (member(node, "uniqueItems").as_bool() ?? false) && !unique(v) { out.push(fault(path, "uniqueItems", "expected unique items")) }
+    if has(node, "contains") {
+        let hits: u64 = 0
+        for i in 0..n { if ok(mut cx, member(node, "contains"), b, item(v, i)) { hits += 1 } }
+        let (least, most) = contain_bounds(node)
+        if hits.to_f64() < least || hits.to_f64() > most {
+            let low = number(least).encode()
+            let high = number(most).encode()
+            let message = if !has(node, "maxContains") {
+                "expected at least $low matching ${if least == 1.0 { "item" } else { "items" }}"
+            } else if least == 0.0 {
+                "expected at most $high matching ${if most == 1.0 { "item" } else { "items" }}"
+            } else {
+                "expected between $low and $high matching items"
+            }
+            out.push(fault(path, "contains", message))
+        }
+    }
+}
+
+/// The branch a `$ref` branch names, or the branch itself.
+fn referred(cx: Cx, s: std.json.Value, b: str) -> std.json.Value {
+    let .Some(ref) = str_at(s, "$$ref") else { return s.clone() }
+    let .Some(t) = cx.resolve(ref, base_of(s, b, false)) else { return flag(false) }
+    t.schema.clone()
+}
+
+fn explain_union(mut cx: Cx, move branches: Vec<std.json.Value>, b: str, v: std.json.Value, path: str, mut out: Vec<Fault>, exactly_one: bool) {
+    let matches: u64 = 0
+    for s in branches { if ok(mut cx, s, b, v) { matches += 1 } }
+    if matches == 1 || (!exactly_one && matches > 0) { return }
+    let keyword = if exactly_one { "oneOf" } else { "anyOf" }
+    if matches > 1 { out.push(fault(path, keyword, "matches more than one alternative")); return }
+    // A tagged union reports the branch its tag selects.
+    let resolved: Vec<std.json.Value> = []
+    for s in branches { resolved.push(referred(cx, s, b)) }
+    if v.is_object() && resolved.len() > 0 {
+        for key in entries(resolved[0], "properties").keys {
+            let tags: Vec<std.json.Value> = []
+            for s in resolved {
+                let p = entries(s, "properties")
+                let .Some(j) = p.find(key) else { break }
+                let tag = p.values[j]
+                if !has(tag, "const") { break }
+                let value = member(tag, "const")
+                if value.is_object() || value.is_array() || tags.find_index({ x => same(x, value) }).is_some() { break }
+                tags.push(value)
+            }
+            if tags.len() != resolved.len() { continue }
+            let o = Members.of(v)
+            let picked: Option<u64> = .None
+            if o.find(key) is .Some(j) { picked = tags.find_index({ x => same(x, o.values[j]) }) }
+            if picked is .Some(i) { explain(mut cx, branches[i], b, false, v, path, mut out) }
+            else { out.push(fault(below(path, key), keyword, "expected one of ${listed(tags)}")) }
+            return
+        }
+    }
+    // An object is blamed on the branch that declares most of its keys, then on the one whose first error is deepest.
+    let best: Vec<Fault> = []
+    let best_declared: u64 = 0
+    for i in 0..branches.len() {
+        let got: Vec<Fault> = []
+        explain(mut cx, branches[i], b, false, v, path, mut got)
+        if got.len() == 0 { continue }
+        let declared: u64 = 0
+        let properties = entries(resolved[i], "properties")
+        for k in Members.of(v).keys { if properties.find(k).is_some() { declared += 1 } }
+        if best.len() == 0 || declared > best_declared || (declared == best_declared && got[0].path.len() > best[0].path.len()) {
+            best = got
+            best_declared = declared
+        }
+    }
+    if best.len() == 0 { out.push(fault(path, keyword, "matches no alternative")) }
+    for f in best { out.push(f.clone()) }
+}
+
+fn explain_unevaluated(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value, path: str, mut out: Vec<Fault>) {
+    let seen = Seen {}
+    let _ = keywords(mut cx, node, b, v, mut seen)
+    if v.is_object() && has(node, "unevaluatedProperties") {
+        let extra = member(node, "unevaluatedProperties")
+        let o = Members.of(v)
+        for i in 0..o.keys.len() {
+            if seen.keys.contains(o.keys[i]) { continue }
+            let at = below(path, o.keys[i])
+            if extra.as_bool() is .Some(false) { out.push(fault(at, "unevaluatedProperties", "unknown field")) }
+            else { explain(mut cx, extra, b, false, o.values[i], at, mut out) }
+        }
+    }
+    if v.is_array() && has(node, "unevaluatedItems") {
+        let extra = member(node, "unevaluatedItems")
+        for i in 0..v.len() {
+            if seen.items.contains(i) { continue }
+            if extra.as_bool() is .Some(false) { out.push(fault("$path/$i", "unevaluatedItems", "unexpected item")) }
+            else { explain(mut cx, extra, b, false, item(v, i), "$path/$i", mut out) }
+        }
+    }
+}
+
+// ---- coercion ----
+
+/// Upstream's three passes: drop optional nulls, TypeBox's `Value.Convert`, then primitives by `type`.
+fn coerce(mut cx: Cx, v: std.json.Value) -> std.json.Value {
+    let root = cx.root.clone()
+    let without = drop_nulls(mut cx, v, root, ROOT)
+    let converted = convert(mut cx, root, ROOT, false, without)
+    coerce_types(mut cx, converted, root, ROOT)
+}
+
+fn item_schema(node: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let (prefix, rest) = item_schemas(node)
+    if i < prefix.len() { return .Some(prefix[i].clone()) }
+    if member(node, "items").is_array() { return .None }
+    rest
+}
+
+fn drop_nulls(mut cx: Cx, v: std.json.Value, schema: std.json.Value, base: str) -> std.json.Value {
+    if !schema.is_object() || cx.depth >= DEEPEST { return v.clone() }
+    let b = base_of(schema, base, false)
+    cx.depth += 1
+    let result = if v.is_array() {
+        let out: Vec<std.json.Value> = []
+        for i in 0..v.len() {
+            let x = item(v, i)
+            if item_schema(schema, i) is .Some(s) { out.push(drop_nulls(mut cx, x, s, b)) } else { out.push(x) }
+        }
+        list(out)
+    } else if v.is_object() {
+        drop_null_members(mut cx, v, schema, b)
+    } else {
+        v.clone()
+    }
+    cx.depth -= 1
+    result
+}
+
+fn drop_null_members(mut cx: Cx, v: std.json.Value, schema: std.json.Value, b: str) -> std.json.Value {
+    let o = Members.of(v)
+    let out = Members {}
+    let properties = entries(schema, "properties")
+    let patterns = entries(schema, "patternProperties")
+    let required = strings(schema, "required")
+    for i in 0..o.keys.len() {
+        let k = o.keys[i]
+        let x = o.values[i].clone()
+        let matched = false
+        if properties.find(k) is .Some(j) {
+            matched = true
+            let property = properties.values[j]
+            // A `$ref` may allow the null.
+            if x.is_null() && !required.contains(k) && str_at(property, "$$ref") is .None && !ok(mut cx, property, b, x) { continue }
+            x = drop_nulls(mut cx, x, property, b)
+        }
+        for j in 0..patterns.keys.len() {
+            if found(patterns.keys[j], k) ?? false {
+                matched = true
+                x = drop_nulls(mut cx, x, patterns.values[j], b)
+            }
+        }
+        if !matched && member(schema, "additionalProperties").is_object() {
+            x = drop_nulls(mut cx, x, member(schema, "additionalProperties"), b)
+        }
+        out.set(k, x)
+    }
+    out.value()
+}
+
+fn convert(mut cx: Cx, node: std.json.Value, base: str, own: bool, v: std.json.Value) -> std.json.Value {
+    if !node.is_object() || cx.depth >= DEEPEST { return v.clone() }
+    let b = base_of(node, base, own)
+    cx.depth += 1
+    let result = if str_at(node, "$$ref") is .Some(ref) {
+        if cx.resolve(ref, b) is .Some(t) { reenter(mut cx, resolve_uri(ref, b), t.schema, t.base, v) } else { v.clone() }
+    } else {
+        convert_node(mut cx, node, b, v)
+    }
+    cx.depth -= 1
+    result
+}
+
+/// Converts a `$ref` target: a recursive schema that meets a value no branch accepts would never end.
+fn reenter(mut cx: Cx, uri: str, node: std.json.Value, base: str, v: std.json.Value) -> std.json.Value {
+    if !node.is_object() { return v.clone() }
+    let key = "$uri ${v.encode()}"
+    if cx.entered.contains(key) { cx.cuts += 1; return v.clone() }
+    if cx.memo.get_view(key) is .Some(r) { return r.to_owned() }
+    let cuts = cx.cuts
+    cx.entered.push(key.clone())
+    let result = convert(mut cx, node, base, true, v)
+    let _ = try cx.entered.pop()
+    if cx.cuts == cuts { cx.memo.insert(key, result.clone()) }
+    result
+}
+
+fn convert_node(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value) -> std.json.Value {
+    if has(node, "const") { return convert_literal(member(node, "const"), v) }
+    if member(node, "enum").is_array() {
+        let values = elements(node, "enum")
+        if values.find_index({ x => same(v, x) }) is .Some(_) { return v.clone() }
+        for x in values {
+            let candidate = convert_literal(x, v)
+            if candidate != v && ok(mut cx, node, b, candidate) { return candidate }
+        }
+        return v.clone()
+    }
+    if member(node, "anyOf").is_array() { return convert_union(mut cx, node, elements(node, "anyOf"), b, v) }
+    if member(node, "oneOf").is_array() { return convert_union(mut cx, node, elements(node, "oneOf"), b, v) }
+    if member(node, "allOf").is_array() {
+        let next = v.clone()
+        for s in elements(node, "allOf") { next = convert(mut cx, s, b, false, next) }
+        return convert_members(mut cx, node, b, next)
+    }
+    if has(node, "type") {
+        let kind = str_at(node, "type") ?? return v.clone()
+        if kind == "string" { return to_text(v) ?? v.clone() }
+        if kind == "number" { return to_number(v) ?? v.clone() }
+        if kind == "integer" {
+            let n = to_number(v) ?? return v.clone()
+            return number((n.as_f64() ?? 0.0).trunc())
+        }
+        if kind == "boolean" { return to_boolean(v) ?? v.clone() }
+        if kind == "null" { return to_null(v) ?? v.clone() }
+        if kind == "array" { return convert_array(mut cx, node, b, v) }
+        if kind == "object" { return convert_object(mut cx, node, b, v) }
+        return v.clone()
+    }
+    if has(node, "properties") || has(node, "patternProperties") { return convert_object(mut cx, node, b, v) }
+    if has(node, "items") || has(node, "prefixItems") { return convert_array(mut cx, node, b, v) }
+    v.clone()
+}
+
+/// A value one branch accepts stays; else the first branch's conversion that the whole union accepts.
+fn convert_union(mut cx: Cx, node: std.json.Value, move branches: Vec<std.json.Value>, b: str, v: std.json.Value) -> std.json.Value {
+    for s in branches { if ok(mut cx, s, b, v) { return convert_members(mut cx, node, b, v) } }
+    for s in branches {
+        let inner = convert(mut cx, s, b, false, v)
+        let candidate = convert_members(mut cx, node, b, inner)
+        if ok(mut cx, node, b, candidate) { return candidate }
+    }
+    convert_members(mut cx, node, b, v)
+}
+
+fn convert_members(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value) -> std.json.Value {
+    if has(node, "properties") || has(node, "patternProperties") || has(node, "additionalProperties") {
+        return convert_object(mut cx, node, b, v)
+    }
+    v.clone()
+}
+
+fn convert_array(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value) -> std.json.Value {
+    let tuple = member(node, "items").is_array() || member(node, "prefixItems").is_array()
+    // A single value becomes a one-item array, but never for a tuple.
+    if !v.is_array() {
+        if tuple { return v.clone() }
+        let one: Vec<std.json.Value> = []
+        one.push(if member(node, "items").is_object() { convert(mut cx, member(node, "items"), b, false, v) } else { v.clone() })
+        return list(one)
+    }
+    let out: Vec<std.json.Value> = []
+    let (prefix, rest) = item_schemas(node)
+    for i in 0..v.len() {
+        let x = item(v, i)
+        if i < prefix.len() { out.push(convert(mut cx, prefix[i], b, false, x)) }
+        else if member(node, "items").is_array() { out.push(x) }
+        else if rest is .Some(s) { out.push(convert(mut cx, s, b, false, x)) }
+        else { out.push(x) }
+    }
+    list(out)
+}
+
+fn convert_object(mut cx: Cx, node: std.json.Value, b: str, v: std.json.Value) -> std.json.Value {
+    if !v.is_object() { return v.clone() }
+    let o = Members.of(v)
+    let properties = entries(node, "properties")
+    let patterns = entries(node, "patternProperties")
+    let out = Members {}
+    for i in 0..o.keys.len() {
+        let k = o.keys[i]
+        let next = o.values[i].clone()
+        let matched = false
+        if properties.find(k) is .Some(j) {
+            matched = true
+            next = convert(mut cx, properties.values[j], b, false, next)
+        }
+        for j in 0..patterns.keys.len() {
+            if found(patterns.keys[j], k) ?? false {
+                matched = true
+                next = convert(mut cx, patterns.values[j], b, false, next)
+            }
+        }
+        if !matched && member(node, "additionalProperties").is_object() {
+            next = convert(mut cx, member(node, "additionalProperties"), b, false, next)
+        }
+        out.set(k, next)
+    }
+    out.value()
+}
+
+/// TypeBox's conversions of one value: a result, or none.
+fn to_text(v: std.json.Value) -> Option<std.json.Value> {
+    if v.is_str() { return .Some(v.clone()) }
+    if v.is_bool() || v.is_number() || v.is_null() { return .Some(text(v.encode())) }
+    .None
+}
+
+fn to_number(v: std.json.Value) -> Option<std.json.Value> {
+    if v.as_bool() is .Some(b) { return .Some(number(if b { 1.0 } else { 0.0 })) }
+    if v.is_number() { return .Some(v.clone()) }
+    if v.is_null() { return .Some(number(0.0)) }
+    let s = v.as_str() ?? return .None
+    if js_number(s) is .Some(x) { return .Some(number(x)) }
+    let lower = std.text.lower(s)
+    if lower == "false" { return .Some(number(0.0)) }
+    if lower == "true" { return .Some(number(1.0)) }
+    // A bigint literal, such as `12n`.
+    if s.ends_with("n") && integer_literal(s[0..s.len() - 1]) {
+        if js_number(s[0..s.len() - 1]) is .Some(x) && x <= 9007199254740991.0 && x >= -9007199254740991.0 { return .Some(number(x)) }
+    }
+    .None
+}
+
+fn integer_literal(s: str) -> bool {
+    let d: str = if s.starts_with("-") { s[1..].clone() } else { s.clone() }
+    all_digits(d) && (d.len() == 1 || d.byte(0) != '0')
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// JavaScript's `+s` when it is finite.
+fn js_number(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .Some(0.0) }
+    if t.len() > 2 && t.byte(0) == '0' {
+        let c = t.byte(1) | 32
+        let radix: u8 = if c == 'x' { 16 } else if c == 'o' { 8 } else if c == 'b' { 2 } else { 0 }
+        if radix > 0 {
+            let x = 0.0
+            for i in 2..t.len() {
+                let d = hex(t.byte(i))
+                if d >= radix { return .None }
+                x = x * radix.to_f64() + d.to_f64()
+            }
+            return .Some(x)
+        }
+    }
+    let negative = t.starts_with("-")
+    let body: str = if negative || t.starts_with("+") { t[1..].clone() } else { t }
+    let exponent = ""
+    let mantissa = body.clone()
+    for i in 0..body.len() {
+        if body.byte(i) == 'e' || body.byte(i) == 'E' {
+            mantissa = body[0..i].clone()
+            let e: str = body[i + 1..].clone()
+            let digits: str = if e.starts_with("+") || e.starts_with("-") { e[1..].clone() } else { e.clone() }
+            if !all_digits(digits) { return .None }
+            exponent = "e$e"
+            break
+        }
+    }
+    let whole = mantissa.clone()
+    let fraction = ""
+    if (try mantissa.find(".")) is .Ok(dot) {
+        whole = mantissa[0..dot].clone()
+        fraction = mantissa[dot + 1..].clone()
+    }
+    if whole.is_empty() && fraction.is_empty() { return .None }
+    if !(whole.is_empty() || all_digits(whole)) || !(fraction.is_empty() || all_digits(fraction)) { return .None }
+    let lead: u64 = 0
+    while lead + 1 < whole.len() && whole.byte(lead) == '0' { lead += 1 }
+    let clean = "${if negative { "-" } else { "" }}${if whole.is_empty() { "0" } else { whole[lead..].clone() }}${if fraction.is_empty() { "" } else { ".$fraction" }}$exponent"
+    let v = std.json.Value.parse(clean) ?? return .None
+    let x = v.as_f64() ?? return .None
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+fn to_boolean(v: std.json.Value) -> Option<std.json.Value> {
+    if v.is_bool() { return .Some(v.clone()) }
+    if v.is_null() { return .Some(flag(false)) }
+    if v.is_number() {
+        let x = v.as_f64() ?? return .None
+        return if x == 0.0 { .Some(flag(false)) } else if x == 1.0 { .Some(flag(true)) } else { .None }
+    }
+    let s = v.as_str() ?? return .None
+    let lower = std.text.lower(s)
+    if lower == "false" || s == "0" { return .Some(flag(false)) }
+    if lower == "true" || s == "1" { return .Some(flag(true)) }
+    .None
+}
+
+fn to_null(v: std.json.Value) -> Option<std.json.Value> {
+    let zero = v.is_null() || (v.as_bool() is .Some(false)) || (v.is_number() && (v.as_f64() ?? 1.0) == 0.0)
+    if zero { return .Some(std.json.Value.Null) }
+    let s = v.as_str() ?? return .None
+    let lower = std.text.lower(s)
+    if lower == "undefined" || lower == "null" || s == "" || s == "0" { return .Some(std.json.Value.Null) }
+    .None
+}
+
+/// A `const` or enum value taken from a value of another type that converts to exactly it.
+fn convert_literal(literal: std.json.Value, v: std.json.Value) -> std.json.Value {
+    if same(literal, v) { return v.clone() }
+    let result = if literal.is_str() { to_text(v) } else if literal.is_number() { to_number(v) } else if literal.is_bool() { to_boolean(v) } else { Option<std.json.Value>.None }
+    if result is .Some(r) && same(r, literal) { return r.clone() }
+    v.clone()
+}
+
+fn coerce_types(mut cx: Cx, v: std.json.Value, schema: std.json.Value, base: str) -> std.json.Value {
+    if !schema.is_object() || cx.depth >= DEEPEST { return v.clone() }
+    let b = base_of(schema, base, false)
+    cx.depth += 1
+    let next = v.clone()
+    for s in elements(schema, "allOf") { next = coerce_types(mut cx, next, s, b) }
+    if member(schema, "anyOf").is_array() { next = coerce_union(mut cx, next, elements(schema, "anyOf"), b) }
+    if member(schema, "oneOf").is_array() { next = coerce_union(mut cx, next, elements(schema, "oneOf"), b) }
+    let types = types_of(schema)
+    let member_type = types.len() > 1 && types.find_index({ t => is_type(next, t) }).is_some()
+    if !member_type {
+        for t in types {
+            if coerce_primitive(next, t) is .Some(c) { next = c.clone(); break }
+        }
+    }
+    if types.contains("object") && next.is_object() { next = coerce_properties(mut cx, next, schema, b) }
+    if types.contains("array") && next.is_array() {
+        let out: Vec<std.json.Value> = []
+        for i in 0..next.len() {
+            let x = item(next, i)
+            if item_schema(schema, i) is .Some(s) { out.push(coerce_types(mut cx, x, s, b)) } else { out.push(x) }
+        }
+        next = list(out)
+    }
+    cx.depth -= 1
+    next
+}
+
+fn coerce_union(mut cx: Cx, v: std.json.Value, move branches: Vec<std.json.Value>, base: str) -> std.json.Value {
+    for s in branches { if ok(mut cx, s, base, v) { return v.clone() } }
+    for s in branches {
+        let coerced = coerce_types(mut cx, v, s, base)
+        if ok(mut cx, s, base, coerced) { return coerced }
+    }
+    v.clone()
+}
+
+fn coerce_properties(mut cx: Cx, v: std.json.Value, schema: std.json.Value, b: str) -> std.json.Value {
+    let o = Members.of(v)
+    let properties = entries(schema, "properties")
+    let patterns = entries(schema, "patternProperties")
+    let out = Members {}
+    for i in 0..o.keys.len() {
+        let k = o.keys[i]
+        let x = o.values[i].clone()
+        let matched = false
+        if properties.find(k) is .Some(j) {
+            matched = true
+            x = coerce_types(mut cx, x, properties.values[j], b)
+        }
+        for j in 0..patterns.keys.len() {
+            if found(patterns.keys[j], k) ?? false {
+                matched = true
+                x = coerce_types(mut cx, x, patterns.values[j], b)
+            }
+        }
+        if !matched && member(schema, "additionalProperties").is_object() {
+            x = coerce_types(mut cx, x, member(schema, "additionalProperties"), b)
+        }
+        out.set(k, x)
+    }
+    out.value()
+}
+
+/// Pass 3 for one type name: the new value, or none when it does not apply.
+fn coerce_primitive(v: std.json.Value, kind: str) -> Option<std.json.Value> {
+    if kind == "number" || kind == "integer" {
+        if v.is_null() { return .Some(number(0.0)) }
+        if v.as_bool() is .Some(b) { return .Some(number(if b { 1.0 } else { 0.0 })) }
+        let s = v.as_str() ?? return .None
+        if s.trim().is_empty() { return .None }
+        let x = js_number(s) ?? return .None
+        return if kind == "number" || x.trunc() == x { .Some(number(x)) } else { .None }
+    }
+    let one = v.is_number() && (v.as_f64() ?? 0.0) == 1.0
+    let zero = v.is_number() && (v.as_f64() ?? 1.0) == 0.0
+    let s: str = if v.as_str() is .Some(t) { t.clone() } else { "\x00" }
+    if kind == "boolean" {
+        if v.is_null() || s == "false" || zero { return .Some(flag(false)) }
+        return if s == "true" || one { .Some(flag(true)) } else { .None }
+    }
+    if kind == "string" {
+        if v.is_null() { return .Some(text("")) }
+        return if v.is_number() || v.is_bool() { .Some(text(v.encode())) } else { .None }
+    }
+    if kind == "null" && (s == "" || zero || (v.as_bool() is .Some(false))) { return .Some(std.json.Value.Null) }
+    .None
+}
+
+// ---- the passes by themselves, for tests ----
+
+/// Pass 2 alone: TypeBox's `Value.Convert`.
+pub fn converted(schema: str, value: str) -> str {
+    let root = std.json.Value.parse(schema) ?? return "bad schema"
+    let v = std.json.Value.parse(value) ?? return "bad value"
+    let cx = Cx.new(root)
+    convert(mut cx, cx.root.clone(), ROOT, false, normal(v)).encode()
+}
+
+/// Whether the value passes the schema as it is.
+pub fn accepts(schema: str, value: str) -> bool {
+    let root = std.json.Value.parse(schema) ?? return false
+    let v = std.json.Value.parse(value) ?? return false
+    let cx = Cx.new(root)
+    ok(mut cx, cx.root.clone(), ROOT, normal(v))
+}
+
+/// All three passes.
+pub fn coerced(schema: str, value: str) -> str {
+    let root = std.json.Value.parse(schema) ?? return "bad schema"
+    let v = std.json.Value.parse(value) ?? return "bad value"
+    let cx = Cx.new(root)
+    coerce(mut cx, normal(v)).encode()
+}
+
+/// The errors of the value as it is, as `path|keyword|message`.
+pub fn faults(schema: str, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = std.json.Value.parse(schema) ?? return out
+    let v = std.json.Value.parse(value) ?? return out
+    let cx = Cx.new(root)
+    let v = normal(v)
+    if ok(mut cx, cx.root.clone(), ROOT, v) { return out }
+    for f in errors(mut cx, v) { out.push("${f.path}|${f.keyword}|${f.message}") }
+    out
+}

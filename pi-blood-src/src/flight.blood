@@ -1,0 +1,250 @@
+namespace pi.host
+
+// The calls of a batch that run beside the main task: built-in tools and HTTP requests in forks, stdio requests in
+// their servers. Whatever loop the main task is in takes them in with `Host.land`, also while an extension or a nested
+// batch runs.
+
+/// What a fork hands back to the main task. `key` names the call.
+pub enum Landing {
+    Done { key: u64, outcome: pi.tool.Outcome },
+    Output { key: u64, text: str, details: str },
+    Reply { key: u64, reply: pi.mcp.Reply, at_ns: u64 },
+}
+
+pub struct Flight { key: u64, began: u64, by: Owner, kind: Flying }
+
+/// Whose call it is: `parent` is the call that made a nested one, `depth` how deep in handlers its batch was made.
+pub struct Owner { call: pi.tool.Call, nested: bool, parent: str, depth: u64 }
+
+/// A call that ran and whose `tool_result` handlers and end are still to come.
+pub struct Ready { key: u64, by: Owner, outcome: pi.tool.Outcome }
+
+pub enum Flying {
+    /// `files` are those an edit or a write changes; `head` starts its live updates.
+    Job { files: Vec<str>, head: str, counted: Vec<pi.write_counts.Before> },
+    Http { server: u64, id: u64, call: pi.mcp.Outgoing, until: u64 },
+    Stdio { server: u64, wait: pi.mcp.Wait, tool: str, head: str, said: str },
+    /// An extension tool beside others, by the number its promise has in the VM.
+    Ext { promise: u64 },
+}
+
+/// How long a turn of a waiting loop may block.
+pub const HOVER_NS: u64 = 5000000;
+
+/// Runs the jobs of one batch; `live` tells the output of its only one while it runs.
+pub fn fly(jobs: Vec<pi.builtin.Job>, base: u64, live: bool, stop: std.tasks.CancelSource, out: std.sync.Sink<Landing>) needs { pi.Crew, std.tasks.Tasks } {
+    if live {
+        let key = base + jobs[0].at
+        let done = pi.builtin.run_live(jobs[0], stop, { (text: str, details: str) -> () => let _ = out.try_send(Landing.Output { key, text: text.clone(), details: details.clone() }) })
+        let _ = out.try_send(Landing.Done { key, outcome: done })
+        return
+    }
+    let _ = pi.builtin.run_each(jobs, stop, base, out)
+}
+
+pub fn request(q: pi.mcp.Request, key: u64, stop: std.tasks.CancelSource, out: std.sync.Sink<Landing>) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let reply = pi.mcp.exchange(q, stop.token())
+    let _ = out.try_send(Landing.Reply { key, reply, at_ns: std.sys.Clock.now() })
+}
+
+/// Takes in what has happened to the calls in flight, blocking for up to `wait_ns` when nothing has, and ends
+/// those that are done.
+pub fn Host.land(mut h: Host, wait_ns: u64) needs { pi.World, std.tasks.Tasks } {
+    h.receive_flights(wait_ns)
+    h.finish_ready()
+}
+
+fn Host.receive_flights(mut h: Host, wait_ns: u64) needs { pi.World, std.tasks.Tasks } {
+    if h.flights.len() == 0 { return }
+    let any = false
+    while h.landing.try_recv() is .Ok(x) { h.touch_down(x); any = true }
+    let stdio: Vec<u64> = []
+    for f in h.flights { if f.kind is .Stdio { .. } { stdio.push(f.key) } }
+    if stdio.len() == 0 {
+        if !any && wait_ns > 0 && h.landing.recv_timeout(wait_ns) is .Ok(x) { h.touch_down(x) }
+        return
+    }
+    let slice = std.num.max<u64>(wait_ns / stdio.len(), 1000)
+    for key in stdio { h.look(key, slice) }
+}
+
+/// Waits until no call with a key in `from..to` is in flight.
+pub fn Host.await_flights(mut h: Host, from: u64, to: u64) needs { pi.World, std.tasks.Tasks } {
+    h.land(0)
+    while h.flights.any({ f => f.key >= from && f.key < to }) || h.ready.any({ r => r.key >= from && r.key < to }) { h.land(HOVER_NS) }
+}
+
+/// Whether an edit or a write in flight changes one of `files`.
+pub fn Host.changing(h: Host, files: Vec<str>) -> bool {
+    files.len() > 0 && h.flights.any({ f => if f.kind is .Job { files: theirs, .. } { theirs.any({ one => files.contains(one) }) } else { false } })
+}
+
+/// Waits for the changes of `files` in flight, so that a change made meanwhile cannot lose one of theirs.
+pub fn Host.await_changes(mut h: Host, files: Vec<str>) needs { pi.World, std.tasks.Tasks } {
+    while h.changing(files) { h.land(HOVER_NS) }
+}
+
+fn Host.flight(mut h: Host, key: u64) -> Option<Flight> {
+    let k = h.flights.find_index({ f => f.key == key }) ?? return .None
+    .Some(h.flights.remove(k) ?? return .None)
+}
+
+fn Host.arrive(mut h: Host, f: Flight, move o: pi.tool.Outcome, at_ns: u64) {
+    if o.ended == 0 { o.ended = at_ns; o.ms = (at_ns - f.began) / 1000000 }
+    h.ready.push(Ready { key: f.key, by: f.by.clone(), outcome: move o })
+}
+
+fn Host.finish_ready(mut h: Host) needs { pi.World, std.tasks.Tasks } {
+    while h.ready.len() > 0 {
+        let r = h.ready.remove(0) ?? break
+        let o = h.finish(r.by.clone(), true, r.outcome.clone())
+        h.arrived.push((r.key, o))
+    }
+}
+
+/// Ends one call: `tool_result` handlers hear of one that `ran`, then everybody that it ended.
+pub fn Host.finish(mut h: Host, by: Owner, ran: bool, move o: pi.tool.Outcome) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    // As outside the handlers the main task may be in when this call ends.
+    let depth = std.mem.replace(mut h.ext.depth, by.depth)
+    let out = if ran && h.ext.hears("tool_result") { h.tool_result(by.call.clone(), move o) } else { move o }
+    if !by.nested { pi.images.fit(mut out, h.shrink, h.limits) }
+    h.hear_updates()
+    // Nobody watches an extension's calls outside any tool call.
+    if h.live.len_linear() > 0 && (!by.nested || !by.parent.is_empty()) {
+        let line = h.end_line(by.call, out, by.parent)
+        h.live[0].emit(line)
+        let _ = h.emit("tool_execution_end", line)
+    }
+    h.ext.depth = depth
+    out
+}
+
+/// The `tool_execution_end` event of a call; a nested one names its `parent`.
+pub fn Host.end_line(mut h: Host, c: pi.tool.Call, o: pi.tool.Outcome, parent: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"type\":\"tool_execution_end\"")
+    pi.message.put_field(mut line, "toolCallId", c.id)
+    pi.message.put_field(mut line, "toolName", c.name)
+    line.push_str(",\"result\":")
+    pi.agent.put_result(mut line, o)
+    if parent.is_empty() {
+        let args = if (try std.json.Value.parse(c.args)) is .Ok(_) { c.args.clone() } else { "{}" }
+        let shown = h.draw("result", c.name, "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}}", false, c.id, args)
+        if !shown.is_empty() { pi.message.put_field(mut line, "shown", shown) }
+    }
+    line.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}")
+    if !parent.is_empty() { pi.message.put_field(mut line, "parentToolCallId", parent) }
+    line.push_byte('}')
+    line.to_str() ?? "{}"
+}
+
+/// Extension handlers hear of the updates told so far.
+pub fn Host.hear_updates(mut h: Host) needs { pi.World, std.tasks.Tasks } {
+    while h.unheard.try_recv() is .Ok(line) {
+        if line.starts_with("{\"type\":\"tool_execution_update\"") { let _ = h.emit("tool_execution_update", line) }
+    }
+}
+
+/// Ends the extension tools whose promises settled, each now, not when its neighbors do.
+pub fn Host.answer_flights(mut h: Host) needs { pi.World, std.tasks.Tasks } {
+    let settled = h.ext.done.clone()
+    for (promise, ok, text, ended) in settled { h.settled_flight(promise, pi.ext.Done { ok, text: text.clone(), ended }) }
+}
+
+fn Host.settled_flight(mut h: Host, promise: u64, done: pi.ext.Done) needs { pi.World, std.tasks.Tasks } {
+    let found = h.flights.find_index({ f => f.kind is .Ext { promise: p } && p == promise })
+    let .Some(k) = found else { return }
+    let f = h.flights.remove(k) ?? return
+    let o = pi.ext.said_by(f.by.call.name, done)
+    o.ended = done.ended
+    o.ms = (done.ended - f.began) / 1000000
+    if h.running.find_index({ r => r.id == f.by.call.id }) is .Some(r) {
+        if h.running[r].top && h.running[r].record.calls.len() > 0 {
+            o.calls = h.running[r].record.json()
+            o.usage.add(h.running[r].record.usage)
+        }
+    }
+    h.arrive(f, move o, done.ended)
+}
+
+fn Host.update(h: Host, head: str, rest: str) needs { pi.Crew, std.tasks.Tasks } {
+    if h.live.len_linear() > 0 { h.live[0].emit("$head,\"partialResult\":$rest}") }
+}
+
+/// Tells the UI the nested calls of a running codemode script, as pi-bolt does.
+pub fn Host.codemode_update(h: Host, by: Owner, calls: str) needs { pi.Crew, std.tasks.Tasks } {
+    if h.live.len_linear() == 0 { return }
+    let args = if by.call.args.is_empty() { "{}" } else { by.call.args.clone() }
+    h.live[0].emit("{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(by.call.id)},\"toolName\":\"codemode\",\"args\":$args,\"partialResult\":{\"content\":[],\"details\":$calls}}")
+}
+
+fn Host.touch_down(mut h: Host, move x: Landing) needs { pi.World, std.tasks.Tasks } {
+    match x {
+        .Output { key, text, details } => {
+            let k = h.flights.find_index({ f => f.key == key }) ?? return
+            let f = h.flights[k].clone()
+            let .Job { head, .. } = f.kind else { return }
+            let content = if text.is_empty() { "" } else { "{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}" }
+            let more = if details.is_empty() { "" } else { ",\"details\":$details" }
+            h.update(head, "{\"content\":[$content]$more}")
+            if h.watched.contains(f.by.call.id) { h.watching.push((f.by.call.id.clone(), "{\"content\":[$content]$more}")) }
+        }
+        .Done { key, outcome } => {
+            let f = h.flight(key) ?? return
+            let done: Vec<pi.tool.Outcome> = [outcome.clone()]
+            if f.kind is .Job { counted, .. } { pi.write_counts.after(counted.clone(), mut done) }
+            h.arrive(f, done[0].clone(), std.sys.Clock.now())
+        }
+        .Reply { key, reply, at_ns } => {
+            let f = h.flight(key) ?? return
+            let .Http { server, id, call, until } = f.kind else { return }
+            let stop = h.stop.share()
+            defer std.tasks.CancelSource.close(move stop)
+            let settled = try h.servers[server].settle(reply.clone(), id, call.clone(), stop.token(), until)
+            let name = h.servers[server].config.name.clone()
+            let got = match settled {
+                .Ok(_) => {
+                    let tool = pi.mcp.tool_of(call.params)
+                    let read = try { pi.mcp.call_result(h.servers[server].wait_telling(id, h.stop, { (_: str) -> () => () })?)? }
+                    match read {
+                        .Ok(r) => pi.mcp.outcome(name, tool, r, h.servers[server].resources),
+                        .Err(e) => { h.dropped(server, e); pi.tool.bad("MCP server $name: ${e.text}") }
+                    }
+                }
+                .Err(e) => { h.dropped(server, e); pi.tool.bad("MCP server $name: ${e.text}") }
+            }
+            h.arrive(f, got, at_ns)
+        }
+    }
+}
+
+/// One turn of waiting for a stdio reply.
+fn Host.look(mut h: Host, key: u64, slice_ns: u64) needs { pi.World, std.tasks.Tasks } {
+    let f = h.flight(key) ?? return
+    let .Stdio { server, wait, tool, head, said } = f.kind else { return }
+    let w = wait.clone()
+    let last = said.clone()
+    let told: Vec<str> = []
+    let name = h.servers[server].config.name.clone()
+    let seen = try h.servers[server].look(mut w, h.stop, { (text: str) -> () => if text != last { last = text.clone(); told.push(text.clone()) } }, slice_ns)
+    for text in told {
+        let partial = "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}],\"details\":{\"server\":${pi.tool.quoted(name)}}}"
+        h.update(head, partial)
+        if h.watched.contains(f.by.call.id) { h.watching.push((f.by.call.id.clone(), partial)) }
+    }
+    let got = match seen {
+        .Ok(.None) => {
+            h.flights.push(Flight { key, began: f.began, by: f.by.clone(), kind: Flying.Stdio { server, wait: w, tool: tool.clone(), head: head.clone(), said: last } })
+            return
+        }
+        .Ok(.Some(v)) => {
+            let read = try pi.mcp.call_result(v)
+            match read {
+                .Ok(r) => pi.mcp.outcome(name, tool, r, h.servers[server].resources),
+                .Err(e) => { h.dropped(server, e); pi.tool.bad("MCP server $name: ${e.text}") }
+            }
+        }
+        .Err(e) => { h.dropped(server, e); pi.tool.bad("MCP server $name: ${e.text}") }
+    }
+    h.arrive(f, got, std.sys.Clock.now())
+}

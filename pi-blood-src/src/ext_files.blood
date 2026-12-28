@@ -1,0 +1,271 @@
+/// The built-in tools with an extension's `operations` in the place of the local files and shell. The tool logic is
+/// that of [[pi.tools]], [[pi.read_stream]] and [[pi.paths]]; only what touches the files goes back into the VM.
+namespace pi.ext
+
+/// What one call of an operation gave: its value, or what it threw.
+struct Reply { ok: bool = false, value: std.json.Value = std.json.Value.Null, message: str = "", code: str = "", name: str = "Error", aborted: bool = false }
+
+/// `args` is the JSON of the argument list, without its brackets.
+fn operation(mut h: pi.host.Host, ops: str, method: str, args: str) -> Reply needs { pi.World, std.tasks.Tasks } {
+    let d = call(mut h, "operation", ops, "{\"method\":\"$method\",\"args\":[$args]}")
+    if !d.ok { return Reply { message: d.text.clone() } }
+    let v = std.json.Value.parse(d.text) ?? std.json.Value.Null
+    let name = pi.tool.text_at(v, "name")
+    Reply {
+        ok: pi.tool.flag_at(v, "ok", false), value: std.json.Value.parse(pi.tool.raw_at(v, "value")) ?? std.json.Value.Null,
+        message: pi.tool.text_at(v, "message"), code: pi.tool.text_at(v, "code"), name: if name.is_empty() { "Error" } else { name },
+        aborted: pi.tool.flag_at(v, "aborted", false),
+    }
+}
+
+fn why(r: Reply) -> str { if r.aborted { "Operation aborted" } else { r.message.clone() } }
+
+/// File content as the VM hands it over: text, or `{ b64 }` for bytes.
+fn bytes_of(v: std.json.Value) -> Vec<u8> {
+    if v.get_view("b64") is .Some(b) { return std.enc.base64_decode_vec(b.as_str() ?? "", std.enc.Base64.Standard) ?? [] }
+    let text = v.as_str() ?? ""
+    let d: [u8] = text
+    d.to_vec()
+}
+
+/// The first spelling `method` accepts: `access` and `isDirectory` reject with `ENOENT` for a path that names
+/// nothing, `exists` answers false. Also gives the reply that ended the search, or the first such rejection.
+fn seek(mut h: pi.host.Host, ops: str, method: str, list: Vec<pi.paths.Candidate>) -> (pi.paths.Found, Reply) needs { pi.World, std.tasks.Tasks } {
+    let last = Reply {}
+    let absent: Option<Reply> = .None
+    let got = pi.paths.find(list, { p =>
+        let r = operation(mut h, ops, method, pi.tool.quoted(p))
+        if r.ok {
+            let here = method != "exists" || (r.value.as_bool() ?? false)
+            last = r.clone()
+            if here { pi.paths.Probe.Here } else { pi.paths.Probe.Absent }
+        } else if !r.aborted && r.code == "ENOENT" {
+            if absent.is_none() { absent = .Some(r.clone()) }
+            pi.paths.Probe.Absent
+        } else {
+            last = r.clone()
+            pi.paths.Probe.Failed { why: why(r) }
+        }
+    }, { => false })
+    if !got.here && !got.unchecked && got.why.is_empty() { if absent is .Some(a) { return (got, a.clone()) } }
+    (got, last)
+}
+
+/// A tool made with `operations`: `v` is the request of the `builtin` call.
+fn run_custom(mut h: pi.host.Host, v: std.json.Value, ops: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let name = pi.tool.text_at(v, "name")
+    let raw = pi.tool.raw_at(v, "args")
+    let args = std.json.Value.parse(if name == "edit" { pi.edit.prepare(raw) } else { raw }) ?? return pi.tool.bad("Tool arguments are not valid JSON.")
+    let has = pi.tool.strings_at(v, "has")
+    let dir = pi.tool.text_at(v, "cwd")
+    let cwd = if dir.is_empty() { h.cwd.clone() } else { dir }
+    let given = pi.tool.text_at(args, "path")
+    if name == "write" {
+        let path = pi.tools.resolve(given, cwd, h.home)
+        let made = operation(mut h, ops, "mkdir", pi.tool.quoted(std.path.parent(path) ?? "/"))
+        if !made.ok { return pi.tool.bad(why(made)) }
+        let put = operation(mut h, ops, "writeFile", "${pi.tool.quoted(path)},${pi.tool.quoted(pi.tool.text_at(args, "content"))}")
+        if !put.ok { return pi.tool.bad(why(put)) }
+        return pi.tool.ok("Successfully wrote to $given")
+    }
+    if name == "edit" {
+        let edits: Vec<pi.edit.Edit> = []
+        if args.get_view("edits") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(e) = list.at_view(i) else { break }
+                edits.push(pi.edit.Edit { old: pi.tool.text_at(e, "oldText"), new: pi.tool.text_at(e, "newText") })
+            }
+        }
+        if edits.len() == 0 { return pi.tool.bad(pi.tools.NO_EDITS) }
+    }
+    let list = pi.paths.candidates(if given.is_empty() { "." } else { given }, cwd, h.home)
+    let method = if name == "grep" { "isDirectory" } else if name == "ls" || name == "find" { "exists" } else { "access" }
+    let (got, reply) = seek(mut h, ops, method, list.clone())
+    let found = list[got.at].clone()
+    let path = found.path.clone()
+    let at = pi.tool.quoted(path)
+    let missing = !got.here && !got.unchecked && got.why.is_empty()
+    if name == "read" || name == "edit" {
+        // A single spelling was not asked about yet.
+        let failed = if got.unchecked { operation(mut h, ops, "access", at) } else { reply.clone() }
+        if missing || !got.why.is_empty() || (got.unchecked && !failed.ok) {
+            if failed.aborted { return pi.tool.bad("Operation aborted") }
+            if name == "read" { return pi.tool.bad(failed.message) }
+            let what = if failed.code.is_empty() { "${failed.name}: ${failed.message}" } else { "Error code: ${failed.code}" }
+            return pi.tool.bad("Could not edit file: ${found.spelling}. $what.")
+        }
+        return if name == "read" { custom_read(mut h, v, ops, args, path, found.spelling, has) } else { custom_edit(mut h, ops, args, at, found.spelling) }
+    }
+    if !got.why.is_empty() { return pi.tool.bad(if reply.aborted { "Operation aborted" } else { "Could not check $path: ${got.why}" }) }
+    let answered = got.here
+    if name == "grep" {
+        if missing { return pi.tool.bad("Path not found: $path") }
+        if !answered {
+            let r = operation(mut h, ops, "isDirectory", at)
+            if !r.ok { return pi.tool.bad(if r.aborted { "Operation aborted" } else if r.code == "ENOENT" { "Path not found: $path" } else { "Could not check $path: ${r.message}" }) }
+        }
+        return pi.search.grep(args, path, h.stop)
+    }
+    if !answered {
+        let r = if missing { Reply { ok: true } } else { operation(mut h, ops, "exists", at) }
+        if !r.ok { return pi.tool.bad(why(r)) }
+        if !(r.value.as_bool() ?? false) { return pi.tool.bad("Path not found: $path") }
+    }
+    if name == "find" {
+        let limit = pi.tool.limit_at(args, "limit", 1000)
+        let pattern = pi.tool.text_at(args, "pattern")
+        if !has.contains("glob") { return pi.search.find(pattern, path, limit, h.stop) }
+        let r = operation(mut h, ops, "glob", "${pi.tool.quoted(pattern)},$at,{\"ignore\":[\"**/node_modules/**\",\"**/.git/**\"],\"limit\":${limit + 1}}")
+        if !r.ok { return pi.tool.bad(why(r)) }
+        return globbed(r.value, path, limit)
+    }
+    let stat = operation(mut h, ops, "stat", at)
+    if !stat.ok { return pi.tool.bad(why(stat)) }
+    if !pi.tool.flag_at(stat.value, "dir", false) { return pi.tool.bad("Not a directory: $path") }
+    let entries = operation(mut h, ops, "readdir", at)
+    if !entries.ok { return pi.tool.bad(if entries.aborted { "Operation aborted" } else { "Cannot read directory: ${entries.message}" }) }
+    let names: Vec<str> = []
+    for i in 0..entries.value.len() { if entries.value.at_view(i) is .Some(n) { names.push((n.as_str() ?? "").clone()) } }
+    let aborted = false
+    let out = pi.tools.listing(names, pi.tool.limit_at(args, "limit", 500), { entry =>
+        let r = operation(mut h, ops, "stat", pi.tool.quoted(std.path.join(path, entry)))
+        if r.aborted { aborted = true }
+        if r.ok { .Some(pi.tool.flag_at(r.value, "dir", false)) } else { .None }
+    })
+    if aborted { pi.tool.bad("Operation aborted") } else { out }
+}
+
+/// A result of `glob` relative to the folder searched; a folder keeps its slash.
+pub fn relativize(result: str, search: str) -> str {
+    let shown = if !result.starts_with("/") { result.clone() } else {
+        let from = std.path.normalize(search).split("/")
+        let to = std.path.normalize(result).split("/")
+        from.retain({ p => !p.is_empty() })
+        to.retain({ p => !p.is_empty() })
+        let same: u64 = 0
+        while same < from.len() && same < to.len() && from[same] == to[same] { same += 1 }
+        let parts: Vec<str> = []
+        for _ in same..from.len() { parts.push("..") }
+        for i in same..to.len() { parts.push(to[i].clone()) }
+        std.text.join(parts, "/")
+    }
+    if result.ends_with("/") && !shown.ends_with("/") { "$shown/" } else { shown }
+}
+
+fn globbed(value: std.json.Value, search: str, limit: u64) -> pi.tool.Outcome {
+    if value.len() == 0 { return pi.tool.ok("No files found matching pattern") }
+    let shown: Vec<str> = []
+    for i in 0..std.num.min<u64>(value.len(), limit) { if value.at_view(i) is .Some(p) { shown.push(relativize(p.as_str() ?? "", search)) } }
+    let notes: Vec<str> = []
+    let details: Vec<str> = []
+    if value.len() > limit {
+        notes.push("$limit results limit reached")
+        details.push("\"resultLimitReached\":$limit")
+    }
+    pi.tools.listed(std.text.join(shown, "\n"), notes, details)
+}
+
+/// The next chunk of the opened stream; empty at its end.
+fn next_piece(mut h: pi.host.Host, ops: str) -> Result<Vec<u8>, str> needs { pi.World, std.tasks.Tasks } {
+    loop {
+        let r = operation(mut h, ops, "next", "")
+        if !r.ok { return .Err(why(r)) }
+        if r.value is .Null { return .Ok([]) }
+        let bytes = bytes_of(r.value)
+        if bytes.len() > 0 { return .Ok(bytes) }
+    }
+}
+
+fn custom_read(mut h: pi.host.Host, v: std.json.Value, ops: str, args: std.json.Value, path: str, named: str, has: Vec<str>) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let at = pi.tool.quoted(path)
+    let mime = ""
+    if has.contains("detectImageMimeType") {
+        let r = operation(mut h, ops, "detectImageMimeType", at)
+        if !r.ok { return pi.tool.bad(why(r)) }
+        mime = (r.value.as_str() ?? "").clone()
+    }
+    let odd = pi.read_stream.odd(args)
+    if mime.is_empty() && !odd && has.contains("createReadStream") {
+        let opened = operation(mut h, ops, "open", at)
+        if !opened.ok { return pi.tool.bad(why(opened)) }
+        let limit: Option<u64> = .None
+        if args.get_view("limit") is .Some(n) { limit = n.as_u64() }
+        let out = match next_piece(mut h, ops) {
+            .Ok(first) => pi.read_stream.of_pieces(move first, std.u64.MAX, { (_: u64) -> Result<Vec<u8>, str> => next_piece(mut h, ops) }, pi.tool.count_at(args, "offset", 0), limit, named, { => false }),
+            .Err(e) => pi.tool.bad(e),
+        }
+        let _ = operation(mut h, ops, "close", "")
+        return out
+    }
+    let r = operation(mut h, ops, "readFile", at)
+    if !r.ok { return pi.tool.bad(why(r)) }
+    let raw = bytes_of(r.value)
+    if !mime.is_empty() {
+        let shrink = pi.tool.flag_at(v, "autoResizeImages", h.shrink)
+        let limits = if v.get_view("resizeOptions") is .Some(_) { pi.images.Limits.read(pi.tool.raw_at(v, "resizeOptions")) } else { h.limits }
+        return pi.read_stream.picture(move raw, mime, named, shrink, limits)
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    if odd {
+        let limit: Option<f64> = .None
+        if args.get_view("limit") is .Some(n) { limit = n.as_f64() }
+        let offset: f64 = 0.0
+        if args.get_view("offset") is .Some(n) { offset = n.as_f64() ?? 0.0 }
+        return pi.read_stream.ranged(text, offset, limit, named)
+    }
+    let limit: Option<u64> = .None
+    if args.get_view("limit") is .Some(n) { limit = n.as_u64() }
+    let d: [u8] = text
+    pi.read_stream.of_pieces(d.to_vec(), d.len(), { (_: u64) -> Result<Vec<u8>, str> => .Ok([]) }, pi.tool.count_at(args, "offset", 0), limit, named, { => false })
+}
+
+fn custom_edit(mut h: pi.host.Host, ops: str, args: std.json.Value, at: str, named: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let edits: Vec<pi.edit.Edit> = []
+    if args.get_view("edits") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { break }
+            edits.push(pi.edit.Edit { old: pi.tool.text_at(e, "oldText"), new: pi.tool.text_at(e, "newText") })
+        }
+    }
+    let r = operation(mut h, ops, "readFile", at)
+    if !r.ok { return pi.tool.bad(why(r)) }
+    let (after, d) = match pi.tools.edit_content(std.text.from_utf8_lossy(bytes_of(r.value)), edits.clone(), named) { .Ok(p) => p, .Err(e) => return pi.tool.bad(e) }
+    let put = operation(mut h, ops, "writeFile", "$at,${pi.tool.quoted(after)}")
+    if !put.ok { return pi.tool.bad(why(put)) }
+    pi.tools.edited(edits.len(), named, d)
+}
+
+/// What a command of `createLocalBashOperations` or a custom `exec` inherits.
+fn environment(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v.get_view("env") is .Some(.Object { keys, values }) {
+        for i in 0..values.len() { out.push((keys[i].clone(), values[i].as_str() ?? "")) }
+    }
+    out
+}
+
+/// `createLocalBashOperations().exec`: the local shell, handing its output to `onData` as it comes.
+fn local_exec(mut h: pi.host.Host, vm: pi.js.Vm, n: u64, raw: str) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(raw) ?? return (false, "malformed request")
+    let cwd = pi.tool.text_at(v, "cwd")
+    let shell = h.command_shell()
+    shell.prefix = ""
+    let path = pi.tool.text_at(v, "shellPath")
+    if !path.is_empty() { shell.path = path }
+    let env = environment(v)
+    if env.len() > 0 { shell.env = env }
+    let timeout: f64 = 0.0
+    if v.get_view("timeout") is .Some(t) { timeout = t.as_f64() ?? 0.0 }
+    if timeout > 0.0 { shell.timeout_ms = (std.num.min<f64>(timeout, 2147483.647) * 1000.0 + 0.5).to_u64() }
+    let o = pi.tools.bash_streamed(pi.tool.text_at(v, "command"), cwd, 0, 0, h.stop, shell, { (_: str, _: str) -> () => () }, { (d: str) -> () =>
+        vm.deadline(SLICE_MS)
+        let _ = try vm.recv("[\"chunk\",$n,\"out\",${pi.tool.quoted(d)}]")
+    })
+    if h.stop.is_cancelled() { return (false, "aborted") }
+    if !o.structured.is_empty() {
+        let got = std.json.Value.parse(o.structured) ?? std.json.Value.Null
+        return (true, "{\"exitCode\":${pi.tool.count_at(got, "exit_code", 1)}}")
+    }
+    if o.text.contains("Command timed out after") { return (false, "timeout:${pi.tool.raw_at(v, "timeout")}") }
+    (false, o.text.clone())
+}

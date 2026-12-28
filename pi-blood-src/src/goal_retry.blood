@@ -1,0 +1,159 @@
+/// When to send a goal again after a provider's usage limit, as `usage-retry.ts` of pi-core-goal does. Times
+/// are milliseconds since 1970.
+namespace pi.goal.retry
+
+@derive(Copy, Eq, Show)
+pub struct Retry { attempt: u64, at: i64 }
+
+const MIN_MS: i64 = 60000;
+const GRACE_MS: i64 = 30000;
+const BASE_MS: i64 = 300000;
+const MAX_MS: i64 = 3600000;
+const LAST_MS: i64 = 8640000000000000;
+
+const NOT_LIMIT: str = r#"(?i)context[\s_-]*(?:length|window|limit)|prompt (?:is )?too (?:long|large)|insufficient_quota|usage_not_included|billing|payment|(?:insufficient|exhausted|not enough) (?:credits?|balance)|(?:credits?|balance) (?:are |is )?(?:insufficient|exhausted)|out of budget"#;
+const LIMIT: str = r#"(?i)(?:usage|rate|quota)[\s_-]*(?:limit|exceed|exhaust)|(?:Go|Free)UsageLimitError|\b429\b|too many requests|resource[\s_-]*exhausted|(?:weekly|monthly|daily|session|request|subscription)[\s_-]+limit|\b(?:hit|reached|exceeded) (?:your |the )?limit\b|\blimits? (?:reached|exceeded|exhausted)\b"#;
+
+const RESET_AT: str = r#"(?i)["']?(?:resets_at|reset_at|resetAt|reset_time)["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)"#;
+const AFTER_SECONDS: str = r#"(?i)["']?retry[_-]after["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)"#;
+const AFTER_TIME: str = r#"(?i)(?:try again|retry|reset(?:s)?)(?:[_ -]after|\s+(?:in|after))\s*(?:~|about\s+|approximately\s+)?((?:\d+(?:\.\d+)?\s*(?:milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)\b[\s,]*(?:and\s+)?)+)"#;
+const PART: str = r#"(?i)(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)\b"#;
+const ISO: str = r#"(?i)(?:reset(?:s)?(?:[_ -]at)?|try again (?:at|after)|retry[_ -]after)["']?\s*[:=]?\s*["']?(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})"#;
+const HTTP_DATE: str = r#"(?i)retry-after\s*:\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s*(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT"#;
+const CLOCK: str = r#"(?i)\bresets?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm))?(?:\s*\(([^)]+)\)|\s+(UTC|GMT|[A-Za-z_]+/[A-Za-z_/]+))?"#;
+
+fn matches(pattern: str, text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? return out
+    for c in m.captures_all(text) {
+        let groups: Vec<str> = []
+        for i in 0..c.len() { groups.push(c.text(text, i) ?? "") }
+        out.push(groups)
+    }
+    out
+}
+
+pub fn is_usage_limit(error: str) -> bool { matches(NOT_LIMIT, error).is_empty() && !matches(LIMIT, error).is_empty() }
+
+fn decimal(s: str) -> f64 {
+    let v = std.json.Value.parse(s) ?? return 0.0
+    v.as_f64() ?? 0.0
+}
+
+fn duration_ms(text: str) -> f64 {
+    let total: f64 = 0.0
+    for m in matches(PART, text) {
+        let unit = std.text.lower(m[2])
+        let each: f64 = if unit.starts_with("millisecond") || unit == "ms" { 1.0 } else if unit.starts_with("s") { 1000.0 }
+            else if unit.starts_with("m") { 60000.0 } else if unit.starts_with("h") { 3600000.0 } else if unit.starts_with("d") { 86400000.0 } else { 604800000.0 }
+        total += decimal(m[1]) * each
+    }
+    total
+}
+
+fn int(s: str) -> i64 { s.parse_i64() ?? 0 }
+
+fn civil_ms(year: str, month: u64, day: str, hour: str, minute: str, second: str) -> Option<i64> {
+    let y = int(year)
+    let d = int(day)
+    let h = int(hour)
+    let mi = int(minute)
+    let s = int(second)
+    if month < 1 || month > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59 { return .None }
+    let days = std.time.days_from_civil(std.time.Date { year: y.to_i32(), month: std.time.Month(month.to_u8()), day: std.time.Day(d.to_u8()) })
+    .Some((days * 86400 + h * 3600 + mi * 60 + s) * 1000)
+}
+
+/// The clock of `zone` at `t`, as if it were UTC, to the minute.
+fn wall(zone: str, t: i64) -> i64 needs { pi.Crew } { (t + (pi.goal.zone.offset(zone, t / 1000) ?? 0) * 1000) / 60000 * 60000 }
+
+fn clock_at(now: i64, hour: i64, minute: i64, zone: str) -> Option<i64> needs { pi.Crew } {
+    let offsets: Vec<i64> = []
+    for hours in [-36i64, 0, 36, 72] {
+        let o = pi.goal.zone.offset(zone, (now + hours * 3600000) / 1000) ?? return .None
+        if !offsets.contains(o * 1000) { offsets.push(o * 1000) }
+    }
+    let target = wall(zone, now) / 86400000 * 86400000 + hour * 3600000 + minute * 60000
+    for _ in 0..2 {
+        let any = false
+        let best: Option<i64> = .None
+        for o in offsets {
+            let t = target - o
+            if wall(zone, t) != target { continue }
+            any = true
+            if t >= now - GRACE_MS && t < (best ?? LAST_MS) { best = .Some(t) }
+        }
+        // A time that the change to summer time skips.
+        if !any { return .None }
+        if best is .Some(t) { return .Some(std.num.max<i64>(now, t)) }
+        target += 86400000
+    }
+    .None
+}
+
+fn hints(error: str, now: i64) -> Vec<i64> needs { pi.Crew } {
+    let found: Vec<f64> = []
+    let base = now.to_f64()
+    for m in matches(RESET_AT, error) {
+        let v = decimal(m[1])
+        found.push(if v < 1000000000000.0 { v * 1000.0 } else { v })
+    }
+    for m in matches(AFTER_SECONDS, error) { found.push(base + decimal(m[1]) * 1000.0) }
+    for m in matches(AFTER_TIME, error) { found.push(base + duration_ms(m[1])) }
+    for m in matches(ISO, error) {
+        let t = civil_ms(m[1], m[2].parse_u64() ?? 0, m[3], m[4], m[5], m[6]) ?? continue
+        let millis = if m[7].is_empty() { 0 } else { "${m[7]}00"[0..3].parse_i64() ?? 0 }
+        let zone = std.text.replace(m[8], ":", "")
+        let shift = if zone.len() == 5 { ((zone[1..3].parse_i64() ?? 0) * 60 + (zone[3..5].parse_i64() ?? 0)) * 60000 } else { 0 }
+        found.push((t + millis - if zone.starts_with("-") { -shift } else { shift }).to_f64())
+    }
+    for m in matches(HTTP_DATE, error) {
+        let month = "janfebmaraprmayjunjulaugsepoctnovdec".find(std.text.lower(m[2])) ?? continue
+        if civil_ms(m[3], month / 3 + 1, m[1], m[4], m[5], m[6]) is .Some(t) { found.push(t.to_f64()) }
+    }
+    for m in matches(CLOCK, error) {
+        let half = std.text.lower(m[3])
+        if m[2].is_empty() && half.is_empty() { continue }
+        let hour = m[1].parse_i64() ?? continue
+        let minute = if m[2].is_empty() { 0 } else { m[2].parse_i64() ?? 0 }
+        if minute > 59 || (if half.is_empty() { hour > 23 } else { hour < 1 || hour > 12 }) { continue }
+        if !half.is_empty() { hour = hour % 12 + if half == "pm" { 12 } else { 0 } }
+        let zone = if m[4].is_empty() { m[5].clone() } else { m[4].clone() }
+        if clock_at(now, hour, minute, zone.trim()) is .Some(t) { found.push(t.to_f64()) }
+    }
+    let out: Vec<i64> = []
+    for v in found {
+        if v >= base && v <= (LAST_MS - GRACE_MS).to_f64() && v == v.to_i64().to_f64() { out.push(v.to_i64()) }
+    }
+    out
+}
+
+/// The retry after `previous` ones, from the reset time the error names, else a growing wait.
+pub fn next(error: str, previous: u64, now: i64) -> Retry needs { pi.Crew } {
+    let attempt = previous + 1
+    let found = hints(error, now)
+    let at = if found.is_empty() {
+        let wait = BASE_MS
+        for _ in 1..std.num.min<u64>(attempt, 5) { wait *= 2 }
+        now + std.num.min<i64>(MAX_MS, wait)
+    } else {
+        let latest = now + MIN_MS
+        for h in found { latest = std.num.max<i64>(latest, h + GRACE_MS) }
+        latest
+    }
+    Retry { attempt, at }
+}
+
+fn whole(v: std.json.Value, key: str) -> Option<i64> {
+    let raw = v.get_view(key) ?? return .None
+    let f = raw.as_f64() ?? return .None
+    if f == f.to_i64().to_f64() && f >= 0.0 && f <= LAST_MS.to_f64() { .Some(f.to_i64()) } else { .None }
+}
+
+/// The retry a session entry stores, when it is a valid one.
+pub fn read(v: std.json.Value) -> Option<Retry> {
+    let attempt = whole(v, "attempt") ?? return .None
+    let at = whole(v, "retryAt") ?? return .None
+    if attempt < 1 { return .None }
+    .Some(Retry { attempt: attempt.to_u64(), at })
+}

@@ -1,0 +1,383 @@
+namespace pi.context
+
+/// Where a skill, prompt template or theme came from, for those at or under `root`: upstream's `sourceInfo`.
+pub struct Origin { root: str, source: str, scope: str, origin: str, base: str }
+
+pub struct Resources {
+    origins: Vec<Origin> = [],
+    files: Vec<(str, str)> = [],
+    skills: Vec<pi.skills.Skill> = [],
+    templates: Vec<pi.prompts.Template> = [],
+    append: str = "",
+    replace: str = "",
+    /// The `enableSkillCommands` setting: whether `/skill:name` is offered.
+    skill_commands: bool = true,
+    diagnostics: Vec<pi.skills.Diagnostic> = [],
+    /// How many of them, the first ones, are about skills.
+    skill_diagnostics: u64 = 0,
+    /// The system prompt file and the appended ones that are in use.
+    sources: Vec<str> = [],
+}
+
+fn read(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(path) ?? "" }
+
+fn is_file(path: str) -> bool needs { pi.World, std.tasks.Tasks } { std.sys.Fs.exists(path) ?? false }
+
+pub fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// `cwd` and its ancestors, from the root down.
+fn ancestors(cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = cwd.clone()
+    loop {
+        out.push(at.clone())
+        if at == "/" || at.is_empty() { break }
+        at = std.path.parent(at) ?? break
+    }
+    out.reverse()
+    out
+}
+
+/// The instructions file of a directory: its path and text.
+fn context_file(dir: str) -> Option<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    for name in ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+        let path = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(path) ?? continue
+        return .Some((path, if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text }))
+    }
+    .None
+}
+
+fn real(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.resolve(path) ?? std.path.normalize(path) }
+
+/// The main checkout's instructions file that a linked worktree nested in it has its own copy of: both
+/// stand for the same directory of the repository. "" when there is none.
+fn shadowed(cwd: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let repo = cwd.clone()
+    while !(std.sys.Fs.exists("$repo/.git") ?? false) { repo = std.path.parent(repo) ?? return "" }
+    let pointer = read("$repo/.git")
+    if !pointer.starts_with("gitdir: ") { return "" }
+    let git = std.path.normalize(std.path.join(repo, pointer[8..].trim()))
+    if read("$git/HEAD").is_empty() { return "" }
+    let common = read("$git/commondir").trim()
+    if common.is_empty() { return "" }
+    let shared = real(std.path.join(git, common))
+    let worktree = real(repo)
+    let primary = std.path.parent(shared) ?? return ""
+    // Not for a sibling worktree, a bare repository's container or a submodule.
+    if !worktree.starts_with("$primary/") || real("$primary/.git") != shared { return "" }
+    let found = context_file(worktree) ?? return ""
+    "$primary/${leaf(found.0)}"
+}
+
+/// The global file, then those from the root down to `cwd`; each file once.
+fn add_files(mut r: Resources, dir: str, cwd: str) needs { pi.World, std.tasks.Tasks } {
+    let seen = Map.new<str, bool>()
+    if context_file(dir) is .Some((path, text)) {
+        seen.insert(real(path), true)
+        if !text.trim().is_empty() { r.files.push((path.clone(), text.clone())) }
+    }
+    let skip = shadowed(cwd)
+    let found: Vec<(str, str)> = []
+    let at = cwd.clone()
+    loop {
+        if context_file(at) is .Some((path, text)) {
+            // The directory's real path: a worktree file that links to the main one is not the shadowed one.
+            let key = real(path)
+            if "${real(at)}/${leaf(path)}" != skip && !seen.contains(key) {
+                seen.insert(key, true)
+                if !text.trim().is_empty() { found.push((path.clone(), text.clone())) }
+            }
+        }
+        if at == "/" || at.is_empty() { break }
+        at = std.path.parent(at) ?? break
+    }
+    found.reverse()
+    for f in found { r.files.push((f.0.clone(), f.1.clone())) }
+}
+
+pub struct Wanted { files: bool = true, skills: bool = true, templates: bool = true, extra_skills: Vec<str> = [], extra_templates: Vec<str> = [], flags: pi.pkg.Flags = pi.pkg.Flags {}, offline: bool = false,
+    /// Sources of what packages and extensions name.
+    origins: Vec<Origin> = [],
+    /// `--system-prompt` and `--append-system-prompt` as given: they replace the discovered files.
+    system: str = "", appends: Vec<str> = [] }
+
+/// Entries of the `skills` and `prompts` settings that name a place; patterns are the package loader's.
+fn places(set: pi.settings.Settings, key: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in set.paths(key, home) { if p.starts_with("/") { out.push(p.clone()) } }
+    out
+}
+
+/// Reads project instructions, skills and prompt templates. Those of the project itself load only when
+/// it is trusted, since they can steer the model into running things.
+pub fn load(cwd: str, home: str, dir: str, trusted: bool, want: Wanted) -> Resources needs { pi.World, std.tasks.Tasks } {
+    let r = Resources { origins: want.origins.clone() }
+    let ups = ancestors(cwd)
+    if want.files {
+        add_files(mut r, dir, cwd)
+    }
+    let set = pi.settings.Settings.open(dir, cwd, trusted)
+    let skills = pi.skills.Loaded {}
+    for p in want.extra_skills { pi.skills.add_path(pi.tools.resolve(p, cwd, home), "path", mut skills) }
+    if want.skills {
+        if trusted {
+            pi.skills.add_dir("$cwd/.pi-blood/skills", "project", mut skills)
+            for d in ups { if d != home { pi.skills.add_dir(std.path.join(d, ".agents/skills"), "project", mut skills) } }
+        }
+        for p in places(set, "skills", home) { pi.skills.add_path(p, "path", mut skills) }
+        pi.skills.add_dir("$dir/skills", "user", mut skills)
+        pi.skills.add_dir("$home/.agents/skills", "user", mut skills)
+    }
+    let prompts = pi.prompts.Loaded {}
+    for p in want.extra_templates { pi.prompts.add(pi.tools.resolve(p, cwd, home), mut prompts) }
+    if want.templates {
+        if trusted { pi.prompts.add("$cwd/.pi-blood/prompts", mut prompts) }
+        for p in places(set, "prompts", home) { pi.prompts.add(p, mut prompts) }
+        pi.prompts.add("$dir/prompts", mut prompts)
+    }
+    r.skill_commands = set.skill_commands()
+    r.skills = skills.skills.clone()
+    r.templates = prompts.templates.clone()
+    for d in skills.diagnostics { r.diagnostics.push(d.clone()) }
+    r.skill_diagnostics = r.diagnostics.len()
+    for d in prompts.diagnostics { r.diagnostics.push(d.clone()) }
+    let own = "$cwd/.pi-blood"
+    let append = "$dir/APPEND_SYSTEM.md"
+    let replace = "$dir/SYSTEM.md"
+    if trusted && !read("$own/APPEND_SYSTEM.md").is_empty() { append = "$own/APPEND_SYSTEM.md" }
+    if trusted && !read("$own/SYSTEM.md").is_empty() { replace = "$own/SYSTEM.md" }
+    if want.system.is_empty() {
+        r.replace = read(replace)
+        if !r.replace.is_empty() { r.sources.push(replace) }
+    } else if is_file(pi.tools.resolve(want.system, cwd, home)) { r.sources.push(pi.tools.resolve(want.system, cwd, home)) }
+    if want.appends.len() == 0 {
+        r.append = read(append)
+        if !r.append.is_empty() { r.sources.push(append) }
+    } else {
+        for a in want.appends { if is_file(pi.tools.resolve(a, cwd, home)) { r.sources.push(pi.tools.resolve(a, cwd, home)) } }
+    }
+    r
+}
+
+pub struct SkillCall { name: str, location: str, content: str, said: str }
+
+/// Takes apart the message a `/skill:name` command sends.
+pub fn parse_skill(text: str) -> Option<SkillCall> {
+    if !text.starts_with("<skill name=\"") { return .None }
+    let named = text.find_from("\" location=\"", 13) ?? return .None
+    let opened = text.find_from("\">\n", named + 12) ?? return .None
+    let shut = text.find_from("\n</skill>", opened + 3) ?? return .None
+    let rest = text[shut + 9..].clone()
+    if !rest.is_empty() && !rest.starts_with("\n\n") { return .None }
+    let said = if rest.is_empty() { "" } else { rest[2..].clone() }
+    .Some(SkillCall { name: text[13..named].clone(), location: text[named + 12..opened].clone(), content: text[opened + 3..shut].clone(), said })
+}
+
+/// Turns `/skill:name args` and `/template args` into the prompt they stand for.
+/// The source of the resource at `path`; one nobody named is a temporary local one.
+pub fn Resources.origin(r: Resources, path: str) -> Origin {
+    let found = Origin { root: "", source: "local", scope: "temporary", origin: "top-level", base: "" }
+    for o in r.origins {
+        if (path == o.root || path.starts_with("${o.root}/")) && o.root.len() > found.root.len() { found = o.clone() }
+    }
+    found
+}
+
+/// The `[u]`, `[p]` or `[t]` before a command's description, with the package when it came from one.
+pub fn Resources.tag(r: Resources, path: str) -> str {
+    let o = r.origin(path)
+    let scope = if o.scope == "user" { "u" } else if o.scope == "project" { "p" } else { "t" }
+    if o.source.starts_with("npm:") { return "[$scope:${o.source}]" }
+    let from = pi.pkg.parse_source(o.source)
+    if from.kind is .Git { return "[$scope:git:${from.host}/${from.path}${if from.git_ref.is_empty() { "" } else { "@${from.git_ref}" }}]" }
+    "[$scope]"
+}
+
+pub fn Resources.source_info(r: Resources, path: str) -> str {
+    let o = r.origin(path)
+    let base = if o.base.is_empty() { "" } else { ",\"baseDir\":${pi.tool.quoted(o.base)}" }
+    "{\"path\":${pi.tool.quoted(path)},\"source\":${pi.tool.quoted(o.source)},\"scope\":\"${o.scope}\",\"origin\":\"${o.origin}\"$base}"
+}
+
+pub fn Resources.expand(r: Resources, text: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if !text.starts_with("/skill:") { return pi.prompts.expand(text, r.templates) }
+    let end = text.find(" ") ?? text.len()
+    let want = text[7..end].clone()
+    let args = if end < text.len() { text[end + 1..].trim() } else { "" }
+    for s in r.skills {
+        if s.name != want { continue }
+        let parsed = pi.frontmatter.parse(read(s.path))
+        let body = match parsed { .Ok(f) => f.body.trim(), .Err(_) => return text.clone() }
+        let dir = std.path.parent(s.path) ?? "/"
+        return "<skill name=\"${s.name}\" location=\"${s.path}\">\nReferences are relative to $dir.\n\n$body\n</skill>${if args.is_empty() { "" } else { "\n\n$args" }}"
+    }
+    text.clone()
+}
+
+const SNIPPETS: str = "read=Read file contents
+bash=Execute bash commands (ls, grep, find, etc.)
+edit=Make precise file edits with exact text replacement, including multiple disjoint edits in one call
+write=Create or overwrite files
+codemode=Run JavaScript that calls other tools
+grep=Search file contents for patterns (respects .gitignore)
+find=Find files by glob pattern (respects .gitignore)
+ls=List directory contents
+tool_search=Find and declare tools that are not declared yet";
+
+const RULES: str = "read=Use read to examine files instead of cat or sed.
+edit=Use edit for targeted changes. Batch changes to one file in a single call.
+edit=Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.
+write=Use write only for new files or complete rewrites.
+codemode=Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.";
+
+/// A built-in tool's line in the system prompt's tool list.
+pub fn snippet(name: str) -> str { std.text.join(for_tool(SNIPPETS, name), " ") }
+
+/// The rules a tool adds to the system prompt while it is declared.
+pub fn guidelines(name: str) -> Vec<str> { for_tool(RULES, name) }
+
+fn for_tool(table: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in table.split("\n") { if line.starts_with("$name=") { out.push(line[name.len() + 1..].clone()) } }
+    out
+}
+
+/// What a system prompt is made of.
+pub struct Prompt {
+    custom: str = "",
+    /// The active tools; `hidden` ones of them are reached only through another tool.
+    selected: Vec<str> = ["read", "bash", "edit", "write"],
+    hidden: Vec<str> = [],
+    /// One line per tool for the tool list, and the rules each tool brings.
+    snippets: Vec<(str, str)> = [],
+    guidelines: Vec<(str, str)> = [],
+    rules: Vec<str> = [],
+    docs: str = "",
+    append: str = "",
+    files: Vec<(str, str)> = [],
+    skills: Vec<pi.skills.Skill> = [],
+    /// Further sections, as name and content.
+    sections: Vec<(str, str)> = [],
+    /// Name, id and provider.
+    model: Option<(str, str, str)> = .None,
+    cwd: str,
+}
+
+fn add_rule(mut rules: Vec<str>, rule: str) {
+    let r = rule.trim()
+    if !r.is_empty() && !rules.contains(r) { rules.push(r) }
+}
+
+fn rules_of(p: Prompt, declared: Vec<str>) -> str {
+    let rules: Vec<str> = []
+    let bash = declared.contains("bash")
+    let shell = declared.contains("powershell")
+    if (bash || shell) && !declared.contains("grep") && !declared.contains("find") && !declared.contains("ls") {
+        if bash && shell { add_rule(mut rules, "Use bash or PowerShell for file operations like listing, searching, and finding files") }
+        else if shell { add_rule(mut rules, "Use PowerShell for file operations like listing, searching, and finding files") }
+        // Next to "prefer codemode", upstream's line sends models to direct bash calls.
+        else if declared.contains("codemode") { add_rule(mut rules, "Run shell commands, also ls, rg and find, as tools.bash in a codemode script; call bash directly only for a single command") }
+        else { add_rule(mut rules, "Use bash for file operations like ls, rg, find") }
+    }
+    for name in declared { for (tool, rule) in p.guidelines { if tool == name { add_rule(mut rules, rule) } } }
+    for r in p.rules { add_rule(mut rules, r) }
+    add_rule(mut rules, "Be concise in your responses")
+    add_rule(mut rules, "Show file paths clearly when working with files")
+    let out: Vec<str> = []
+    for r in rules { out.push("- $r") }
+    std.text.join(out, "\n")
+}
+
+fn section(mut out: Vec<(str, str)>, name: str, content: str) {
+    if !content.is_empty() { out.push((name.clone(), "<$name>\n$content\n</$name>")) }
+}
+
+/// Whether an extension may add a section of this name; `preamble` is the instructions themselves.
+pub fn named_section(name: str) -> bool {
+    if name.is_empty() || name == "preamble" { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && (i == 0 || !((b >= '0' && b <= '9') || b == '_' || b == '-')) { return false }
+    }
+    true
+}
+
+pub fn render(p: Prompt) -> str {
+    let out: Vec<str> = []
+    for (_, text) in sections(p) { out.push(text.clone()) }
+    std.text.join(out, "\n\n")
+}
+
+/// The prompt as named parts, which a transcript can replace one by one. The first, `preamble`, has no tags.
+pub fn sections(p: Prompt) -> Vec<(str, str)> {
+    let declared: Vec<str> = []
+    for t in p.selected { if !p.hidden.contains(t) { declared.push(t.clone()) } }
+    let out: Vec<(str, str)> = [("preamble", p.custom.clone())]
+    if p.custom.is_empty() {
+        out[0] = ("preamble", "You are a coding assistant running inside Pi-Bolt, a build of pi (a coding agent harness) compiled ahead of time. Help users inspect files, run commands, and modify code.")
+        let list: Vec<str> = []
+        for name in declared { for (tool, line) in p.snippets { if tool == name { list.push("- $name: $line") } } }
+        let tools = if list.len() == 0 { "(none)" } else { std.text.join(list, "\n") }
+        section(mut out, "tools", "$tools\n\nAdditional tools may be available.")
+        section(mut out, "rules", rules_of(p, declared))
+        section(mut out, "docs", p.docs)
+    }
+    section(mut out, "addendum", p.append)
+    if p.files.len() > 0 {
+        let text = "Project-specific instructions and guidelines:"
+        for (path, content) in p.files { text.push("\n\n<project_instructions path=\"$path\">\n$content\n</project_instructions>") }
+        section(mut out, "project_context", text)
+    }
+    let reader = if declared.contains("read") { "read" } else if declared.contains("bash") { "bash" } else { "" }
+    if p.selected.contains("read") || p.selected.contains("bash") { section(mut out, "skills", pi.skills.format(p.skills, reader).trim()) }
+    if p.model is .Some(m) {
+        let details = if m.0 == m.1 { "provider: ${m.2}" } else { "id: ${m.1}, provider: ${m.2}" }
+        section(mut out, "model", "You are powered by the model ${m.0} ($details).")
+    }
+    section(mut out, "cwd", p.cwd)
+    for (name, content) in p.sections { section(mut out, name, content) }
+    out
+}
+
+/// The system prompt: who the agent is, its tools, where pi documents itself, and what the project says.
+pub fn system(r: Resources, h: pi.host.Host, custom: str, appended: str, m: pi.model.Model) -> str {
+    render(prompt(r, h, custom, appended, m))
+}
+
+pub fn prompt(r: Resources, h: pi.host.Host, custom: str, appended: str, m: pi.model.Model) -> Prompt {
+    let p = Prompt { cwd: h.cwd.clone() }
+    p.custom = if custom.is_empty() { r.replace.clone() } else { custom.clone() }
+    let shown: Vec<str> = []
+    for d in h.declared() { if d.reach == pi.tool.Reach.Direct { shown.push(d.name.clone()) } }
+    let selected: Vec<str> = []
+    for d in h.defs { if d.reach == pi.tool.Reach.Direct && !h.ext.inactive.contains(d.name) { selected.push(d.name.clone()) } }
+    for name in shown { if !selected.contains(name) { selected.push(name.clone()) } }
+    for name in selected {
+        if !shown.contains(name) { p.hidden.push(name.clone()) }
+        // A tool an extension registers in the place of a built-in one says its own.
+        if !h.defs.any({ d => d.name == name && d.runner == pi.tool.Runner.Extension }) {
+            for s in for_tool(SNIPPETS, name) { p.snippets.push((name.clone(), s.clone())) }
+            for g in for_tool(RULES, name) { p.guidelines.push((name.clone(), g.clone())) }
+        }
+        for d in h.defs {
+            if d.name != name { continue }
+            if !d.snippet.is_empty() { p.snippets.push((name.clone(), d.snippet.clone())) }
+            for g in d.guidelines { p.guidelines.push((name.clone(), g.clone())) }
+        }
+    }
+    p.selected = selected
+    p.docs = "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: ${h.home}/.local/share/sweet-bolt/pi-bolt/README.md\n- Additional docs: ${h.home}/.local/share/sweet-bolt/pi-bolt/docs\n- Examples: ${h.home}/.local/share/sweet-bolt/pi-bolt/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n- This is Pi-Bolt: its command is `pi-bolt`, and it is updated with `pi-bolt update` (https://github.com/opensec-git/Pi-Bolt). The install and update commands in pi's README install pi itself, not Pi-Bolt: do not suggest them."
+    let extra: Vec<str> = []
+    for a in [r.append.clone(), appended.clone()] { if !a.trim().is_empty() { extra.push(a.clone()) } }
+    p.append = std.text.join(extra, "\n\n")
+    p.files = r.files.clone()
+    p.skills = r.skills.clone()
+    p.sections = if h.held.is_empty() { [("mcp_servers", h.mcp_section())] } else { h.held.clone() }
+    p.model = .Some((m.name.clone(), m.id.clone(), m.provider.clone()))
+    move p
+}

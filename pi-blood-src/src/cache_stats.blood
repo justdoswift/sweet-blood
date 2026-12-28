@@ -1,0 +1,105 @@
+/// Upstream's `cache-stats.ts`: prompt tokens that the previous request had cached and that were billed
+/// again.
+namespace pi.cache_stats
+
+/// The default lifetime of Anthropic's prompt cache: a longer idle gap is the likely cause of a miss.
+pub const TTL_MS: u64 = 300000;
+/// Misses up to this are the granularity of cache breakpoints.
+const NOISE: u64 = 1024;
+
+/// `cost` is what the miss added over a cache hit, in billionths of a dollar.
+pub struct Miss { tokens: u64, cost: u64 = 0, idle_ms: u64 = 0, model_changed: bool = false }
+
+pub struct Totals { tokens: u64 = 0, cost: u64 = 0, count: u64 = 0 }
+
+/// The last request: everything in its prompt should be cached. `cached` stays once any request reported
+/// cache activity, which tells a total miss from a provider that never reports it.
+pub struct Before { prompt: u64 = 0, model: str = "", at_ms: u64 = 0, cached: bool = false }
+
+/// The model that served a reply; cache entries belong to it.
+fn served(r: pi.message.Reply) -> str { "${r.provider}/${if r.response_model.is_empty() { r.model.clone() } else { r.response_model.clone() }}" }
+
+fn prompt_of(u: pi.message.Usage) -> u64 { u.input + u.cache_read + u.cache_write }
+
+/// The miss of `reply` after `prev`, `.None` when there is nothing to count.
+pub fn miss(prev: Before, reply: pi.message.Reply, models: Vec<pi.model.Model>) -> Option<Miss> {
+    let u = reply.usage
+    let prompt = prompt_of(u)
+    if prev.prompt == 0 || prompt == 0 || (u.cache_read + u.cache_write == 0 && !prev.cached) { return .None }
+    let shared = std.num.min<u64>(prev.prompt, prompt)
+    if shared <= u.cache_read + NOISE { return .None }
+    let missed = shared - u.cache_read
+    let paid_tokens = u.input + u.cache_write
+    let paid = if paid_tokens > 0 { (u.cost_input + u.cost_write).to_f64() / paid_tokens.to_f64() } else { 0.0 }
+    let read = if u.cache_read > 0 { u.cost_read.to_f64() / u.cache_read.to_f64() }
+        else if models.find_index({ m => m.provider == reply.provider && m.id == reply.model }) is .Some(i) { models[i].cache_read.to_f64() }
+        else { 0.0 }
+    let extra = if paid > read { (missed.to_f64() * (paid - read) + 0.5).to_u64() } else { 0 }
+    .Some(Miss { tokens: missed, cost: extra, idle_ms: if reply.at_ms > prev.at_ms { reply.at_ms - prev.at_ms } else { 0 }, model_changed: served(reply) != prev.model })
+}
+
+pub struct Scan { prev: Before = Before {}, totals: Totals = Totals {}, misses: Map<str, Miss> }
+
+/// Walks the entries in order. `misses` is keyed by the entry of the reply that paid.
+pub fn scan(s: pi.session.Session, models: Vec<pi.model.Model>) -> Scan {
+    let out = Scan { misses: Map.new<str, Miss>() }
+    for i in 0..s.entries.len() {
+        let kind = s.entries[i].kind.clone()
+        // The context changed for a reason: the next prompt is new content. A model switch is counted.
+        if kind == "compaction" || kind == "branch_summary" { out.prev = Before {}; continue }
+        let v = s.value(i)
+        if kind == "usage" && pi.tool.text_at(v, "kind") == "cache_warm" {
+            let prompt = prompt_of(pi.message.Usage.read(v.get_view("usage").map({ move x => x.to_owned() }) ?? std.json.Value.Null))
+            if prompt > 0 { out.prev = Before { prompt, model: "${pi.tool.text_at(v, "provider")}/${pi.tool.text_at(v, "model")}", at_ms: pi.session.millis(pi.tool.text_at(v, "timestamp")), cached: true } }
+        } else if kind == "message" {
+            let m = v.get_view("message").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+            let .Some(.Assistant { reply }) = pi.message.Message.read(m) else { continue }
+            if miss(out.prev, reply, models) is .Some(found) {
+                out.totals.tokens += found.tokens
+                out.totals.cost += found.cost
+                out.totals.count += 1
+                out.misses.insert(s.entries[i].id.clone(), found)
+            }
+            let prompt = prompt_of(reply.usage)
+            if prompt > 0 { out.prev = Before { prompt, model: served(reply), at_ms: reply.at_ms, cached: out.prev.cached || reply.usage.cache_read + reply.usage.cache_write > 0 } }
+        }
+    }
+    out
+}
+
+fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tenths = (n + 50) / 100
+    "${tenths / 10}.${tenths % 10}k"
+}
+
+/// The transcript notice of a miss, "" when it is too small to mention.
+pub fn notice(m: Miss) -> str {
+    if m.tokens < 20000 && m.cost < 100000000 { return "" }
+    let cents = (m.cost + 5000000) / 10000000
+    let cost = if m.cost >= 10000000 { " (~$$${cents / 100}.${"${100 + cents % 100}"[1..3]})" } else { "" }
+    let label = if m.model_changed { "Cache miss after model switch" } else if m.idle_ms >= TTL_MS { "Cache miss after ${(m.idle_ms + 30000) / 60000}m idle" } else { "Cache miss" }
+    "$label: ${thousands(m.tokens)} tokens re-billed$cost"
+}
+
+/// Puts the notice of a reply that is not yet in the session on `io`, when the setting asks for it.
+pub fn tell(a: pi.agent.Agent, reply: pi.message.Reply, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    if a.ui_mode != "tui" || !pi.settings.Settings.load(a.host.dir).notices().cache_misses { return }
+    let found = miss(scan(a.session, []).prev, reply, a.models.all()) ?? return
+    let text = notice(found)
+    if !text.is_empty() { io.emit("{\"type\":\"cache_miss_notice\",\"text\":${pi.tool.quoted(text)}}") }
+}
+
+/// What a compaction or branch summary billed, for the notice after it.
+pub fn billed(kind: str, u: pi.message.Usage) -> str {
+    let cents = (u.cost() + 5000000) / 10000000
+    let cost = if u.cost() >= 10000000 { " (~$$${cents / 100}.${"${100 + cents % 100}"[1..3]})" } else { "" }
+    "$kind: ${thousands(u.total())} tokens billed$cost"
+}
+
+/// Puts that notice on `io` when the setting asks for it.
+pub fn tell_billed(a: pi.agent.Agent, kind: str, usage: str, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    if a.ui_mode != "tui" || !pi.settings.Settings.load(a.host.dir).notices().compaction_costs { return }
+    let v = std.json.Value.parse(usage) ?? return
+    io.emit("{\"type\":\"cache_miss_notice\",\"text\":${pi.tool.quoted(billed(kind, pi.message.Usage.read(v)))}}")
+}

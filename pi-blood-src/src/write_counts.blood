@@ -1,0 +1,52 @@
+namespace pi.write_counts
+
+// The lines a `write` adds and removes, against the file as it was, for its tool row.
+
+const MOST: u64 = 524288
+
+pub struct Before { job: u64, path: str, counts: Option<(u64, u64)> = .None }
+
+fn count(text: str) -> u64 { if text.is_empty() { 0 } else { pi.diff.lines_of(text).len() } }
+
+fn counted(path: str, content: str) -> Option<(u64, u64)> needs { pi.World, std.tasks.Tasks } {
+    if content.contains("\0") { return .None }
+    let old = ""
+    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        if !(st.kind is .File) || st.len > MOST { return .None }
+        old = std.sys.Fs.read_text(path) ?? return .None
+    }
+    if old.contains("\0") { return .None }
+    if old == content { return .Some((0, 0)) }
+    if old.is_empty() || content.is_empty() { return .Some((count(content), count(old))) }
+    // Whole rewrites of large files are not worth a diff.
+    if content.len() > MOST || count(old) + count(content) > 2047 { return .None }
+    let added: u64 = 0
+    let removed: u64 = 0
+    for part in pi.diff.lines(old, content) {
+        if part.added { added += part.lines.len() } else if part.removed { removed += part.lines.len() }
+    }
+    .Some((added, removed))
+}
+
+/// What each write of a batch will change. Two writes of one file cannot be told apart, so neither counts.
+pub fn before(jobs: Vec<pi.builtin.Job>) -> Vec<Before> needs { pi.World, std.tasks.Tasks, pi.Crew } {
+    let out: Vec<Before> = []
+    for i in 0..jobs.len() {
+        if jobs[i].name != "write" { continue }
+        let v = std.json.Value.parse(jobs[i].args) ?? continue
+        let path = pi.tools.resolve(pi.tool.text_at(v, "path"), jobs[i].cwd, jobs[i].home)
+        let same = out.find_index({ b => b.path == path })
+        if same is .Some(k) { out[k].counts = .None }
+        let counts: Option<(u64, u64)> = if same.is_some() { .None } else { counted(path, pi.tool.text_at(v, "content")) }
+        out.push(Before { job: i, path, counts })
+    }
+    out
+}
+
+pub fn after(found: Vec<Before>, mut done: Vec<pi.tool.Outcome>) {
+    for b in found {
+        let .Some((added, removed)) = b.counts else { continue }
+        if done[b.job].failed || !done[b.job].details.is_empty() { continue }
+        done[b.job].details = "{\"writeCounts\":{\"added\":$added,\"removed\":$removed}}"
+    }
+}

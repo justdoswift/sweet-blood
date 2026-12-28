@@ -1,0 +1,134 @@
+namespace pi.codemode_view
+
+// How the screen shows a script's result: the calls it made, its output without the header, and its time.
+// As upstream's codemode renderer (MIT).
+
+const CALLS: u64 = 8;
+const OUTPUT_LINES: u64 = 5;
+const ARGS_CHARS: u64 = 80;
+
+/// `output` is the tool result's text. `elapsed_ms` is the time so far while `partial`, else the total; 0 shows none.
+pub struct View {
+    calls: Vec<pi.tool.Nested> = [],
+    output: str = "",
+    failed: bool = false,
+    expanded: bool = false,
+    partial: bool = false,
+    elapsed_ms: u64 = 0,
+    full_output: str = "",
+}
+
+fn seconds(ms: u64) -> str { "${ms / 1000}.${ms % 1000 / 100}s" }
+
+fn duration(ms: u64) -> str { if ms < 1000 { "${ms}ms" } else { seconds(ms + 50) } }
+
+/// Cents for larger amounts, two significant digits for the fractions of a cent that classifier calls cost.
+/// `n` is billionths of a dollar.
+pub fn cost(n: u64) -> str {
+    if n >= 10000000 {
+        let cents = (n + 5000000) / 10000000
+        return "$$${cents / 100}.${"${100 + cents % 100}"[1..]}"
+    }
+    let unit: u64 = 1
+    while n / unit >= 100 { unit *= 10 }
+    let digits = "${(n + unit / 2) / unit * unit + 1000000000}"
+    let fraction = digits[1..].clone()
+    while fraction.ends_with("0") { fraction = fraction[0..fraction.len() - 1].clone() }
+    "$$0.$fraction"
+}
+
+fn mark(status: str) -> str {
+    if status == "ok" { pi.ansi.paint(pi.ansi.GOOD, "✓") }
+    else if status == "error" { pi.ansi.paint(pi.ansi.BAD, "✗") }
+    else if status == "running" { pi.ansi.paint(pi.ansi.WARN, "…") }
+    else { pi.ansi.paint(pi.ansi.DIM, "⊘") }
+}
+
+fn call_lines(c: pi.tool.Nested, expanded: bool, mut out: Vec<str>) {
+    let args: str = if !expanded && pi.schema.code_points(c.args) > ARGS_CHARS { "${pi.discovery.take(c.args, ARGS_CHARS - 3)}..." } else { c.args.clone() }
+    let line = "${mark(c.status)} ${c.name}"
+    if !args.is_empty() { line.push(" ${pi.ansi.paint(pi.ansi.DIM, args)}") }
+    if c.ms > 0 { line.push(" ${pi.ansi.paint(pi.ansi.DIM, duration(c.ms))}") }
+    if c.cost > 0 { line.push(" ${pi.ansi.paint(pi.ansi.DIM, cost(c.cost))}") }
+    out.push(line)
+    if expanded && !c.error.is_empty() {
+        for l in c.error.split("\n") { out.push("    ${pi.ansi.paint(pi.ansi.BAD, l)}") }
+    }
+}
+
+/// The output without "Script completed, Wall time, Output:". Rejected input has no header.
+fn body(text: str) -> str {
+    if !(text.starts_with("Script completed\n") || text.starts_with("Script failed\n")) { return text.clone() }
+    let at = text.find("seconds\nOutput:\n") ?? return text.clone()
+    text[at + "seconds\nOutput:\n".len()..].clone()
+}
+
+/// Stands for `hidden` lines of a preview.
+pub fn hint(hidden: u64) -> str { pi.ansi.paint(pi.ansi.DIM, "... ($hidden more lines, ctrl+o to expand)") }
+
+/// The lines under the call, at most `width` columns each.
+pub fn lines(v: View, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.calls.len() > 0 {
+        out.push("")
+        let from = if v.expanded || v.calls.len() <= CALLS { 0 } else { v.calls.len() - CALLS }
+        if from > 0 { out.push(pi.ansi.paint(pi.ansi.DIM, "... ($from earlier calls, ctrl+o to expand)")) }
+        for i in from..v.calls.len() { call_lines(v.calls[i], v.expanded, mut out) }
+        // Collapsed rows hide earlier calls, so the total covers every call.
+        let priced: u64 = 0
+        let total: u64 = 0
+        for c in v.calls { if c.cost > 0 { priced += 1; total += c.cost } }
+        if priced > 1 { out.push(pi.ansi.paint(pi.ansi.DIM, "Model calls: ${cost(total)}")) }
+    }
+    let shown: str = if v.partial { "" } else { pi.ansi.clean(body(v.output)).trim().clone() }
+    if !shown.is_empty() {
+        out.push("")
+        let wrapped: Vec<str> = []
+        for l in shown.split("\n") {
+            for w in move pi.ansi.wrap(pi.ansi.paint(if v.failed { pi.ansi.BAD } else { pi.ansi.DIM }, l), width, 0) { wrapped.push(w) }
+        }
+        // Wrapped lines are limited, not logical ones: script output is often one long JSON line.
+        if v.expanded || wrapped.len() <= OUTPUT_LINES {
+            for w in move wrapped { out.push(w) }
+        } else {
+            for i in 0..OUTPUT_LINES { out.push(wrapped[i].clone()) }
+            out.push(hint(wrapped.len() - OUTPUT_LINES))
+        }
+        // The collapsed preview hides the truncation notice at the end, so the file is named here.
+        if !v.expanded && !v.full_output.is_empty() { out.push(pi.ansi.paint(pi.ansi.DIM, "Full output: ${v.full_output}")) }
+    }
+    if v.elapsed_ms > 0 {
+        out.push("")
+        out.push(pi.ansi.paint(pi.ansi.DIM, "${if v.partial { "Elapsed" } else { "Took" }} ${seconds(v.elapsed_ms)}"))
+    }
+    out
+}
+
+/// The calls a `tool_execution_end` event carries in `result.details`.
+pub fn calls_of(details: std.json.Value) -> Vec<pi.tool.Nested> {
+    let out: Vec<pi.tool.Nested> = []
+    for c in pi.schema.elements(details, "calls") {
+        out.push(pi.tool.Nested {
+            name: pi.tool.text_at(c, "name"), status: pi.tool.text_at(c, "status"), args: pi.tool.text_at(c, "args"),
+            error: pi.tool.text_at(c, "error"), cost: pi.tool.count_at(c, "cost", 0), ms: pi.tool.count_at(c, "durationMs", 0),
+        })
+    }
+    out
+}
+
+/// The same calls as the event carries them. `cost` is in billionths of a dollar.
+pub fn details(calls: Vec<pi.tool.Nested>) -> str {
+    let out: Vec<str> = []
+    for c in calls {
+        out.push("{\"name\":${pi.tool.quoted(c.name)},\"args\":${pi.tool.quoted(c.args)},\"status\":${pi.tool.quoted(c.status)},\"error\":${pi.tool.quoted(c.error)},\"cost\":${c.cost},\"durationMs\":${c.ms}}")
+    }
+    if out.len() == 0 { "{}" } else { "{\"calls\":[${std.text.join(out, ",")}]}" }
+}
+
+/// The file a truncated output names, or "".
+pub fn full_output(text: str) -> str {
+    let from = text.rfind("[Full output: ") ?? return ""
+    let rest = text[from + "[Full output: ".len()..].clone()
+    let to = rest.find(" (read with offset/limit)]") ?? return ""
+    rest[0..to].clone()
+}

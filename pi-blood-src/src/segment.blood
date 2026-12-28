@@ -1,0 +1,72 @@
+namespace pi.segment
+
+// Words of scripts written without spaces (Han, kana, Thai, Lao, Khmer). macOS has a dictionary for them;
+// Linux has none here, so there a run is one word to the editor and one term a character to the tool search.
+// The extern effect would spread into every caller, so only the edges ask, and pure code gets the result.
+
+pub shareable extern service Segmenter {
+    fn bounds(text: [u8], mut out: [u32]) -> i32 = "pi_word_bounds";
+}
+
+pub fn unspaced(c: u32) -> bool {
+    (c >= 0x0E00 && c <= 0x0EFF) || (c >= 0x1780 && c <= 0x17FF) || (c >= 0x3040 && c <= 0x30FF) ||
+    (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) ||
+    (c >= 0x20000 && c <= 0x3ffff)
+}
+
+/// The byte spans of the runs of such characters.
+pub fn runs(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let from: u64 = 0
+    let inside = false
+    while i < text.len() {
+        let n = std.text.scalar_len(text.byte(i))
+        // No script of these starts below U+0E00, whose first byte is 0xE0.
+        let held = text.byte(i) >= 0xE0 && unspaced(std.text.scalar_at(text, i))
+        if held && !inside { from = i; inside = true }
+        if !held && inside { out.push((from, i)); inside = false }
+        i += n
+    }
+    if inside { out.push((from, text.len())) }
+    out
+}
+
+/// The words of one run, as byte spans of it.
+fn words(run: str) -> Vec<(u64, u64)> needs { Segmenter } {
+    let data = std.bytes.of_str(run)
+    let found: Vec<u32> = []
+    // At most one word a character, and these characters take three bytes or more.
+    for _ in 0..(run.len() / 3 + 1) * 2 { found.push(0) }
+    let n = Segmenter.bounds(data.view_of(), mut found)
+    let out: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    let have = n.to_u64()
+    while k + 1 < have { out.push((found[k].to_u64(), found[k + 1].to_u64())); k += 2 }
+    out
+}
+
+/// Where words start or end inside the runs of `text`.
+pub fn breaks(text: str) -> Vec<u64> needs { Segmenter } {
+    let out: Vec<u64> = []
+    for (from, to) in runs(text) {
+        for (a, b) in words(text[from..to].clone()) {
+            out.push(from + a)
+            out.push(from + b)
+        }
+    }
+    out
+}
+
+/// Each run of `text` with its words.
+pub fn dictionary(text: str) -> Vec<(str, Vec<str>)> needs { Segmenter } {
+    let out: Vec<(str, Vec<str>)> = []
+    for (from, to) in runs(text) {
+        let run = text[from..to].clone()
+        if out.find_index({ e => e.0 == run }) is .Some(_) { continue }
+        let parts: Vec<str> = []
+        for (a, b) in words(run) { parts.push(run[a..b].clone()) }
+        if !parts.is_empty() { out.push((run, parts)) }
+    }
+    out
+}

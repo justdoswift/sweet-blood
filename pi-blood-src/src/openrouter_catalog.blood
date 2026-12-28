@@ -1,0 +1,112 @@
+/// The chat models an OpenRouter key may use, upstream's `providers/openrouter-user-models.ts`.
+namespace pi.openrouter
+
+fn file_of(dir: str) -> str { "$dir/openrouter-user-models.json" }
+
+/// One $/token price as billionths per token; a missing, invalid or negative price is 0 (`-1`: a router model).
+fn per_token(pricing: std.json.Value, key: str) -> u64 {
+    let n = std.num.parse_f64(pi.tool.text_at(pricing, key)) ?? return 0
+    if n > 0.0 { (n * 1000000000.0 + 0.5).to_u64() } else { 0 }
+}
+
+fn dollars(n: u64) -> str { "${n / 1000}.${"${1000 + n % 1000}"[1..4]}" }
+
+fn rate(o: std.json.Value, key: str, or: u64) -> u64 { if o.get_view(key).is_some() { per_token(o, key) } else { or } }
+
+/// Prompt-length overrides become request-wide tiers; time-of-day ones cannot be said.
+fn tiers(pricing: std.json.Value, base: pi.model.Model) -> str {
+    let out: Vec<str> = []
+    for o in pi.classify.items(pi.classify.field(pricing, "overrides")) {
+        if o.get_view("min_prompt_tokens").is_none() || o.get_view("utc_start").is_some() || o.get_view("utc_end").is_some() || o.get_view("utc_days").is_some() { continue }
+        out.push("{\"inputTokensAbove\":${pi.tool.count_at(o, "min_prompt_tokens", 0)},\"input\":${dollars(rate(o, "prompt", base.input))},\"output\":${dollars(rate(o, "completion", base.output))},\"cacheRead\":${dollars(rate(o, "input_cache_read", base.cache_read))},\"cacheWrite\":${dollars(rate(o, "input_cache_write", base.cache_write))}}")
+    }
+    std.text.join(out, ",")
+}
+
+/// `catalog` without the chat models the key may not use, with the key's limits and prices. A missing limit keeps
+/// the catalog's.
+pub fn personalize(catalog: Vec<pi.model.Model>, allowed: Vec<std.json.Value>) -> Vec<pi.model.Model> {
+    let out: Vec<pi.model.Model> = []
+    for m in catalog {
+        let .Some(at) = allowed.find_index({ e => pi.tool.text_at(e, "id") == m.id }) else { continue }
+        let e = allowed[at].clone()
+        let top = pi.classify.field(e, "top_provider")
+        let own = m.clone()
+        let context = pi.tool.count_at(top, "context_length", 0)
+        let length = if context > 0 { context } else { pi.tool.count_at(e, "context_length", 0) }
+        if length > 0 { own.context = length }
+        let max = pi.tool.count_at(top, "max_completion_tokens", 0)
+        if max > 0 { own.max_output = max }
+        let pricing = pi.classify.field(e, "pricing")
+        if pi.classify.is_object(pricing) {
+            own.input = per_token(pricing, "prompt")
+            own.output = per_token(pricing, "completion")
+            own.cache_read = per_token(pricing, "input_cache_read")
+            own.cache_write = per_token(pricing, "input_cache_write")
+            own.compat = with_tiers(own.compat, tiers(pricing, own))
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// `compat` with its `tiers` replaced by `list`.
+fn with_tiers(compat: str, list: str) -> str {
+    let parts: Vec<str> = []
+    if (std.json.Value.parse(compat) ?? std.json.Value.Null) is .Object { keys, values } {
+        for i in 0..values.len() { if keys[i] != "tiers" { parts.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    }
+    if !list.is_empty() { parts.push("\"tiers\":[$list]") }
+    if parts.len() == 0 { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// `GET /models/user` at `base`: `.None` when the endpoint rejects the key or is missing, so that the whole catalog stays.
+pub fn user_models(base: str, key: str, stop: Option<std.tasks.CancelToken> = .None) -> Result<Option<std.json.Value>, str> needs { pi.World, std.tasks.Tasks } {
+    if key.is_empty() { return .Ok(.None) }
+    let url = "$base/models/user"
+    while url.contains("//models/user") { url = std.text.replace(url, "//models/user", "/models/user") }
+    let got: Option<(u16, str)> = try {
+        let r = http.ClientRequest.get(url).with_header("accept", "application/json")?.with_header("authorization", "Bearer $key")?
+        let timed = r.with_timeout(http.ClientTimeout { headers_ms: 15000, total_ms: 15000, idle_ms: 15000 })
+        let s = if stop is .Some(t) { http.HttpStream.open_with_cancel(timed, pi.mcp.policy(url), t)? } else { http.HttpStream.open(timed, pi.mcp.policy(url))? }
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    }
+    let .Some((status, text)) = got else { return .Err("OpenRouter model list request failed") }
+    if status == 401 || status == 403 || status == 404 { return .Ok(.None) }
+    if status < 200 || status >= 300 { return .Err("OpenRouter model list request failed: $status") }
+    let v = std.json.Value.parse(text) ?? return .Err("Invalid OpenRouter model list response")
+    let .Some(data) = v.get_view("data") else { return .Err("Invalid OpenRouter model list response") }
+    let list = data.to_owned()
+    if !list.is_array() { return .Err("Invalid OpenRouter model list response") }
+    .Ok(.Some(list))
+}
+
+/// Fetches the key's list and keeps it for [[pi.model.Registry.load]]; returns "" or what went wrong.
+pub fn refresh(dir: str, stop: Option<std.tasks.CancelToken> = .None) -> str needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.offline(dir)
+    let m = r.all().filter({ m => m.provider == "openrouter" })
+    if m.len() == 0 { return "" }
+    let key = r.key(m[0])
+    match user_models(pi.provider.base_of(m[0]), key, stop) {
+        .Ok(.Some(list)) => {
+            let _ = pi.settings.put(file_of(dir), ["data"], list.encode())
+            ""
+        }
+        .Ok(.None) => {
+            let _ = try std.sys.Fs.remove_tree(file_of(dir))
+            ""
+        }
+        .Err(why) => why.clone()
+    }
+}
+
+/// The saved list applied to the OpenRouter models of `r`.
+pub fn apply(mut r: pi.model.Registry) needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(file_of(r.dir)) ?? return
+    let list = pi.classify.items(pi.classify.field(std.json.Value.parse(text) ?? return, "data"))
+    let own = personalize(r.all().filter({ m => m.provider == "openrouter" }), list)
+    r.custom.retain({ m => m.provider != "openrouter" })
+    r.replaced.push("openrouter")
+    for m in own { r.custom.push(m.clone()) }
+}

@@ -1,0 +1,1346 @@
+namespace pi.pkg
+
+// Packages from npm, git and paths: where they are installed, what they bring, and which of several
+// resources wins. As upstream's core/package-manager.ts (MIT). pi-blood keeps them under
+// `~/.pi-blood` (user) and `.pi-blood/` (project, only when trusted).
+
+const NETWORK_NS: u64 = 10000000000;
+/// End of a failed command's output kept for its error.
+const OUTPUT_TAIL: u64 = 8000;
+
+/// The four resource types, and the index each has in `Resolved.kinds`.
+pub const TYPES: [str; 4] = ["extensions", "skills", "prompts", "themes"];
+pub const EXTENSIONS: u64 = 0;
+pub const SKILLS: u64 = 1;
+pub const PROMPTS: u64 = 2;
+pub const THEMES: u64 = 3;
+
+/// `scope` is user, project or temporary; `origin` is package or top-level.
+pub struct Meta { source: str = "", scope: str = "user", origin: str = "top-level", base_dir: str = "", package_root: str = "", changelog: str = "" }
+
+pub struct Resource { path: str, enabled: bool, meta: Meta }
+
+pub struct Failure { source: str, scope: str, message: str }
+
+pub struct Resolved { kinds: Vec<Vec<Resource>> = [], failures: Vec<Failure> = [], seen: Vec<Map<str, bool>> = [] }
+
+/// `kind`: start, progress, complete, error or result.
+pub struct Event { kind: str, action: str, source: str, message: str }
+
+/// One entry of `packages` in settings. An absent filter loads everything of that type.
+pub struct Package { source: str, raw: str, object: bool = false, autoload: bool = true, filters: Vec<Option<Vec<str>>> = [] }
+
+pub struct Scoped { packages: Vec<Package> = [], entries: Vec<Vec<str>> = [], npm: Vec<str> = [] }
+
+pub struct Manager {
+    cwd: str,
+    dir: str,
+    home: str,
+    trusted: bool = false,
+    offline: bool = false,
+    /// Print progress as it happens.
+    live: bool = false,
+    /// Say on stderr what a successful install printed: a run whose stdout is for programs.
+    echo: bool = false,
+    builtins: Vec<str> = [],
+    /// Built-in extensions that stay off whatever settings or `-e` say, for `--no-mcp`.
+    disabled: Vec<str> = [],
+    /// `NAME=value` settings for the commands it runs, over the process's own.
+    env: Vec<str> = [],
+    /// The user has a `GIT_SSH_COMMAND`, which stays.
+    own_ssh: bool = false,
+    global: Scoped = Scoped {},
+    project: Scoped = Scoped {},
+    events: Vec<Event> = [],
+}
+
+pub fn Manager.new(cwd: str, dir: str, home: str, trusted: bool) -> Manager needs { pi.World, std.tasks.Tasks } {
+    let m = Manager { cwd: cwd.clone(), dir: dir.clone(), home: home.clone(), trusted }
+    let flag = std.text.lower(std.sys.Env.var("PI_OFFLINE") ?? "")
+    m.own_ssh = std.sys.Env.var("GIT_SSH_COMMAND").is_some()
+    m.offline = flag == "1" || flag == "true" || flag == "yes"
+    m.reload()
+    m
+}
+
+pub fn Manager.settings_path(m: Manager, scope: str) -> str {
+    if scope == "project" { "${m.cwd}/.pi-blood/settings.json" } else { "${m.dir}/settings.json" }
+}
+
+pub fn Manager.reload(mut m: Manager) needs { pi.Crew, std.tasks.Tasks } {
+    m.global = scoped(m.settings_path("user"))
+    m.project = if m.trusted { scoped(m.settings_path("project")) } else { scoped("") }
+}
+
+fn scoped(path: str) -> Scoped needs { pi.Crew, std.tasks.Tasks } {
+    let out = Scoped {}
+    for _ in TYPES { out.entries.push([]) }
+    if path.is_empty() { return out }
+    let text = std.sys.Fs.read_text(path) ?? return out
+    let v = std.json.Value.parse(without_bom(text)) ?? return out
+    for i in 0..TYPES.len() { out.entries[i] = pi.tool.strings_at(v, TYPES[i]) }
+    out.npm = pi.tool.strings_at(v, "npmCommand")
+    if v.get_view("packages") is .Some(.List { items }) {
+        for k in 0..items.len() { if package_of(items[k]) is .Some(p) { out.packages.push(p.clone()) } }
+    }
+    out
+}
+
+fn without_bom(text: str) -> str { if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() } }
+
+fn package_of(v: std.json.Value) -> Option<Package> {
+    if v.as_str() is .Some(s) { return .Some(Package { source: s.clone(), raw: v.encode() }) }
+    let source = pi.tool.text_at(v, "source")
+    if source.is_empty() { return .None }
+    let p = Package { source, raw: v.encode(), object: true, autoload: pi.tool.flag_at(v, "autoload", true) }
+    for name in TYPES {
+        p.filters.push(if v.get_view(name) is .Some(_) { .Some(pi.tool.strings_at(v, name)) } else { .None })
+    }
+    .Some(p)
+}
+
+fn Manager.emit(mut m: Manager, kind: str, action: str, source: str, message: str) needs { pi.Crew, std.tasks.Tasks } {
+    if m.live && (kind == "start" || kind == "progress" || kind == "result") { let _ = try std.sys.Stdio.write_out("$message\n") }
+    m.events.push(Event { kind: kind.clone(), action: action.clone(), source: source.clone(), message: message.clone() })
+}
+
+// ---- paths ----
+
+/// Without the spaces JavaScript's `trim` takes off, the Unicode ones too.
+fn trim_all(s: str) -> str {
+    let out = s.trim()
+    loop {
+        let cut = out.clone()
+        for space in ["\u{a0}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}"] {
+            if cut.starts_with(space) { cut = cut[space.len()..].trim() }
+            if cut.ends_with(space) { cut = cut[0..cut.len() - space.len()].trim() }
+        }
+        if cut == out { return out }
+        out = cut
+    }
+}
+
+/// `input` against `base`: trimmed, `~` expanded, dot segments resolved.
+pub fn Manager.resolve_from(m: Manager, input: str, base: str) -> str {
+    let text = trim_all(input)
+    if text.starts_with("file://") { text = text[7..].clone() }
+    pi.tools.resolve(text, base, m.home)
+}
+
+fn Manager.base_dir(m: Manager, scope: str) -> str {
+    if scope == "project" { "${m.cwd}/.pi-blood" } else if scope == "user" { m.dir.clone() } else { m.cwd.clone() }
+}
+
+/// `path` as seen from `base`; both are normalized absolute paths.
+pub fn relative(base: str, path: str) -> str {
+    let a = base.split("/")
+    let b = path.split("/")
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    for p in a { if !p.is_empty() { from.push(p.clone()) } }
+    for p in b { if !p.is_empty() { to.push(p.clone()) } }
+    let same: u64 = 0
+    while same < from.len() && same < to.len() && from[same] == to[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..from.len() { out.push("..") }
+    for i in same..to.len() { out.push(to[i].clone()) }
+    std.text.join(out, "/")
+}
+
+fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+fn exists(path: str) -> bool needs { pi.Crew, std.tasks.Tasks } { std.sys.Fs.exists(path) ?? false }
+
+// `stat` does not follow links, so ask about what the link points to.
+fn is_dir(path: str) -> bool needs { pi.Crew, std.tasks.Tasks } {
+    let st = std.sys.Fs.stat(canonical(path)) ?? return false
+    st.kind is .Dir
+}
+
+fn is_file(path: str) -> bool needs { pi.Crew, std.tasks.Tasks } {
+    let st = std.sys.Fs.stat(canonical(path)) ?? return false
+    st.kind is .File
+}
+
+fn canonical(path: str) -> str needs { pi.Crew, std.tasks.Tasks } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+// ---- manifests ----
+
+/// The `pi` member of a package.json. A field that is not a list of strings is left out.
+pub struct Manifest { fields: Vec<Option<Vec<str>>> = [], changelog: Option<str> = .None }
+
+pub fn read_manifest(path: str) -> Option<Manifest> needs { pi.Crew, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let v = std.json.Value.parse(without_bom(text)) ?? return .None
+    let .Some(found) = v.get_view("pi") else { return .None }
+    if !found.is_object() { return .None }
+    let out = Manifest {}
+    for name in TYPES {
+        let field: Option<Vec<str>> = .None
+        if found.get_view(name) is .Some(.List { items }) {
+            let all = pi.tool.strings_at(found, name)
+            if all.len() == items.len() { field = .Some(all) }
+        }
+        out.fields.push(field)
+    }
+    if found.get_view("changelogPath") is .Some(c) { if c.as_str() is .Some(s) { out.changelog = .Some(s.clone()) } }
+    .Some(out)
+}
+
+fn lists_resources(m: Manifest) -> bool {
+    for f in m.fields { if f.is_some() { return true } }
+    false
+}
+
+fn field(m: Option<Manifest>, kind: u64) -> Option<Vec<str>> {
+    if m is .Some(found) { found.fields[kind].clone() } else { .None }
+}
+
+/// The package's changelog, when it is a file inside the package.
+fn changelog_of(root: str, manifest: Option<Manifest>) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let named = "CHANGELOG.md"
+    if manifest is .Some(m) { if m.changelog is .Some(c) { named = c.clone() } }
+    if named.is_empty() { return "" }
+    let path = std.path.normalize(std.path.join(root, named))
+    if !is_file(path) { return "" }
+    let inside = relative(canonical(root), canonical(path))
+    if inside.is_empty() || inside == ".." || inside.starts_with("../") { "" } else { path }
+}
+
+// ---- patterns ----
+
+fn is_override(s: str) -> bool { s.starts_with("!") || s.starts_with("+") || s.starts_with("-") }
+
+fn has_glob(s: str) -> bool { s.contains("*") || s.contains("?") }
+
+fn glob(pattern: str, text: str) -> bool { walk.glob_at(pattern, 0, text, 0, walk.CaseMode.Sensitive) }
+
+/// Whether any glob matches the file by name, path or relative path; a SKILL.md also by its directory.
+fn matches_any(path: str, patterns: Vec<str>, base: str, home: str) -> bool {
+    let names: Vec<str> = [relative(base, path), pi.context.leaf(path), path.clone()]
+    if pi.context.leaf(path) == "SKILL.md" {
+        let dir = parent(path)
+        names.push(relative(base, dir))
+        names.push(pi.context.leaf(dir))
+        names.push(dir)
+    }
+    for pattern in patterns {
+        let p = if pattern.starts_with("~/") { "$home/${pattern[2..]}" } else { pattern.clone() }
+        for n in names { if glob(p, n) { return true } }
+    }
+    false
+}
+
+fn matches_exactly(path: str, patterns: Vec<str>, base: str, home: str) -> bool {
+    let names: Vec<str> = [relative(base, path), path.clone()]
+    if pi.context.leaf(path) == "SKILL.md" {
+        names.push(relative(base, parent(path)))
+        names.push(parent(path))
+    }
+    for pattern in patterns {
+        let p = if pattern.starts_with("./") || pattern.starts_with(".\\") { pattern[2..].clone() } else { pattern.clone() }
+        if p.starts_with("~/") { p = "$home/${p[2..]}" }
+        if names.contains(p) { return true }
+    }
+    false
+}
+
+struct Patterns { include: Vec<str> = [], exclude: Vec<str> = [], add: Vec<str> = [], drop: Vec<str> = [] }
+
+fn sorted_patterns(entries: Vec<str>) -> Patterns {
+    let out = Patterns {}
+    for p in entries {
+        if p.starts_with("+") { out.add.push(p[1..].clone()) }
+        else if p.starts_with("-") { out.drop.push(p[1..].clone()) }
+        else if p.starts_with("!") { out.exclude.push(p[1..].clone()) }
+        else { out.include.push(p.clone()) }
+    }
+    out
+}
+
+/// Which of `paths` stay: the plain patterns (all without one), then `!` out, `+` back in, `-` out.
+pub fn enabled_paths(paths: Vec<str>, patterns: Vec<str>, base: str, home: str) -> Map<str, bool> {
+    let p = sorted_patterns(patterns)
+    let out = Map.new<str, bool>()
+    for path in paths {
+        let on = p.include.len() == 0 || matches_any(path, p.include, base, home)
+        if on && matches_any(path, p.exclude, base, home) { on = false }
+        if !on && matches_exactly(path, p.add, base, home) { on = true }
+        if on && matches_exactly(path, p.drop, base, home) { on = false }
+        if on { out.insert(path.clone(), true) }
+    }
+    out
+}
+
+/// Whether the `!`, `+` and `-` entries of a settings list leave a discovered resource on.
+fn kept_by(path: str, entries: Vec<str>, base: str, home: str) -> bool {
+    let p = sorted_patterns(entries)
+    let on = !matches_any(path, p.exclude, base, home)
+    if matches_exactly(path, p.add, base, home) { on = true }
+    if matches_exactly(path, p.drop, base, home) { on = false }
+    on
+}
+
+/// What a project entry with `autoload: false` says about each path; the last pattern that names it wins.
+fn delta(path: str, patterns: Vec<str>, base: str, home: str) -> Option<bool> {
+    let said: Option<bool> = .None
+    for pattern in patterns {
+        let target: Vec<str> = [if is_override(pattern) { pattern[1..].clone() } else { pattern.clone() }]
+        let hit = if pattern.starts_with("+") || pattern.starts_with("-") { matches_exactly(path, target, base, home) } else { matches_any(path, target, base, home) }
+        if hit { said = .Some(!pattern.starts_with("-") && !pattern.starts_with("!")) }
+    }
+    said
+}
+
+// ---- finding files ----
+
+struct Child { name: str, path: str, dir: bool, file: bool }
+
+/// The entries of a directory in name order, without dot files and `node_modules`; links are followed.
+fn children(dir: str) -> Vec<Child> needs { pi.Crew, std.tasks.Tasks } {
+    let found = std.sys.Fs.list(dir) ?? return []
+    let names: Vec<str> = []
+    for e in found { if !e.name.starts_with(".") && e.name != "node_modules" { names.push(e.name.clone()) } }
+    names.sort()
+    let out: Vec<Child> = []
+    for name in names {
+        let path = "$dir/$name"
+        let st = std.sys.Fs.stat(canonical(path)) ?? continue
+        out.push(Child { name: name.clone(), path, dir: st.kind is .Dir, file: st.kind is .File })
+    }
+    out
+}
+
+/// The `.gitignore`, `.ignore` and `.fdignore` rules of `dir`, rewritten to apply from `root`.
+fn add_rules(mut rules: Vec<walk.Glob>, dir: str, root: str) needs { pi.Crew, std.tasks.Tasks } {
+    let under = relative(root, dir)
+    let prefix = if under.is_empty() { "" } else { "$under/" }
+    for name in [".gitignore", ".ignore", ".fdignore"] {
+        let text = std.sys.Fs.read_text("$dir/$name") ?? continue
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+            let pattern = trimmed.clone()
+            let negated = pattern.starts_with("!")
+            if negated || pattern.starts_with("\\!") { pattern = pattern[1..].clone() }
+            if pattern.starts_with("/") { pattern = pattern[1..].clone() }
+            if !prefix.is_empty() { pattern = "$prefix$pattern" }
+            rules.push(walk.Glob.parse(if negated { "!$pattern" } else { pattern }))
+        }
+    }
+}
+
+fn ignored(rules: Vec<walk.Glob>, root: str, c: Child) -> bool {
+    walk.excluded(rules, relative(root, c.path), if c.dir { walk.EntryKind.Dir } else { walk.EntryKind.File })
+}
+
+/// Every file ending in `suffix` under `dir`.
+fn collect_files(dir: str, suffix: str, root: str, mut rules: Vec<walk.Glob>, depth: u64, mut out: Vec<str>) needs { pi.Crew, std.tasks.Tasks } {
+    add_rules(mut rules, dir, root)
+    for c in children(dir) {
+        if ignored(rules, root, c) { continue }
+        if c.dir && depth > 0 { collect_files(c.path, suffix, root, mut rules, depth - 1, mut out) }
+        else if c.file && c.name.ends_with(suffix) { out.push(c.path.clone()) }
+    }
+}
+
+/// The files directly in `dir` ending in `suffix`.
+fn flat_files(dir: str, suffix: str) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    collect_files(dir, suffix, dir, mut Vec.new<walk.Glob>(), 0, mut out)
+    out
+}
+
+/// A directory with SKILL.md is one skill. Otherwise look below it; lone `.md` files count at the root of a
+/// pi directory, and below the root of an `.agents` one.
+fn collect_skills(dir: str, agents: bool, root: str, mut rules: Vec<walk.Glob>, depth: u64, mut out: Vec<str>) needs { pi.Crew, std.tasks.Tasks } {
+    add_rules(mut rules, dir, root)
+    let skill = "$dir/SKILL.md"
+    if is_file(skill) && !walk.excluded(rules, relative(root, skill), walk.EntryKind.File) { out.push(skill); return }
+    for c in children(dir) {
+        if ignored(rules, root, c) { continue }
+        if c.file && c.name.ends_with(".md") && (dir == root) != agents { out.push(c.path.clone()) }
+        else if c.dir && depth > 0 { collect_skills(c.path, agents, root, mut rules, depth - 1, mut out) }
+    }
+}
+
+fn skills_in(dir: str, agents: bool) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    collect_skills(dir, agents, dir, mut Vec.new<walk.Glob>(), 8, mut out)
+    out
+}
+
+fn is_script(name: str) -> bool { name.ends_with(".js") || name.ends_with(".ts") }
+
+/// What a directory declares as its extensions: the manifest, else its index file. JavaScript wins over
+/// TypeScript, which pi-blood cannot run.
+fn declared_entries(dir: str) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    if field(read_manifest("$dir/package.json"), EXTENSIONS) is .Some(listed) {
+        for e in listed {
+            let path = std.path.normalize(std.path.join(dir, e))
+            if exists(path) { out.push(path) }
+        }
+    }
+    if out.len() > 0 { return out }
+    for name in ["index.js", "index.ts"] { if exists("$dir/$name") { out.push("$dir/$name"); return out } }
+    out
+}
+
+fn extensions_in(dir: str) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let own = declared_entries(dir)
+    if own.len() > 0 { return own }
+    let out: Vec<str> = []
+    let rules: Vec<walk.Glob> = []
+    add_rules(mut rules, dir, dir)
+    for c in children(dir) {
+        if ignored(rules, dir, c) { continue }
+        if c.file && is_script(c.name) { out.push(c.path.clone()) }
+        else if c.dir { for e in declared_entries(c.path) { out.push(e.clone()) } }
+    }
+    out
+}
+
+fn resource_files(dir: str, kind: u64) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    if kind == SKILLS { return skills_in(dir, false) }
+    if kind == EXTENSIONS { return extensions_in(dir) }
+    let out: Vec<str> = []
+    collect_files(dir, if kind == PROMPTS { ".md" } else { ".json" }, dir, mut Vec.new<walk.Glob>(), 8, mut out)
+    out
+}
+
+/// Files as they are, directories by the rules of the type.
+fn files_of(paths: Vec<str>, kind: u64) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for p in paths {
+        if is_file(p) { out.push(p.clone()) }
+        else if is_dir(p) { for f in resource_files(p, kind) { out.push(f.clone()) } }
+    }
+    out
+}
+
+/// The paths a manifest glob names: visible ones only, sorted.
+fn expand(root: str, pattern: str) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let at: Vec<str> = [root.clone()]
+    for segment in pattern.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        let next: Vec<str> = []
+        for dir in at {
+            if segment == "**" { below(dir, 8, mut next) }
+            else if !has_glob(segment) && !segment.contains("[") && !segment.contains("{") {
+                let path = std.path.normalize("$dir/$segment")
+                if !segment.starts_with(".") || segment == ".." { if exists(path) { next.push(path) } }
+            } else {
+                let found = std.sys.Fs.list(dir) ?? continue
+                for e in found { if !e.name.starts_with(".") && glob(segment, e.name) { next.push("$dir/${e.name}") } }
+            }
+        }
+        at = next
+    }
+    at.sort()
+    at
+}
+
+fn below(dir: str, depth: u64, mut out: Vec<str>) needs { pi.Crew, std.tasks.Tasks } {
+    out.push(dir.clone())
+    if depth == 0 { return }
+    let found = std.sys.Fs.list(dir) ?? return
+    for e in found { if !e.name.starts_with(".") && is_dir("$dir/${e.name}") { below("$dir/${e.name}", depth - 1, mut out) } }
+}
+
+fn manifest_files(entries: Vec<str>, root: str, kind: u64) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for e in entries {
+        if is_override(e) { continue }
+        if has_glob(e) { for p in expand(root, e) { paths.push(p.clone()) } }
+        else { paths.push(std.path.normalize(if e.starts_with("/") { e.clone() } else { "$root/$e" })) }
+    }
+    files_of(paths, kind)
+}
+
+fn overrides(entries: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { if is_override(e) { out.push(e.clone()) } }
+    out
+}
+
+// ---- resolving ----
+
+fn Resolved.new() -> Resolved {
+    let r = Resolved {}
+    for _ in TYPES { r.kinds.push([]); r.seen.push(Map.new<str, bool>()) }
+    r
+}
+
+/// The first to name a path decides about it.
+fn Resolved.add(mut r: Resolved, kind: u64, path: str, meta: Meta, enabled: bool) {
+    if path.is_empty() || r.seen[kind].contains(path) { return }
+    r.seen[kind].insert(path.clone(), true)
+    r.kinds[kind].push(Resource { path: path.clone(), enabled, meta: meta.clone() })
+}
+
+/// Project settings, then project discovery, user settings, user discovery, packages, built-ins.
+fn rank(m: Meta) -> u64 {
+    if m.source == "builtin" { return 5 }
+    if m.origin == "package" { return 4 }
+    (if m.scope == "project" { 0 } else { 2 }) + (if m.source == "local" { 0 } else { 1 })
+}
+
+fn Resolved.ordered(mut r: Resolved) needs { pi.Crew, std.tasks.Tasks } {
+    for k in 0..TYPES.len() {
+        let out: Vec<Resource> = []
+        let seen = Map.new<str, bool>()
+        for level in 0..6 {
+            for x in r.kinds[k] {
+                if rank(x.meta) != level { continue }
+                let key = canonical(x.path)
+                if seen.contains(key) { continue }
+                seen.insert(key, true)
+                out.push(x.clone())
+            }
+        }
+        r.kinds[k] = out
+    }
+}
+
+/// Collects what one package brings. False when the directory is not laid out as a package.
+fn Manager.package_resources(m: Manager, root: str, mut r: Resolved, filter: Option<Package>, meta: Meta) -> bool needs { pi.Crew, std.tasks.Tasks } {
+    let manifest = read_manifest("$root/package.json")
+    let meta = meta.clone()
+    meta.changelog = changelog_of(root, manifest)
+    if filter is .Some(f) && f.object {
+        for k in 0..TYPES.len() {
+            let patterns = f.filters[k].clone()
+            if !f.autoload {
+                let list = patterns ?? Vec.new<str>()
+                if list.len() == 0 { continue }
+                for path in m.package_files(root, manifest, k) {
+                    if delta(path, list, root, m.home) is .Some(on) { r.add(k, path, meta, on) }
+                }
+            } else if patterns is .Some(list) {
+                let all = m.package_files(root, manifest, k)
+                let on = enabled_paths(all, list, root, m.home)
+                // An empty list turns the whole type off.
+                for path in all { r.add(k, path, meta, list.len() > 0 && on.contains(path)) }
+            } else {
+                m.default_resources(root, manifest, k, mut r, meta)
+            }
+        }
+        return true
+    }
+    if manifest is .Some(found) && lists_resources(found) {
+        for k in 0..TYPES.len() { m.manifest_entries(root, found.fields[k].clone() ?? Vec.new<str>(), k, mut r, meta) }
+        return true
+    }
+    let any = false
+    for k in 0..TYPES.len() {
+        let dir = "$root/${TYPES[k]}"
+        if !exists(dir) { continue }
+        for f in resource_files(dir, k) { r.add(k, f, meta, true) }
+        any = true
+    }
+    any
+}
+
+fn Manager.manifest_entries(m: Manager, root: str, entries: Vec<str>, kind: u64, mut r: Resolved, meta: Meta) needs { pi.Crew, std.tasks.Tasks } {
+    let all = manifest_files(entries, root, kind)
+    let on = enabled_paths(all, overrides(entries), root, m.home)
+    for path in all { if on.contains(path) { r.add(kind, path, meta, true) } }
+}
+
+fn Manager.default_resources(m: Manager, root: str, manifest: Option<Manifest>, kind: u64, mut r: Resolved, meta: Meta) needs { pi.Crew, std.tasks.Tasks } {
+    if field(manifest, kind) is .Some(entries) { m.manifest_entries(root, entries, kind, mut r, meta); return }
+    for f in resource_files("$root/${TYPES[kind]}", kind) { r.add(kind, f, meta, true) }
+}
+
+/// Everything of one type a filter can pick from: what the manifest allows, else the conventional directory.
+fn Manager.package_files(m: Manager, root: str, manifest: Option<Manifest>, kind: u64) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let entries = field(manifest, kind) ?? Vec.new<str>()
+    if entries.len() == 0 { return resource_files("$root/${TYPES[kind]}", kind) }
+    let all = manifest_files(entries, root, kind)
+    let patterns = overrides(entries)
+    if patterns.len() == 0 { return all }
+    let on = enabled_paths(all, patterns, root, m.home)
+    let out: Vec<str> = []
+    for path in all { if on.contains(path) { out.push(path.clone()) } }
+    out
+}
+
+fn Manager.local_entries(m: Manager, entries: Vec<str>, kind: u64, mut r: Resolved, meta: Meta, base: str) needs { pi.Crew, std.tasks.Tasks } {
+    if entries.len() == 0 { return }
+    let plain: Vec<str> = []
+    let patterns: Vec<str> = []
+    for e in entries { if is_override(e) || has_glob(e) { patterns.push(e.clone()) } else { plain.push(m.resolve_from(e, base)) } }
+    let all = files_of(plain, kind)
+    let on = enabled_paths(all, patterns, base, m.home)
+    for path in all { r.add(kind, path, meta, on.contains(path)) }
+}
+
+fn top(scope: str, base: str) -> Meta { Meta { source: "auto", scope: scope.clone(), base_dir: base.clone() } }
+
+fn Manager.found(m: Manager, mut r: Resolved, kind: u64, paths: Vec<str>, scope: str, base: str, entries: Vec<str>) {
+    for p in paths { r.add(kind, p, top(scope, base), kept_by(p, entries, base, m.home)) }
+}
+
+/// The `.agents/skills` directories from `cwd` up to the repository root, else to the file system root.
+fn agents_dirs(cwd: str) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let at = cwd.clone()
+    loop {
+        out.push(std.path.join(at, ".agents/skills"))
+        if exists(std.path.join(at, ".git")) || at == "/" { break }
+        at = parent(at)
+    }
+    out
+}
+
+fn Manager.discover(m: Manager, mut r: Resolved) needs { pi.Crew, std.tasks.Tasks } {
+    let project = "${m.cwd}/.pi-blood"
+    let shared = "${m.home}/.agents/skills"
+    if m.trusted {
+        m.found(mut r, EXTENSIONS, extensions_in("$project/extensions"), "project", project, m.project.entries[EXTENSIONS])
+        m.found(mut r, SKILLS, skills_in("$project/skills", false), "project", project, m.project.entries[SKILLS])
+        for dir in agents_dirs(m.cwd) {
+            if canonical(dir) == canonical(shared) { continue }
+            m.found(mut r, SKILLS, skills_in(dir, true), "project", parent(dir), m.project.entries[SKILLS])
+        }
+        m.found(mut r, PROMPTS, flat_files("$project/prompts", ".md"), "project", project, m.project.entries[PROMPTS])
+        m.found(mut r, THEMES, flat_files("$project/themes", ".json"), "project", project, m.project.entries[THEMES])
+    }
+    m.found(mut r, EXTENSIONS, extensions_in("${m.dir}/extensions"), "user", m.dir, m.global.entries[EXTENSIONS])
+    m.found(mut r, SKILLS, skills_in("${m.dir}/skills", false), "user", m.dir, m.global.entries[SKILLS])
+    m.found(mut r, SKILLS, skills_in(shared, true), "user", parent(shared), m.global.entries[SKILLS])
+    m.found(mut r, PROMPTS, flat_files("${m.dir}/prompts", ".md"), "user", m.dir, m.global.entries[PROMPTS])
+    m.found(mut r, THEMES, flat_files("${m.dir}/themes", ".json"), "user", m.dir, m.global.entries[THEMES])
+}
+
+struct Scope { pkg: Package, scope: str }
+
+fn Manager.identity(m: Manager, source: str, scope: str) -> str {
+    let s = parse_source(source)
+    if !(s.kind is .Local) { return s.key() }
+    "local:${m.resolve_from(s.path, if scope.is_empty() { m.cwd.clone() } else { m.base_dir(scope) })}"
+}
+
+/// Project entries win over user entries for the same package, except `autoload: false` ones, which only
+/// change the user entry.
+fn Manager.deduped(m: Manager) -> Vec<Scope> {
+    let out: Vec<Scope> = []
+    let at = Map.new<str, u64>()
+    for p in m.project.packages {
+        let key = m.identity(p.source, "project")
+        if at.contains(key) { continue }
+        at.insert(key, out.len())
+        out.push(Scope { pkg: p.clone(), scope: "project" })
+    }
+    for p in m.global.packages {
+        let key = m.identity(p.source, "user")
+        if at.contains(key) {
+            let i = at.get(key) ?? 0
+            if out[i].scope == "project" && !out[i].pkg.autoload { out.push(Scope { pkg: p.clone(), scope: "user" }) }
+            continue
+        }
+        at.insert(key, out.len())
+        out.push(Scope { pkg: p.clone(), scope: "user" })
+    }
+    out
+}
+
+/// The user entry a project's `autoload: false` entry changes.
+fn Manager.delta_base(m: Manager, e: Scope, all: Vec<Scope>) -> Option<str> {
+    if e.scope != "project" || !e.pkg.object || e.pkg.autoload { return .None }
+    let key = m.identity(e.pkg.source, e.scope)
+    for other in all { if other.scope == "user" && m.identity(other.pkg.source, "user") == key { return .Some(other.pkg.source.clone()) } }
+    .None
+}
+
+/// Resources of every configured package, the settings lists and the conventional directories, best first.
+/// `missing`: what to do with a package that is not installed: install, skip or error.
+pub fn Manager.resolve(mut m: Manager, missing: str) -> Resolved needs { pi.Crew, std.tasks.Tasks } {
+    let r = Resolved.new()
+    let all = m.deduped()
+    m.package_sources(all, mut r, missing)
+    for k in 0..TYPES.len() {
+        m.local_entries(m.project.entries[k], k, mut r, Meta { source: "local", scope: "project" }, m.base_dir("project"))
+        m.local_entries(m.global.entries[k], k, mut r, Meta { source: "local", scope: "user" }, m.dir)
+    }
+    m.discover(mut r)
+    for name in m.builtins {
+        let path = "builtin:$name"
+        let project = delta(path, overrides(m.project.entries[EXTENSIONS]), m.base_dir("project"), m.home)
+        let scope = if project.is_some() { "project" } else { "user" }
+        r.add(EXTENSIONS, path, Meta { source: "builtin", scope }, project ?? kept_by(path, m.global.entries[EXTENSIONS], m.dir, m.home))
+    }
+    r.ordered()
+    r
+}
+
+/// The resources of sources given on the command line.
+pub fn Manager.resolve_sources(mut m: Manager, sources: Vec<str>, scope: str) -> Resolved needs { pi.Crew, std.tasks.Tasks } {
+    let r = Resolved.new()
+    let all: Vec<Scope> = []
+    for s in sources {
+        if s.starts_with("builtin:") { r.add(EXTENSIONS, s, Meta { source: "builtin", scope: scope.clone() }, true); continue }
+        all.push(Scope { pkg: Package { source: s.clone(), raw: "" }, scope: scope.clone() })
+    }
+    m.package_sources(all, mut r, "install")
+    r.ordered()
+    r
+}
+
+fn Manager.package_sources(mut m: Manager, sources: Vec<Scope>, mut r: Resolved, missing: str) needs { pi.Crew, std.tasks.Tasks } {
+    for e in sources {
+        let base = m.delta_base(e, sources)
+        let scope = if base.is_some() { "user" } else { e.scope.clone() }
+        let text = base ?? e.pkg.source.clone()
+        let s = parse_source(text)
+        let meta = Meta { source: e.pkg.source.clone(), scope: e.scope.clone(), origin: "package" }
+        let filter: Option<Package> = if e.pkg.object { .Some(e.pkg.clone()) } else { .None }
+        if s.kind is .Local {
+            let path = m.resolve_from(s.path, m.base_dir(scope))
+            if is_file(path) {
+                meta.base_dir = parent(path)
+                r.add(EXTENSIONS, path, meta, true)
+            } else if is_dir(path) {
+                meta.base_dir = path.clone()
+                meta.package_root = path.clone()
+                if !m.package_resources(path, mut r, filter, meta) { r.add(EXTENSIONS, path, meta, true) }
+            }
+            continue
+        }
+        if scope == "temporary" { m.private_temp() }
+        let installed = m.install_path(s, scope)
+        let needs_install = !exists(installed) || (s.kind is .Npm && !version_fits(installed, s))
+        if !needs_install && scope == "temporary" && !m.offline {
+            // `-e` sources have no `pi-blood update`, so they are refreshed when loaded; the copy at hand stays
+            // when that fails.
+            if s.kind is .Git { m.refresh(s, text) }
+            else if !s.pinned() && m.npm_is_behind(s, installed) { let _ = m.install_npm(s, scope, latest_spec(s)) }
+        }
+        if needs_install {
+            if m.offline || missing == "skip" { continue }
+            if missing == "error" { r.failures.push(Failure { source: text.clone(), scope: scope.clone(), message: "Missing source: $text" }); continue }
+            let problem = m.with_progress("install", text, "Installing $text...", s, scope)
+            if !problem.is_empty() {
+                r.failures.push(Failure { source: text.clone(), scope: scope.clone(), message: problem })
+                continue
+            }
+            installed = m.install_path(s, scope)
+        }
+        meta.base_dir = installed.clone()
+        meta.package_root = installed.clone()
+        let _ = m.package_resources(installed, mut r, filter, meta)
+    }
+}
+
+// ---- install locations ----
+
+fn Manager.temporary_dir(m: Manager, prefix: str, suffix: str, git_ref: str) -> str {
+    let key = if git_ref.is_empty() { "$prefix-$suffix" } else { "$prefix-$suffix@$git_ref" }
+    let hash = std.enc.hex_32(std.crypto.sha256(key))[0..8].clone()
+    let root = "${m.dir}/tmp/extensions/$prefix/$hash"
+    if suffix.is_empty() { root } else { "$root/$suffix" }
+}
+
+/// `-e` packages are code that will run, so only the user may reach where they are unpacked.
+fn Manager.private_temp(m: Manager) needs { pi.Crew, std.tasks.Tasks } {
+    let root = "${m.dir}/tmp/extensions"
+    let _ = try std.sys.Fs.make_dir_all(root)
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["700", root]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+fn Manager.npm_root(m: Manager, scope: str) -> str {
+    if scope == "temporary" { m.temporary_dir("npm", "", "") } else { "${m.base_dir(scope)}/npm" }
+}
+
+pub fn Manager.install_path(m: Manager, s: Source, scope: str) -> str {
+    match s.kind {
+        .Npm => "${m.npm_root(scope)}/node_modules/${s.name}",
+        .Git => if scope == "temporary" { m.temporary_dir("git-${s.host}", s.path, s.git_ref) } else { "${m.base_dir(scope)}/git/${s.host}/${s.path}" },
+        .Local => m.resolve_from(s.path, m.base_dir(scope)),
+    }
+}
+
+/// A name that would leave its install root is refused.
+fn safe_name(s: Source) -> bool {
+    let name = if s.kind is .Npm { s.name.clone() } else { "${s.host}/${s.path}" }
+    for part in name.split("/") { if part == ".." || part.is_empty() { return false } }
+    true
+}
+
+// ---- commands ----
+
+struct Ran { ok: bool, out: str, err: str }
+
+/// Runs a program. Git and ssh cannot ask for anything: nobody is there to answer.
+fn Manager.run(m: Manager, program: str, args: Vec<str>, cwd: str, limit_ns: u64) -> Ran needs { pi.Crew, std.tasks.Tasks } {
+    let cmd = std.sys.command("/usr/bin/env")
+    let all: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    if !m.own_ssh { all.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes") }
+    for e in m.env { all.push(e.clone()) }
+    all.push(program.clone())
+    for a in args { all.push(a.clone()) }
+    cmd.args = all
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = limit_ns
+    let shown = "$program ${std.text.join(args.clone(), " ")}"
+    let done = try std.sys.Process.run_status(cmd)
+    match done {
+        .Err(e) => Ran { ok: false, out: "", err: "$shown failed: ${pi.tools.why(e)}" },
+        .Ok(o) => {
+            if o.timed_out { return Ran { ok: false, out: "", err: "$shown timed out after ${limit_ns / 1000000}ms" } }
+            let code: i64 = -1
+            if o.status is .Code { code: c } { code = c.to_i64() }
+            if code == 0 {
+                if m.echo && args.contains("install") && !o.stdout.trim().is_empty() { std.sys.Stdio.eprintln(o.stdout.trim()) }
+                return Ran { ok: true, out: o.stdout.trim(), err: "" }
+            }
+            let tail = "${o.stdout}${o.stderr}".trim()
+            if tail.len() > OUTPUT_TAIL { tail = tail[tail.floor_char_boundary(tail.len() - OUTPUT_TAIL)..].clone() }
+            let message = "$shown failed with code $code${if tail.is_empty() { "" } else { ":\n$tail" }}"
+            if program == "git" && asked(tail) { message.push("\ngit cannot ask for a password or passphrase while pi-blood runs. Set up a git credential helper or an ssh agent, or install the package once from the shell with `pi-blood install <source>`.") }
+            Ran { ok: false, out: o.stdout.trim(), err: message }
+        }
+    }
+}
+
+fn asked(output: str) -> bool {
+    let low = std.text.lower(output)
+    for sign in ["terminal prompts disabled", "could not read username", "could not read password", "permission denied (publickey", "host key verification failed", "passphrase"] {
+        if low.contains(sign) { return true }
+    }
+    false
+}
+
+fn Manager.git(m: Manager, args: Vec<str>, cwd: str) -> Ran needs { pi.Crew, std.tasks.Tasks } { m.run("git", args, cwd, 0) }
+
+/// The configured `npmCommand`, else `npm`.
+pub fn Manager.npm_command(m: Manager) -> Vec<str> {
+    let set = if m.project.npm.len() > 0 { m.project.npm.clone() } else { m.global.npm.clone() }
+    if set.len() == 0 { ["npm"] } else { set }
+}
+
+fn program_name(s: str) -> str { std.text.replace(std.text.replace(pi.context.leaf(s), ".cmd", ""), ".exe", "") }
+
+/// npm, pnpm or bun, also when a wrapper starts it.
+pub fn package_manager_name(command: Vec<str>) -> Result<str, str> {
+    let direct = program_name(command[0])
+    let separator: u64 = 0
+    for i in 1..command.len() { if command[i] == "--" { separator = i } }
+    if separator > 0 { return .Ok(if separator + 1 < command.len() { program_name(command[separator + 1]) } else { direct }) }
+    let known: Vec<str> = ["npm", "pnpm", "bun"]
+    if known.contains(direct) { return .Ok(direct) }
+    let wrapped: Vec<str> = []
+    for i in 1..command.len() {
+        let name = program_name(command[i])
+        if known.contains(name) && !wrapped.contains(name) { wrapped.push(name) }
+    }
+    if wrapped.len() > 1 { return .Err("Ambiguous npmCommand package managers: ${std.text.join(wrapped, ", ")}") }
+    .Ok(if wrapped.len() == 1 { wrapped[0].clone() } else { direct })
+}
+
+fn Manager.manager_name(m: Manager) -> str {
+    match package_manager_name(m.npm_command()) { .Ok(n) => n, .Err(_) => "npm" }
+}
+
+fn Manager.npm(m: Manager, args: Vec<str>, cwd: str, limit_ns: u64) -> Ran needs { pi.Crew, std.tasks.Tasks } {
+    let command = m.npm_command()
+    if package_manager_name(command) is .Err(e) { return Ran { ok: false, out: "", err: e.clone() } }
+    let all: Vec<str> = []
+    for i in 1..command.len() { all.push(command[i].clone()) }
+    for a in args { all.push(a.clone()) }
+    m.run(command[0], all, cwd, limit_ns)
+}
+
+// Packages use pi's API from pi itself, so their peer dependencies are never installed.
+
+pub fn Manager.npm_install_args(m: Manager, specs: Vec<str>, root: str) -> Vec<str> needs { pi.Crew, std.tasks.Tasks } {
+    // npm writes broken lock file paths when --prefix goes through a link.
+    let real = canonical(root)
+    let name = m.manager_name()
+    let out: Vec<str> = ["install"]
+    for s in specs { out.push(s.clone()) }
+    let rest: Vec<str> = if name == "bun" { ["--cwd", real, "--omit=peer"] }
+        else if name == "pnpm" { ["--prefix", real, "--config.auto-install-peers=false", "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false"] }
+        else { ["--prefix", real, "--legacy-peer-deps", "--no-audit", "--no-fund"] }
+    for a in rest { out.push(a.clone()) }
+    out
+}
+
+pub fn Manager.git_install_args(m: Manager) -> Vec<str> {
+    let name = m.manager_name()
+    if name == "bun" { ["install", "--omit=dev", "--omit=peer"] }
+    else if name == "pnpm" { ["install", "--prod", "--config.auto-install-peers=false", "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false"] }
+    else if name == "npm" { ["install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund"] }
+    else { ["install"] }
+}
+
+fn ignore_all(dir: str) needs { pi.Crew, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    if !exists("$dir/.gitignore") { let _ = try std.sys.Fs.write("$dir/.gitignore", std.bytes.of_str("*\n!.gitignore\n")) }
+}
+
+fn Manager.npm_project(m: Manager, root: str) needs { pi.Crew, std.tasks.Tasks } {
+    ignore_all(root)
+    if !exists("$root/package.json") { let _ = try std.sys.Fs.write("$root/package.json", std.bytes.of_str("{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}")) }
+}
+
+fn Manager.install_npm_specs(mut m: Manager, specs: Vec<str>, scope: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let root = m.npm_root(scope)
+    m.npm_project(root)
+    m.npm(m.npm_install_args(specs, root), m.cwd, 0).err
+}
+
+fn Manager.install_npm(mut m: Manager, s: Source, scope: str, spec: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    m.install_npm_specs([spec.clone()], scope)
+}
+
+fn latest_spec(s: Source) -> str { if s.version.is_empty() { "${s.name}@latest" } else { s.spec.clone() } }
+
+fn installed_version(path: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text("$path/package.json") ?? return ""
+    let v = std.json.Value.parse(without_bom(text)) ?? return ""
+    pi.tool.text_at(v, "version")
+}
+
+fn version_fits(path: str, s: Source) -> bool needs { pi.Crew, std.tasks.Tasks } {
+    let have = installed_version(path)
+    !have.is_empty() && (s.version.is_empty() || !pi.semver.valid_range(s.version) || pi.semver.satisfies(have, s.version))
+}
+
+/// The newest published version the source allows, or "" when the registry does not say.
+fn Manager.latest_version(m: Manager, s: Source) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let got = m.npm(["view", if s.version.is_empty() { s.name.clone() } else { s.spec.clone() }, "version", "--json"], m.cwd, NETWORK_NS)
+    if !got.ok { return "" }
+    let v = std.json.Value.parse(got.out) ?? return ""
+    if v.as_str() is .Some(one) { return one.clone() }
+    let all: Vec<str> = []
+    if v is .List { items } { for k in 0..items.len() { if items[k].as_str() is .Some(x) { all.push(x.clone()) } } }
+    pi.semver.highest(all, if pi.semver.valid_range(s.version) { s.version.clone() } else { "" }) ?? ""
+}
+
+fn Manager.npm_is_behind(m: Manager, s: Source, path: str) -> bool needs { pi.Crew, std.tasks.Tasks } {
+    if m.offline { return false }
+    let have = installed_version(path)
+    if have.is_empty() { return false }
+    let want = m.latest_version(s)
+    !want.is_empty() && pi.semver.newer(want, have)
+}
+
+fn marker(target: str) -> str { "${parent(target)}/.${pi.context.leaf(target)}.pi-update-incomplete" }
+
+fn remove_tree(path: str) needs { pi.Crew, std.tasks.Tasks } { let _ = try std.sys.Fs.remove_tree(path) }
+
+/// Removes directories left empty between a checkout and its install root.
+fn prune(target: str, root: str) needs { pi.Crew, std.tasks.Tasks } {
+    let at = parent(target)
+    while at.starts_with("$root/") {
+        if exists(at) {
+            let found = std.sys.Fs.list(at) ?? return
+            if found.len() > 0 { return }
+            remove_tree(at)
+        }
+        at = parent(at)
+    }
+}
+
+fn Manager.git_dependencies(mut m: Manager, target: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    if !exists("$target/package.json") { return "" }
+    m.npm(m.git_install_args(), target, 0).err
+}
+
+fn missing_dependencies(target: str) -> bool needs { pi.Crew, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text("$target/package.json") ?? return false
+    let v = std.json.Value.parse(without_bom(text)) ?? return false
+    let .Some(deps) = v.get_view("dependencies") else { return false }
+    if deps is .Object { keys } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            let path = std.path.normalize("$target/node_modules/$name")
+            if path.starts_with("$target/node_modules/") && !exists(path) { return true }
+        }
+    }
+    false
+}
+
+/// Extensions should be untouched checkouts. The marker makes a later update finish a failed clean.
+fn Manager.clean_and_install(mut m: Manager, target: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let cleaned = m.git(["clean", "-fdx"], target)
+    if !cleaned.ok { m.emit("progress", "update", target, "Could not remove all untracked files in $target (${cleaned.err}). Files may be in use by another pi-blood session; close it and run the update again.") }
+    let problem = m.git_dependencies(target)
+    if problem.is_empty() && cleaned.ok { remove_tree(marker(target)) }
+    problem
+}
+
+/// Fetches and moves the checkout to `ref`, installing dependencies when it moved.
+fn Manager.ensure_ref(mut m: Manager, target: str, fetch: Vec<str>, ref: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let fetched = m.git(fetch.clone(), target)
+    if !fetched.ok { return fetched.err }
+    let head = m.git(["rev-parse", "HEAD"], target)
+    if !head.ok { return head.err }
+    let want = m.git(["rev-parse", "$ref^{commit}"], target)
+    if !want.ok { return want.err }
+    if head.out == want.out {
+        if exists(marker(target)) { return m.clean_and_install(target) }
+        return if missing_dependencies(target) { m.git_dependencies(target) } else { "" }
+    }
+    let _ = try std.sys.Fs.write(marker(target), std.bytes.of_str(""))
+    let reset = m.git(["reset", "--hard", "$ref^{commit}"], target)
+    if !reset.ok { return reset.err }
+    m.clean_and_install(target)
+}
+
+/// What an unpinned checkout follows: its upstream branch, else the remote's default branch.
+fn Manager.follow(mut m: Manager, target: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let upstream = m.git(["rev-parse", "--abbrev-ref", "@{upstream}"], target)
+    if upstream.ok && upstream.out.starts_with("origin/") && upstream.out.len() > 7 {
+        let branch = upstream.out[7..].clone()
+        return m.ensure_ref(target, ["fetch", "--prune", "--no-tags", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch"], "@{upstream}")
+    }
+    let _ = m.git(["remote", "set-head", "origin", "-a"], target)
+    let head = m.git(["symbolic-ref", "refs/remotes/origin/HEAD"], target)
+    let prefix = "refs/remotes/origin/"
+    let spec = "+HEAD:refs/remotes/origin/HEAD"
+    if head.ok && head.out.starts_with(prefix) { let branch = head.out[prefix.len()..].clone(); spec = "+refs/heads/$branch:refs/remotes/origin/$branch" }
+    m.ensure_ref(target, ["fetch", "--prune", "--no-tags", "origin", spec], "origin/HEAD")
+}
+
+fn Manager.update_git(mut m: Manager, s: Source, scope: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let target = m.install_path(s, scope)
+    if !exists(target) { return m.install_git(s, scope) }
+    if !s.git_ref.is_empty() { return m.ensure_ref(target, ["fetch", "origin", s.git_ref.clone()], "FETCH_HEAD") }
+    m.follow(target)
+}
+
+fn Manager.install_git(mut m: Manager, s: Source, scope: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let target = m.install_path(s, scope)
+    if exists(target) { return m.update_git(s, scope) }
+    let root = if scope == "temporary" { "" } else { "${m.base_dir(scope)}/git" }
+    if !root.is_empty() { ignore_all(root) }
+    let _ = try std.sys.Fs.make_dir_all(parent(target))
+    remove_tree(marker(target))
+    let step = m.git(["clone", s.repo.clone(), target.clone()], m.cwd)
+    if step.ok && !s.git_ref.is_empty() { step = m.git(["checkout", s.git_ref.clone()], target) }
+    let problem = if step.ok { m.git_dependencies(target) } else { step.err.clone() }
+    if !problem.is_empty() {
+        remove_tree(target)
+        if !root.is_empty() { prune(target, root) }
+    }
+    problem
+}
+
+/// A branch may have moved; a commit that is checked out cannot.
+fn Manager.refresh(mut m: Manager, s: Source, text: str) needs { pi.Crew, std.tasks.Tasks } {
+    let target = m.install_path(s, "temporary")
+    if s.git_ref.len() >= 7 {
+        let head = m.git(["rev-parse", "HEAD"], target)
+        if head.ok && std.text.lower(head.out).starts_with(std.text.lower(s.git_ref)) { return }
+    }
+    m.emit("start", "pull", text, "Refreshing $text...")
+    let problem = m.update_git(s, "temporary")
+    m.emit(if problem.is_empty() { "complete" } else { "error" }, "pull", text, problem)
+}
+
+/// Installs, removes or updates one package between a start and an end event. Returns "" or what failed.
+fn Manager.with_progress(mut m: Manager, action: str, text: str, message: str, s: Source, scope: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    m.emit("start", action, text, message)
+    let problem = m.act(action, s, scope)
+    m.emit(if problem.is_empty() { "complete" } else { "error" }, action, text, problem)
+    problem
+}
+
+fn Manager.act(mut m: Manager, action: str, s: Source, scope: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    if !(s.kind is .Local) && !safe_name(s) { return "Refusing to use path outside package install root: ${s.name}${s.path}" }
+    if action == "remove" {
+        if s.kind is .Git {
+            let target = m.install_path(s, scope)
+            remove_tree(target)
+            remove_tree(marker(target))
+            prune(target, "${m.base_dir(scope)}/git")
+        } else if s.kind is .Npm {
+            let root = m.npm_root(scope)
+            if !exists(root) { return "" }
+            let real = canonical(root)
+            let name = m.manager_name()
+            let args: Vec<str> = ["uninstall", s.name.clone(), if name == "bun" { "--cwd" } else { "--prefix" }, real]
+            if name != "bun" && name != "pnpm" { for a in ["--legacy-peer-deps", "--no-audit", "--no-fund"] { args.push(a.clone()) } }
+            return m.npm(args, m.cwd, 0).err
+        }
+        return ""
+    }
+    if action == "update" { return m.update_git(s, scope) }
+    match s.kind {
+        .Npm => m.install_npm(s, scope, s.spec),
+        .Git => m.install_git(s, scope),
+        .Local => {
+            let path = m.resolve_from(s.path, m.cwd)
+            if exists(path) { "" } else { "Path does not exist: $path" }
+        }
+    }
+}
+
+fn Manager.untrusted(m: Manager, scope: str) -> str {
+    if scope == "project" && !m.trusted { "Project is not trusted; refusing to access project package storage" } else { "" }
+}
+
+pub fn Manager.install(mut m: Manager, source: str, local: bool) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let scope = if local { "project" } else { "user" }
+    let refused = m.untrusted(scope)
+    if !refused.is_empty() { return refused }
+    m.with_progress("install", source, "Installing $source...", parse_source(source), scope)
+}
+
+pub fn Manager.install_and_persist(mut m: Manager, source: str, local: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let problem = m.install(source, local)
+    if !problem.is_empty() { return problem }
+    match m.add_source(source, local) { .Ok(_) => "", .Err(e) => e }
+}
+
+pub fn Manager.remove(mut m: Manager, source: str, local: bool) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let scope = if local { "project" } else { "user" }
+    let refused = m.untrusted(scope)
+    if !refused.is_empty() { return refused }
+    m.with_progress("remove", source, "Removing $source...", parse_source(source), scope)
+}
+
+/// `.Ok(false)` when settings did not list it.
+pub fn Manager.remove_and_persist(mut m: Manager, source: str, local: bool) -> Result<bool, str> needs { pi.World, std.tasks.Tasks } {
+    let problem = m.remove(source, local)
+    if !problem.is_empty() { return .Err(problem) }
+    m.remove_source(source, local)
+}
+
+// ---- settings ----
+
+fn Manager.input_key(m: Manager, source: str) -> str { m.identity(source, "") }
+
+fn Manager.save(mut m: Manager, scope: str, entries: Vec<str>) -> str needs { pi.World, std.tasks.Tasks } {
+    let problem = pi.settings.put(m.settings_path(scope), ["packages"], "[${std.text.join(entries, ",")}]")
+    m.reload()
+    problem
+}
+
+/// Local paths are stored relative to the settings file.
+fn Manager.stored(m: Manager, source: str, scope: str) -> str {
+    let s = parse_source(source)
+    if !(s.kind is .Local) { return source.clone() }
+    let rel = relative(m.base_dir(scope), m.resolve_from(s.path, m.cwd))
+    if rel.is_empty() { "." } else { rel }
+}
+
+/// `.Ok(false)` when it was already listed as is.
+pub fn Manager.add_source(mut m: Manager, source: str, local: bool) -> Result<bool, str> needs { pi.World, std.tasks.Tasks } {
+    let scope = if local { "project" } else { "user" }
+    let refused = m.untrusted(scope)
+    if !refused.is_empty() { return .Err(refused) }
+    let key = m.input_key(source)
+    let stored = m.stored(source, scope)
+    let current = if local { m.project.packages.clone() } else { m.global.packages.clone() }
+    let next: Vec<str> = []
+    let matched = false
+    for p in current {
+        if matched || m.identity(p.source, scope) != key { next.push(p.raw.clone()); continue }
+        matched = true
+        if p.source == stored { return .Ok(false) }
+        next.push(if p.object { pi.settings.with(std.json.Value.parse(p.raw) ?? std.json.Value.Null, ["source"], 0, pi.tool.quoted(stored)) } else { pi.tool.quoted(stored) })
+    }
+    if !matched { next.push(pi.tool.quoted(stored)) }
+    let problem = m.save(scope, next)
+    if problem.is_empty() { .Ok(true) } else { .Err(problem) }
+}
+
+pub fn Manager.remove_source(mut m: Manager, source: str, local: bool) -> Result<bool, str> needs { pi.World, std.tasks.Tasks } {
+    let scope = if local { "project" } else { "user" }
+    let refused = m.untrusted(scope)
+    if !refused.is_empty() { return .Err(refused) }
+    let key = m.input_key(source)
+    let current = if local { m.project.packages.clone() } else { m.global.packages.clone() }
+    let next: Vec<str> = []
+    for p in current { if m.identity(p.source, scope) != key { next.push(p.raw.clone()) } }
+    if next.len() == current.len() { return .Ok(false) }
+    let problem = m.save(scope, next)
+    if problem.is_empty() { .Ok(true) } else { .Err(problem) }
+}
+
+pub struct Configured { source: str, scope: str, filtered: bool, installed: str }
+
+pub fn Manager.configured(m: Manager) -> Vec<Configured> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<Configured> = []
+    for (scope, list) in [("user", m.global.packages.clone()), ("project", m.project.packages.clone())] {
+        for p in list {
+            let path = m.install_path(parse_source(p.source), scope)
+            out.push(Configured { source: p.source.clone(), scope: scope.clone(), filtered: p.object, installed: if exists(path) { path } else { "" } })
+        }
+    }
+    out
+}
+
+// ---- updates ----
+
+fn Manager.suggestion(m: Manager, source: str) -> str {
+    let want = source.trim()
+    for list in [m.global.packages.clone(), m.project.packages.clone()] {
+        for p in list {
+            let s = parse_source(p.source)
+            if s.kind is .Npm && (want == s.name || want == s.spec) { return p.source.clone() }
+            if s.kind is .Git {
+                let short = "${s.host}/${s.path}"
+                if want == short || (!s.git_ref.is_empty() && want == "$short@${s.git_ref}") { return p.source.clone() }
+            }
+        }
+    }
+    ""
+}
+
+struct Pending { source: str, scope: str, parsed: Source, have: str, want: str }
+
+fn short(value: str, git: bool) -> str {
+    if value.is_empty() { "(none)" } else if git && value.len() > 7 { value[0..7].clone() } else { value.clone() }
+}
+
+const GIT_UPDATES: u64 = 4;
+
+enum Job {
+    Npm { scope: str, stale: Vec<Pending> },
+    Git { target: Scope },
+}
+
+struct Done { failed: str = "", changes: Vec<str> = [], events: Vec<Event> = [] }
+
+/// Jobs `from..to` at once, each on its own copy of the manager; their results in the jobs' order.
+fn Manager.side_by_side(m: Manager, jobs: Vec<Job>, from: u64, to: u64) -> Vec<Done> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<Done> = []
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<Done, std.tasks.NoError>>()
+        for i in from..to { running.push_linear(fork { done_of(m.clone(), jobs[i].clone()) }) }
+        running.drain_with { move t => out.push(std.tasks.Task.join_ok(move t)) }
+    }
+    out
+}
+
+fn done_of(move m: Manager, job: Job) -> Done needs { pi.Crew, std.tasks.Tasks } {
+    m.events = []
+    let out = Done {}
+    match job {
+        .Npm { scope, stale } => {
+            let label = if stale.len() == 1 { stale[0].source.clone() } else { "$scope npm packages" }
+            let specs: Vec<str> = []
+            for p in stale { specs.push(if p.parsed.version.is_empty() { "${p.parsed.name}@latest" } else { p.parsed.spec.clone() }) }
+            m.emit("start", "update", label, "Updating $label...")
+            out.failed = m.install_npm_specs(specs, scope)
+            m.emit(if out.failed.is_empty() { "complete" } else { "error" }, "update", label, out.failed)
+            if out.failed.is_empty() {
+                for p in stale {
+                    let now = installed_version(m.install_path(p.parsed, scope))
+                    // npm can install the old version while the registry metadata is stale.
+                    if !p.have.is_empty() && !p.want.is_empty() && now == p.have { m.emit("progress", "update", p.source, "${p.source} is still $now (registry reports ${p.want}); npm registry metadata may be stale, try again in a few minutes") }
+                    if now != p.have { out.changes.push("${p.source}${if scope == "project" { " (project)" } else { "" }} ${short(p.have, false)} -> ${short(now, false)}") }
+                }
+            }
+        }
+        .Git { target: e } => {
+            let s = parse_source(e.pkg.source)
+            let path = m.install_path(s, e.scope)
+            let before = if exists(path) { m.git(["rev-parse", "HEAD"], path).out } else { "" }
+            out.failed = m.with_progress("update", e.pkg.source, "Updating ${e.pkg.source}...", s, e.scope)
+            if out.failed.is_empty() {
+                let after = m.git(["rev-parse", "HEAD"], path).out
+                if before != after { out.changes.push("${e.pkg.source}${if e.scope == "project" { " (project)" } else { "" }} ${short(before, true)} -> ${short(after, true)}") }
+            }
+        }
+    }
+    out.events = m.events.clone()
+    out
+}
+
+/// Updates the configured packages, or the one `source` names. Returns "" or what failed.
+pub fn Manager.update(mut m: Manager, source: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let key = if source.is_empty() { "" } else { m.input_key(source) }
+    let targets: Vec<Scope> = []
+    let matched = false
+    for p in m.global.packages {
+        if !key.is_empty() && m.identity(p.source, "user") != key { continue }
+        matched = true
+        targets.push(Scope { pkg: p.clone(), scope: "user" })
+    }
+    let users = targets.clone()
+    for p in m.global.packages { users.push(Scope { pkg: p.clone(), scope: "user" }) }
+    for p in m.project.packages {
+        if !key.is_empty() && m.identity(p.source, "project") != key { continue }
+        matched = true
+        let e = Scope { pkg: p.clone(), scope: "project" }
+        // A delta over a user package loads from the user install, which is updated above.
+        if m.delta_base(e, users).is_none() { targets.push(e) }
+    }
+    if !source.is_empty() && !matched {
+        let near = m.suggestion(source)
+        return "No matching package found for $source${if near.is_empty() { "" } else { ". Did you mean $near?" }}"
+    }
+    if m.offline { return "" }
+    // Looked up one after another, installed side by side: one npm run per scope and at most four git updates.
+    let jobs: Vec<Job> = []
+    for scope in ["user", "project"] {
+        let stale: Vec<Pending> = []
+        for e in targets {
+            if e.scope != scope { continue }
+            let s = parse_source(e.pkg.source)
+            if !(s.kind is .Npm) || s.pinned() { continue }
+            let have = installed_version(m.install_path(s, scope))
+            let want = if have.is_empty() { "" } else { m.latest_version(s) }
+            // A failed lookup updates anyway.
+            if !have.is_empty() && !want.is_empty() && !pi.semver.newer(want, have) { continue }
+            stale.push(Pending { source: e.pkg.source.clone(), scope: scope.clone(), parsed: s, have, want })
+        }
+        if stale.len() > 0 { jobs.push(Job.Npm { scope: scope.clone(), stale }) }
+    }
+    let npm = jobs.len()
+    for e in targets { if parse_source(e.pkg.source).kind is .Git { jobs.push(Job.Git { target: e.clone() }) } }
+    let failed = ""
+    let changes: Vec<str> = []
+    let from: u64 = 0
+    while from < jobs.len() {
+        let to = std.num.min<u64>(jobs.len(), (if from == 0 { npm } else { from }) + GIT_UPDATES)
+        for done in m.side_by_side(jobs, from, to) {
+            if !done.failed.is_empty() { failed = done.failed.clone() }
+            for line in done.changes { changes.push(line.clone()) }
+            for e in done.events { m.events.push(e.clone()) }
+        }
+        from = to
+    }
+    for line in changes { m.emit("result", "update", line, line) }
+    failed
+}
+
+pub struct Update { source: str, name: str, kind: str, scope: str }
+
+fn Manager.remote_head(m: Manager, path: str) -> str needs { pi.Crew, std.tasks.Tasks } {
+    let upstream = m.git(["rev-parse", "--abbrev-ref", "@{upstream}"], path)
+    let ref = if upstream.ok && upstream.out.starts_with("origin/") && upstream.out.len() > 7 { "refs/heads/${upstream.out[7..]}" } else { "HEAD" }
+    let listed = m.run("git", ["ls-remote", "origin", ref], path, NETWORK_NS)
+    if !listed.ok { return "" }
+    let tab = listed.out.find("\t") ?? return ""
+    listed.out[0..tab].clone()
+}
+
+/// The installed, unpinned packages with something newer to fetch.
+pub fn Manager.available_updates(mut m: Manager) -> Vec<Update> needs { pi.Crew, std.tasks.Tasks } {
+    let out: Vec<Update> = []
+    if m.offline { return out }
+    let all = m.deduped()
+    for e in all {
+        let s = parse_source(e.pkg.source)
+        if s.kind is .Local || s.pinned() || m.delta_base(e, all).is_some() { continue }
+        let path = m.install_path(s, e.scope)
+        if !exists(path) { continue }
+        if s.kind is .Npm {
+            if m.npm_is_behind(s, path) { out.push(Update { source: e.pkg.source.clone(), name: s.name.clone(), kind: "npm", scope: e.scope.clone() }) }
+        } else {
+            let local = m.git(["rev-parse", "HEAD"], path)
+            let remote = m.remote_head(path)
+            if local.ok && !remote.is_empty() && local.out != remote { out.push(Update { source: e.pkg.source.clone(), name: "${s.host}/${s.path}", kind: "git", scope: e.scope.clone() }) }
+        }
+    }
+    out
+}

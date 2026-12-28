@@ -1,0 +1,499 @@
+namespace pi.tools
+
+/// Signals for a child's process group, which the standard library only offers as SIGKILL.
+pub shareable extern service Posix {
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn getpid() -> i32 = "getpid";
+}
+
+/// `outputLines` of output past this are cut; `structured` keeps this much for scripts.
+const SCRIPT_BYTES: u64 = 1048576;
+const ROLLING: u64 = 102400;
+/// How long the pipes of an exited shell must stay quiet before what still holds them is left alone.
+const EXIT_GRACE_NS: u64 = 100000000;
+
+/// `timeout_ms` is what the caller asked for; `env` is the whole environment, or empty to inherit this program's. `clean` drops escape sequences and control characters, as for the user's `!`.
+pub struct Shell { timeout_ms: u64 = 0, env: Vec<(str, str)> = [], clean: bool = false, path: str = "", prefix: str = "", grace_ns: u64 = EXIT_GRACE_NS }
+
+/// Collects output with bounded memory: the display tail, both ends for scripts and, once the
+/// display is cut, the whole of it in a file.
+struct Output {
+    dir: str,
+    clean: bool = false,
+    /// Bytes of a character split between two reads.
+    pending: std.bytes.Bytes,
+    head: std.bytes.Bytes,
+    last: std.bytes.Bytes,
+    tail: std.bytes.Bytes,
+    tail_at_line: bool = true,
+    raw: u64 = 0,
+    decoded: u64 = 0,
+    newlines: u64 = 0,
+    open: bool = false,
+    line: u64 = 0,
+    file: str = "",
+    error: str = "",
+    done: bool = false,
+}
+
+fn Output.new(dir: str, clean: bool) -> Output {
+    Output { dir: dir.clone(), clean, pending: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), last: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() }
+}
+
+fn continuation(b: u8) -> bool { (b & 0xc0) == 0x80 }
+
+/// Where an unfinished character at the end of `d` starts, or `d.len()`.
+fn complete(d: [u8]) -> u64 {
+    let back: u64 = 1
+    while back <= 3 && back <= d.len() {
+        let b = d[d.len() - back]
+        if !continuation(b) {
+            let need: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+            return if need > back { d.len() - back } else { d.len() }
+        }
+        back += 1
+    }
+    d.len()
+}
+
+/// Longest unfinished escape sequence worth waiting for.
+const ESCAPE: u64 = 256;
+
+/// Where an escape sequence that has not ended yet starts, or `d.len()`. Half of one would be printed as text.
+/// `d` itself starts between sequences.
+pub fn unescaped(d: [u8]) -> u64 {
+    let at: u64 = 0
+    loop {
+        let from = std.bytes.find_byte(d, at, d.len(), 0x1b)
+        if from >= d.len() { return d.len() }
+        let open = if d.len() - from > ESCAPE { d.len() } else { from }
+        if from + 1 == d.len() { return open }
+        let kind = d[from + 1]
+        at = from + 2
+        if kind == '[' {
+            while at < d.len() && (d[at] < 0x40 || d[at] > 0x7e) { at += 1 }
+            if at == d.len() { return open }
+            at += 1
+        } else if kind == ']' || kind == 'P' || kind == '_' || kind == '^' {
+            while at < d.len() && d[at] != 7 && !(d[at] == 0x1b && at + 1 < d.len() && d[at + 1] == '\\') { at += 1 }
+            if at == d.len() { return open }
+            at += if d[at] == 7 { 1 } else { 2 }
+        }
+    }
+}
+
+test "an escape sequence that has not ended is held back" {
+    let cases: Vec<(str, u64)> = [("a\x1b[31mb", 7), ("a\x1b[3", 1), ("a\x1b", 1), ("a\x1b]0;t", 1), ("a\x1b]0;t\x07", 7), ("a\x1b]0;t\x1b", 1), ("a\x1b]0;t\x1b\\b", 9), ("a\x1b[0mb\x1b[", 6), ("abc", 3)]
+    for (text, want) in cases { assert unescaped(text) == want }
+}
+
+/// Binary output must not reach the terminal or the session.
+pub fn sanitize(s: str) -> str {
+    let out = ""
+    for c in pi.ansi.strip(s).chars() {
+        if (c < 32 && c != 9 && c != 10) || (c >= 0xfff9 && c <= 0xfffb) { continue }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+fn drop_front(mut b: std.bytes.Bytes, keep: u64) {
+    let from = b.len() - keep
+    let d: [u8] = b.view_of()
+    while from < d.len() && continuation(d[from]) { from += 1 }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(d[from..])
+    b = rest
+}
+
+fn Output.decode(mut o: Output, data: [u8]) {
+    let text = std.text.from_utf8_lossy(data)
+    if o.clean { text = sanitize(text) }
+    if text.is_empty() { return }
+    o.decoded += text.len()
+    o.tail.push_str(text)
+    if o.tail.len() > ROLLING * 2 {
+        let from = o.tail.len() - ROLLING
+        let d: [u8] = o.tail.view_of()
+        while from < d.len() && continuation(d[from]) { from += 1 }
+        if from > 0 { o.tail_at_line = d[from - 1] == '\n' }
+        drop_front(mut o.tail, o.tail.len() - from)
+    }
+    let d: [u8] = text
+    let after: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let feed = std.bytes.find_byte(d, at, d.len(), '\n')
+        if feed >= d.len() { break }
+        o.newlines += 1
+        at = feed + 1
+        after = at
+    }
+    if after == 0 {
+        o.line += d.len()
+        o.open = true
+    } else {
+        o.line = d.len() - after
+        o.open = after < d.len()
+    }
+}
+
+/// Hands `each` what arrived since `had` bytes of output.
+fn Output.tell(o: Output, had: u64, each: |str| -> ()) {
+    if o.decoded == had { return }
+    let all = o.tail.to_str() ?? ""
+    let from = if all.len() > o.decoded - had { all.len() - (o.decoded - had) } else { 0 }
+    each(all[from..].clone())
+}
+
+/// What `chunks` read as when they are printed one after another, chunk by chunk.
+pub fn cleaned(chunks: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let held = ""
+    for i in 0..chunks.len() {
+        held.push(chunks[i])
+        let d: [u8] = held
+        let split = if i + 1 == chunks.len() { d.len() } else { unescaped(d) }
+        let text = sanitize(std.text.from_utf8_lossy(d[..split]))
+        held = std.text.from_utf8_lossy(d[split..])
+        if !text.is_empty() { out.push(text) }
+    }
+    out
+}
+
+fn Output.lines(o: Output) -> u64 { o.newlines + if o.open { 1 } else { 0 } }
+
+fn Output.cut_off(o: Output) -> bool { o.decoded > pi.truncate.MAX_BYTES || o.lines() > pi.truncate.MAX_LINES }
+
+/// Raw bytes count too: cleaned output can be short while what was printed is not.
+fn Output.wants_file(o: Output) -> bool { o.raw > pi.truncate.MAX_BYTES || o.cut_off() }
+
+/// A file that could not be written whole is removed, unless it was there already.
+fn append_file(path: str, data: [u8], how: std.sys.OpenHow) -> str needs { pi.Crew } {
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)? } catch { e => return node_error(e, "open", path) }
+    let wrong = try { std.sys.Fs.write_all(fd, data)?; "" } catch { e => node_error(e, "write", path) }
+    let late = try { std.sys.Fs.close(move fd)?; "" } catch { e => node_error(e, "close", path) }
+    if wrong.is_empty() { wrong = late }
+    if !wrong.is_empty() { let _ = try std.sys.Fs.remove(path) }
+    wrong
+}
+
+fn Output.add(mut o: Output, data: [u8]) needs { pi.Crew } {
+    if o.done || data.len() == 0 { return }
+    o.raw += data.len()
+    if o.head.len() < SCRIPT_BYTES { o.head.push_bytes(data[..std.num.min<u64>(data.len(), SCRIPT_BYTES - o.head.len())]) }
+    o.last.push_bytes(data)
+    if o.last.len() > SCRIPT_BYTES { drop_front(mut o.last, SCRIPT_BYTES / 2) }
+    o.pending.push_bytes(data)
+    let whole = std.bytes.Bytes.new()
+    let split = complete(o.pending.view_of())
+    if o.clean { split = std.num.min<u64>(split, unescaped(o.pending.view_of())) }
+    whole.push_bytes(o.pending.view_of()[..split])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(o.pending.view_of()[split..])
+    o.pending = rest
+    o.decode(whole.view_of())
+    if !o.file.is_empty() {
+        if o.error.is_empty() { o.error = append_file(o.file, data, std.sys.OpenHow.Append) }
+    } else if o.wants_file() {
+        o.spill()
+    }
+}
+
+/// Everything so far is still in `head`: the file starts long before it is full.
+fn Output.spill(mut o: Output) needs { pi.Crew } {
+    o.spill_to("${o.dir}/pi-bash-${pi.random_hex(8)}.log")
+}
+
+fn Output.spill_to(mut o: Output, path: str) needs { pi.Crew } {
+    o.file = path.clone()
+    o.error = append_file(path, o.head.view_of(), std.sys.OpenHow.CreateNew)
+}
+
+fn Output.finish(mut o: Output) needs { pi.Crew } {
+    let rest = o.pending.clone()
+    o.pending = std.bytes.Bytes.new()
+    o.decode(rest.view_of())
+    if o.file.is_empty() && o.wants_file() { o.spill() }
+    o.done = true
+}
+
+/// The tail without its partial first line, unless nothing else is there.
+fn Output.retained(o: Output) -> str {
+    let all = o.tail.to_str() ?? ""
+    if o.tail_at_line { return all }
+    let feed = all.find("\n") ?? all.len()
+    let clipped = if feed < all.len() { all[feed + 1..].clone() } else { all.clone() }
+    if clipped.trim().is_empty() { all } else { clipped }
+}
+
+/// What the model sees, with the notice that says what was left out, and the `details` of the result.
+fn Output.shown(o: Output, empty: str) -> (str, str) {
+    let kept = o.retained()
+    let cut = pi.truncate.tail(kept)
+    let text = kept[cut.start..cut.end].clone()
+    if !o.cut_off() { return (if text.is_empty() { empty.clone() } else { kept }, "") }
+    let by = if cut.by != pi.truncate.Limit.None { cut.by } else if o.decoded > pi.truncate.MAX_BYTES { pi.truncate.Limit.Bytes } else { pi.truncate.Limit.Lines }
+    let total = o.lines()
+    let start = total - cut.lines + 1
+    let full = if o.error.is_empty() { "Full output: ${o.file}" } else { "Could not save the full output: ${o.error}" }
+    let note = if cut.partial {
+        "Showing last ${pi.truncate.size(cut.end - cut.start)} of line $start (line is ${pi.truncate.size(o.line)}). $full"
+    } else if by == pi.truncate.Limit.Lines {
+        "Showing lines $start-$total of $total. $full"
+    } else {
+        "Showing lines $start-$total of $total (${pi.truncate.size(pi.truncate.MAX_BYTES)} limit). $full"
+    }
+    let body = if text.is_empty() { empty.clone() } else { text.clone() }
+    let c = cut
+    c.by = by
+    c.total_lines = total
+    c.total_bytes = o.decoded
+    let where = if o.error.is_empty() { "\"fullOutputPath\":${pi.tool.quoted(o.file)}" } else { "\"fullOutputError\":${pi.tool.quoted(o.error)}" }
+    ("$body\n\n[$note]", "{\"truncation\":${c.json(text)},$where}")
+}
+
+/// The output for scripts and whether part of it is missing.
+fn Output.whole(o: Output) -> (str, bool) {
+    if !o.error.is_empty() {
+        let kept = o.retained()
+        if kept.len() > SCRIPT_BYTES { kept = kept[kept.floor_char_boundary(kept.len() - SCRIPT_BYTES)..].clone() }
+        let omitted = o.decoded - kept.len()
+        if omitted == 0 { return (kept, false) }
+        return ("[... $omitted bytes omitted ...]\n\n$kept", true)
+    }
+    let d: [u8] = o.head.view_of()
+    if o.raw <= SCRIPT_BYTES {
+        let text = std.text.from_utf8_lossy(d)
+        return (if o.clean { sanitize(text) } else { text }, false)
+    }
+    let half = SCRIPT_BYTES / 2
+    let first = std.text.from_utf8_lossy(d[..complete(d[..half])])
+    let e: [u8] = o.last.view_of()
+    let at = e.len() - half
+    while at < e.len() && continuation(e[at]) { at += 1 }
+    let second = std.text.from_utf8_lossy(e[at..])
+    let text = "$first\n\n[... ${o.raw - SCRIPT_BYTES} bytes omitted ...]\n\n$second"
+    (if o.clean { sanitize(text) } else { text }, true)
+}
+
+/// The variables commands inherit, without those of an outer session. Read where the program's own environment is
+/// at hand, since a command may run on another task.
+pub fn inherited() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name.starts_with("PI_SESSION_") || name == "PI_PROVIDER" || name == "PI_MODEL" || name == "PI_REASONING_LEVEL" { continue }
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}
+
+fn var(env: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in env { if k == name { return v.clone() } }
+    ""
+}
+
+fn shell_of(path: str, search: str) -> str needs { pi.Crew } {
+    if !path.is_empty() { return path.clone() }
+    if std.sys.Fs.exists("/bin/bash") ?? false { return "/bin/bash" }
+    for dir in search.split(":") {
+        if std.sys.Fs.exists("$dir/bash") ?? false { return "$dir/bash" }
+    }
+    "/bin/sh"
+}
+
+/// Stops the group first on macOS, so a child's death cannot wake its shell into the next command.
+fn end_group(move child: std.sys.IoChild) needs { pi.Crew } {
+    let pid = std.sys.IoChild.pid(child)
+    if pid > 0 && std.os.target() is .MacOs { let _ = Posix.kill(0 - pid.to_i32(), 17) }
+    std.sys.IoChild.abort(move child)
+}
+
+/// The exit of a shell whose output is over. It mostly follows within a millisecond, and `wait_within` looks only
+/// every ten or so.
+pub fn ended_soon(mut child: std.sys.IoChild) -> Option<std.sys.Exit> needs { pi.Crew } {
+    for _ in 0..20 {
+        let got = child.try_wait() ?? .None
+        if got.is_some() { return got }
+        std.sys.Clock.sleep(std.time.nanos(250000))
+    }
+    child.wait_within(20000000) ?? .None
+}
+
+/// Closes the pipes and leaves alone what the exited shell started.
+fn release(move child: std.sys.IoChild) needs { pi.Crew } {
+    match move std.sys.IoChild.detach(move child) {
+        .Ok { value: _ } => {}
+        .Err { error } => {
+            let std.sys.IoDetachError { child: held, error: _ } = move error
+            std.sys.IoChild.abort(move held)
+        }
+    }
+}
+
+fn joined(text: str, status: str) -> str { if text.is_empty() { status.clone() } else { "$text\n\n$status" } }
+
+fn seconds(ms: u64) -> str { if ms % 1000 == 0 { "${ms / 1000}" } else { "${ms.to_f64() / 1000.0}" } }
+
+/// How often, at most, the screen hears about new output.
+const UPDATE_NS: u64 = 100000000;
+
+/// `bash_live` for a caller that only wants the end.
+pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource, with: Shell = Shell {}) -> pi.tool.Outcome needs { pi.Crew } {
+    bash_live(command, cwd, timeout_s, limit_ns, stop, with, { (_: str, _: str) -> () => () })
+}
+
+/// The tail as it stands, with the `details` that go with it.
+fn Output.partial(mut o: Output) -> (str, str) needs { pi.Crew } {
+    let kept = o.retained()
+    let cut = pi.truncate.tail(kept)
+    let text = kept[cut.start..cut.end].clone()
+    if !o.cut_off() { return (text, "") }
+    if o.file.is_empty() { o.spill() }
+    let c = cut
+    c.by = if cut.by != pi.truncate.Limit.None { cut.by } else if o.decoded > pi.truncate.MAX_BYTES { pi.truncate.Limit.Bytes } else { pi.truncate.Limit.Lines }
+    c.total_lines = o.lines()
+    c.total_bytes = o.decoded
+    let where = if o.error.is_empty() { "\"fullOutputPath\":${pi.tool.quoted(o.file)}" } else { "\"fullOutputError\":${pi.tool.quoted(o.error)}" }
+    (text, "{\"truncation\":${c.json(text)},$where}")
+}
+
+/// `timeout_s` of 0 means no timeout, as does `limit_ns`, a script's own deadline. The child leads its own
+/// process group, so a timeout or cancel also kills what it started.
+/// `update` gets the output so far while the command runs, at once with nothing and then as it grows.
+pub fn bash_live(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource, with: Shell, update: |str, str| -> ()) -> pi.tool.Outcome needs { pi.Crew } {
+    bash_streamed(command, cwd, timeout_s, limit_ns, stop, with, update, { (_: str) -> () => () })
+}
+
+/// As `bash_live`; `each` also gets every new piece of output, once.
+pub fn bash_streamed(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource, with: Shell, update: |str, str| -> (), each: |str| -> ()) -> pi.tool.Outcome needs { pi.Crew } {
+    let shell = shell_of(with.path, var(with.env, "PATH"))
+    if !(std.sys.Fs.exists(shell) ?? false) { return refused("Custom shell path not found: $shell") }
+    if !(std.sys.Fs.exists(cwd) ?? false) { return refused("Working directory does not exist: $cwd\nCannot execute bash commands.") }
+    let cmd = std.sys.command(shell)
+    cmd.args = ["-c", if with.prefix.is_empty() { command.clone() } else { "${with.prefix}\n$command" }]
+    cmd.cwd = cwd.clone()
+    if with.env.len() > 0 {
+        let entries: Vec<str> = []
+        for (name, value) in with.env { entries.push("$name=$value") }
+        cmd.env = .Some(entries)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stderr = std.sys.Stream.MergeStdout
+    options.own_group = true
+    // Before the spawn: the shell already runs when it returns.
+    let began = std.sys.Clock.now()
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return refused(why(e)) }
+    let dir = var(with.env, "TMPDIR")
+    if dir.is_empty() { dir = "/tmp" }
+    while dir.len() > 1 && dir.ends_with("/") { dir = dir[..dir.len() - 1].clone() }
+    let out = Output.new(dir, with.clean)
+    let chunk = std.bytes.Bytes.new()
+    let ms = if with.timeout_ms > 0 { with.timeout_ms } else { timeout_s * 1000 }
+    let by_script = limit_ns > 0 && (ms == 0 || limit_ns < ms * 1000000)
+    let window = if by_script { limit_ns } else { ms * 1000000 }
+    let exit: Option<std.sys.Exit> = .None
+    let exit_after: u64 = 0
+    let heard = began
+    let eof = false
+    let expired = false
+    let stopped = false
+    let told: u64 = 0
+    let fresh = false
+    update("", "")
+    loop {
+        if stop.is_cancelled() { stopped = true; break }
+        let now = std.sys.Clock.now()
+        if window > 0 && now - began >= window { expired = true; break }
+        if fresh && now - told >= UPDATE_NS {
+            let (text, details) = out.partial()
+            update(text, details)
+            told = now
+            fresh = false
+        }
+        if eof {
+            if exit.is_none() { exit = ended_soon(mut child) }
+            if exit.is_some() { break }
+            continue
+        }
+        let got = try { child.read_stdout_within(mut chunk, if exit.is_some() { 20000000 } else { 50000000 })? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 18446744073709551615,
+            _ => 0,
+        }
+        if got == 0 { eof = true } else if got != 18446744073709551615 {
+            let had = out.decoded
+            out.add(chunk.view_of())
+            out.tell(had, each)
+            chunk.truncate(0)
+            heard = std.sys.Clock.now()
+            fresh = true
+        }
+        if exit.is_none() {
+            exit = child.try_wait() ?? .None
+            if exit.is_some() { exit_after = std.sys.Clock.now() - began; heard = std.sys.Clock.now() }
+        } else if std.sys.Clock.now() - heard >= with.grace_ns {
+            break
+        }
+    }
+    if stopped || expired { end_group(move child) } else { release(move child) }
+    let had = out.decoded
+    out.finish()
+    out.tell(had, each)
+    if fresh {
+        let (text, details) = out.partial()
+        update(text, details)
+    }
+    if stopped || expired {
+        let status = "Command aborted"
+        if expired {
+            status = "Command timed out after ${seconds(if by_script { limit_ns / 1000000 } else { ms })} seconds"
+            if exit is .Some(e) {
+                let tenths = (exit_after + 50000000) / 100000000
+                status.push(". The shell exited with code ${code_of(e)} after ${tenths / 10}${if tenths % 10 == 0 { "" } else { ".${tenths % 10}" }} seconds, but background processes it started kept writing output until the timeout.")
+            }
+        }
+        let (text, details) = out.shown("")
+        return pi.tool.Outcome { text: joined(text, status), failed: true, details }
+    }
+    out.exited(if exit is .Some(e) { code_of(e) } else { 1 }, std.sys.Clock.now() - began)
+}
+
+/// The result of a command that ended with `code` after `took_ns`.
+fn Output.exited(out: Output, code: u64, took_ns: u64) -> pi.tool.Outcome {
+    let (text, details) = out.shown("(no output)")
+    if code != 0 { text = joined(text, "Command exited with code $code") }
+    let (whole, cut) = out.whole()
+    let extra = if !cut { "" } else if out.error.is_empty() { ",\"full_output_path\":${pi.tool.quoted(out.file)}" } else { ",\"full_output_error\":${pi.tool.quoted(out.error)}" }
+    let took = (took_ns + 50000000) / 100000000
+    let structured = "{\"output\":${pi.tool.quoted(whole)},\"truncated\":$cut$extra,\"exit_code\":$code,\"wall_time_seconds\":${took / 10}.${took % 10}}"
+    pi.tool.Outcome { text, failed: code != 0, structured, details }
+}
+
+/// The result of a command an extension's `BashOperations` ran: what it wrote, and either its exit code (`.None`
+/// without one) or the message it threw.
+pub fn reported(data: [u8], env: Vec<(str, str)>, exit: Option<u64>, thrown: str, took_ns: u64, clean: bool = false) -> pi.tool.Outcome needs { pi.Crew } {
+    let dir = var(env, "TMPDIR")
+    let out = Output.new(if dir.is_empty() { "/tmp" } else { dir }, clean)
+    out.add(data)
+    out.finish()
+    if !thrown.is_empty() {
+        let status = if thrown == "aborted" { "Command aborted" } else if thrown.starts_with("timeout:") { "Command timed out after ${thrown[8..]} seconds" } else { return refused(thrown) }
+        let (text, details) = out.shown("")
+        return pi.tool.Outcome { text: joined(text, status), failed: true, details }
+    }
+    let .Some(code) = exit else {
+        let (text, details) = out.shown("(no output)")
+        return pi.tool.Outcome { text: joined(text, "Command terminated without an exit code"), failed: true, details }
+    }
+    out.exited(code, took_ns)
+}
+
+/// A signal shows as 128 plus its number, as shells report it.
+fn code_of(e: std.sys.Exit) -> u64 {
+    match e {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 1,
+    }
+}

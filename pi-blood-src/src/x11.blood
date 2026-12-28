@@ -1,0 +1,303 @@
+namespace pi.x11
+
+// Reads the X11 clipboard over the display's socket, for a Linux machine with neither xclip, xsel nor
+// wl-clipboard. It only reads: writing goes through those programs or the terminal.
+
+/// `Unavailable`: there is no display to ask. `Failed`: the transfer broke off.
+pub enum Got { Unavailable, Empty, Data { bytes: Vec<u8>, latin1: bool }, Failed }
+
+const MAX_BYTES: u64 = 52428800;
+const ATOM: u64 = 4;
+const STRING: u64 = 31;
+
+struct Conn { inbox: std.bytes.Bytes, events: Vec<Vec<u8>> = [], deadline: u64, window: u64 = 0, clipboard: u64 = 0, property: u64 = 0, targets: u64 = 0, incr: u64 = 0 }
+
+pub struct Property { data: std.bytes.Bytes, items: u64 = 0, format: u8 = 0, type_atom: u64 = 0 }
+
+fn empty_property() -> Property { Property { data: std.bytes.Bytes.new() } }
+
+pub fn put16(mut b: std.bytes.Bytes, v: u64) { b.push_byte((v % 256).to_u8()); b.push_byte(((v >> 8) % 256).to_u8()) }
+
+pub fn put32(mut b: std.bytes.Bytes, v: u64) { put16(mut b, v % 65536); put16(mut b, (v >> 16) % 65536) }
+
+pub fn get16(d: [u8], at: u64) -> u64 { d[at].to_u64() + 256 * d[at + 1].to_u64() }
+
+pub fn get32(d: [u8], at: u64) -> u64 { get16(d, at) + 65536 * get16(d, at + 2) }
+
+pub fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+pub fn pad(mut b: std.bytes.Bytes) { while b.len() % 4 != 0 { b.push_byte(0) } }
+
+/// Reads once more into the inbox; false at the end, on an error and at the deadline. `fd` does not block.
+fn more(fd: std.os.Fd, mut c: Conn) -> bool needs { pi.Crew } {
+    while std.sys.Clock.now() < c.deadline {
+        let got: i64 = try { std.sys.Net.recv_upto(fd, mut c.inbox, 65536)?.to_i64() } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1,
+            _ => 0,
+        }
+        if got >= 0 { return got > 0 }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+fn taken(mut c: Conn, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let d: [u8] = c.inbox.view_of()
+    for i in 0..n { out.push(d[i]) }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(d[n..])
+    c.inbox = rest
+    out
+}
+
+/// The next reply, error or event.
+fn message(fd: std.os.Fd, mut c: Conn) -> Option<Vec<u8>> needs { pi.Crew } {
+    loop {
+        if c.inbox.len() >= 32 {
+            let d: [u8] = c.inbox.view_of()
+            let size = if d[0] == 1 || d[0] == 35 { 32 + 4 * get32(d, 4) } else { 32 }
+            if size > MAX_BYTES + 32 { return .None }
+            if c.inbox.len() >= size { return .Some(taken(mut c, size)) }
+        }
+        if !more(fd, mut c) { return .None }
+    }
+}
+
+fn reply(fd: std.os.Fd, mut c: Conn) -> Option<Vec<u8>> needs { pi.Crew } {
+    loop {
+        let m = message(fd, mut c) ?? return .None
+        if m[0] == 1 { return .Some(m.clone()) }
+        if m[0] == 0 { return .None }
+        c.events.push(m.clone())
+    }
+}
+
+fn event(fd: std.os.Fd, mut c: Conn, code: u8) -> Option<Vec<u8>> needs { pi.Crew } {
+    while c.events.len() > 0 {
+        let m = c.events.remove(0) ?? break
+        if (m[0] & 0x7f) == code { return .Some(m.clone()) }
+    }
+    loop {
+        let m = message(fd, mut c) ?? return .None
+        if (m[0] & 0x7f) == code { return .Some(m.clone()) }
+    }
+}
+
+fn send(fd: std.os.Fd, b: std.bytes.Bytes) -> bool needs { pi.Crew } {
+    try { std.sys.Net.send(fd, b.view_of())?; true } catch { _ => false }
+}
+
+fn request(opcode: u8, detail: u8, fields: Vec<u64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(opcode)
+    b.push_byte(detail)
+    put16(mut b, fields.len() + 1)
+    for f in fields { put32(mut b, f) }
+    b
+}
+
+fn atom(fd: std.os.Fd, mut c: Conn, name: str) -> u64 needs { pi.Crew } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(16)
+    b.push_byte(0)
+    put16(mut b, 2 + padded(name.len()) / 4)
+    put16(mut b, name.len())
+    put16(mut b, 0)
+    b.push_str(name)
+    pad(mut b)
+    if !send(fd, b) { return 0 }
+    let r = reply(fd, mut c) ?? return 0
+    get32(r.view_of(), 8)
+}
+
+fn read_property(fd: std.os.Fd, mut c: Conn, delete: bool) -> Option<Property> needs { pi.Crew } {
+    if !send(fd, request(20, if delete { 1 } else { 0 }, [c.window, c.property, 0, 0, MAX_BYTES / 4])) { return .None }
+    let r = reply(fd, mut c) ?? return .None
+    let d: [u8] = r.view_of()
+    let format = d[1]
+    let type_atom = get32(d, 8)
+    let items = get32(d, 16)
+    let length = items * (format.to_u64() / 8)
+    if get32(d, 12) != 0 || type_atom == 0 || !(format == 8 || format == 16 || format == 32) || length > MAX_BYTES || length > d.len() - 32 { return .None }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(d[32..32 + length])
+    .Some(Property { data, items, format, type_atom })
+}
+
+/// Adds a chunk of an incremental transfer; false when its metadata does not fit what came before.
+pub fn append_property(mut result: Property, chunk: Property) -> bool {
+    let format = chunk.format
+    if !(format == 8 || format == 16 || format == 32) || chunk.type_atom == 0 { return false }
+    if chunk.items * (format.to_u64() / 8) != chunk.data.len() { return false }
+    if result.type_atom != 0 && (result.type_atom != chunk.type_atom || result.format != format) { return false }
+    if chunk.data.len() > MAX_BYTES - result.data.len() { return false }
+    result.data.push_bytes(chunk.data.view_of())
+    result.type_atom = chunk.type_atom
+    result.format = format
+    result.items += chunk.items
+    true
+}
+
+/// The selection as `target`. A property without a type: nobody owns it, or not in that form.
+fn selection(fd: std.os.Fd, mut c: Conn, target: u64) -> Option<Property> needs { pi.Crew } {
+    let drop: Vec<u64> = [c.window, c.property]
+    if !send(fd, request(19, 0, drop.clone())) || !send(fd, request(24, 0, [c.window, c.clipboard, target, c.property, 0])) { return .None }
+    loop {
+        let e = event(fd, mut c, 31) ?? return .None
+        if get32(e.view_of(), 12) != c.clipboard || get32(e.view_of(), 16) != target { continue }
+        if get32(e.view_of(), 20) == 0 { return .Some(empty_property()) }
+        break
+    }
+    let first = read_property(fd, mut c, false) ?? return .None
+    if first.type_atom != c.incr { return .Some(first) }
+    if !send(fd, request(19, 0, drop)) { return .None }
+    let all = empty_property()
+    loop {
+        let e = event(fd, mut c, 28) ?? return .None
+        if get32(e.view_of(), 8) != c.property || e[16] != 0 { continue }
+        let chunk = read_property(fd, mut c, true) ?? return .None
+        let done = chunk.items == 0
+        if !append_property(mut all, chunk) { return .None }
+        if done { return .Some(all) }
+    }
+}
+
+/// The form to ask for; 0 when the owner has none that will do.
+fn preferred(fd: std.os.Fd, mut c: Conn, image: bool) -> Option<u64> needs { pi.Crew } {
+    let names: Vec<str> = if image { ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/tiff"] }
+        else { ["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING", "text/plain", "STRING"] }
+    let wanted: Vec<u64> = []
+    for n in names { let a = atom(fd, mut c, n); if a == 0 { return .None }; wanted.push(a) }
+    let targets = c.targets
+    let got = selection(fd, mut c, targets) ?? return .None
+    let valid = got.type_atom == ATOM && got.format == 32 && got.items * 4 == got.data.len()
+    if valid {
+        let d: [u8] = got.data.view_of()
+        for w in wanted { for i in 0..got.items { if get32(d, i * 4) == w { return .Some(w) } } }
+    }
+    // Some owners refuse TARGETS but still serve text directly.
+    if !image && got.type_atom == 0 {
+        let utf8 = atom(fd, mut c, "UTF8_STRING")
+        return if utf8 == 0 { .None } else { .Some(utf8) }
+    }
+    if valid || got.type_atom == 0 { .Some(0) } else { .None }
+}
+
+fn field(file: [u8], at: (u64, u64)) -> str { std.text.from_utf8_lossy(file[at.0..at.0 + at.1]) }
+
+/// The first `MIT-MAGIC-COOKIE-1` of an Xauthority file for display `number`.
+pub fn cookie(file: [u8], number: str) -> Vec<u8> {
+    let at: u64 = 2
+    loop {
+        let fields: Vec<(u64, u64)> = []
+        for _ in 0..4 {
+            if at + 2 > file.len() { return [] }
+            let n = 256 * file[at].to_u64() + file[at + 1].to_u64()
+            if at + 2 + n > file.len() { return [] }
+            fields.push((at + 2, n))
+            at += 2 + n
+        }
+        let shown = field(file, fields[1])
+        if (shown == number || shown.is_empty()) && field(file, fields[2]) == "MIT-MAGIC-COOKIE-1" {
+            let out: Vec<u8> = []
+            for i in fields[3].0..fields[3].0 + fields[3].1 { out.push(file[i]) }
+            return out
+        }
+        at += 2
+    }
+}
+
+/// The screen's root window and the first id this client may create, or `.None` when refused.
+fn hello(fd: std.os.Fd, mut c: Conn, auth: Vec<u8>) -> Option<(u64, u64)> needs { pi.Crew } {
+    let name = if auth.len() > 0 { "MIT-MAGIC-COOKIE-1" } else { "" }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('l')
+    b.push_byte(0)
+    put16(mut b, 11)
+    put16(mut b, 0)
+    put16(mut b, name.len())
+    put16(mut b, auth.len())
+    put16(mut b, 0)
+    b.push_str(name)
+    pad(mut b)
+    for x in auth { b.push_byte(x) }
+    pad(mut b)
+    if !send(fd, b) { return .None }
+    loop {
+        if c.inbox.len() >= 8 {
+            let size = 8 + 4 * get16(c.inbox.view_of(), 6)
+            if c.inbox.len() >= size {
+                let r = taken(mut c, size)
+                if r[0] != 1 || size < 44 { return .None }
+                let root_at = 40 + padded(get16(r.view_of(), 24)) + 8 * r[29].to_u64()
+                if root_at + 4 > size { return .None }
+                return .Some((get32(r.view_of(), root_at), get32(r.view_of(), 12)))
+            }
+        }
+        if !more(fd, mut c) { return .None }
+    }
+}
+
+fn dial(host: str, number: u64) -> Result<std.os.Fd, str> needs { pi.Crew } {
+    if host.is_empty() || host == "unix" {
+        let fd = try std.os.unix_connect("/tmp/.X11-unix/X$number")
+        return match fd { .Ok(f) => .Ok(move f), .Err(_) => .Err("no display") }
+    }
+    let port = (6000 + number).to_u16()
+    let address = if host == "localhost" || host == "127.0.0.1" { std.sys.SocketAddr.localhost(port) }
+        else { std.sys.SocketAddr.parse("$host:$port") ?? return .Err("no display") }
+    let fd = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+    match fd { .Ok(f) => .Ok(move f), .Err(_) => .Err("no display") }
+}
+
+fn transfer(fd: std.os.Fd, mut c: Conn, image: bool) -> Got needs { pi.Crew } {
+    let target = preferred(fd, mut c, image) ?? return .Failed
+    if target == 0 { return .Empty }
+    let got = selection(fd, mut c, target) ?? return .Failed
+    if got.type_atom == 0 || got.data.len() == 0 { return .Empty }
+    let bytes: Vec<u8> = []
+    for x in got.data.view_of() { bytes.push(x) }
+    .Data { bytes, latin1: got.type_atom == STRING }
+}
+
+/// X11's `STRING` is Latin-1.
+pub fn latin1(data: [u8]) -> str {
+    let out = ""
+    for b in data { std.text.push_char(mut out, std.text.Char(b.to_u32())) }
+    out
+}
+
+/// The clipboard of `display` ("host:number.screen"); one deadline covers the whole exchange.
+pub fn read(display: str, authority: str, image: bool, timeout_ms: u64 = 2000) -> Got needs { pi.Crew } {
+    let parts = display.split(":")
+    if parts.len() < 2 { return .Unavailable }
+    let number = parts[parts.len() - 1].split(".")[0].clone()
+    let n = std.num.parse_u64(number) ?? return .Unavailable
+    let dialed = dial(display[0..display.len() - parts[parts.len() - 1].len() - 1], n)
+    let fd = match move dialed { .Ok(f) => move f, .Err(_) => return .Unavailable }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return .Unavailable }
+    let auth = cookie((std.sys.Fs.read(authority) ?? []).view_of(), number)
+    let c = Conn { inbox: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + timeout_ms * 1000000 }
+    let (root, id) = hello(fd, mut c, auth) ?? return .Unavailable
+    c.window = id
+    // An invisible window of 1x1 that hears of changes to its properties, which incremental transfers need.
+    let window = std.bytes.Bytes.new()
+    window.push_byte(1)
+    window.push_byte(0)
+    put16(mut window, 9)
+    put32(mut window, id)
+    put32(mut window, root)
+    for v in [0u64, 0, 1, 1, 0, 1] { put16(mut window, v) }
+    put32(mut window, 0)
+    put32(mut window, 0x800)
+    put32(mut window, 0x400000)
+    if !send(fd, window) { return .Unavailable }
+    c.clipboard = atom(fd, mut c, "CLIPBOARD")
+    c.property = atom(fd, mut c, "PI_CLIPBOARD")
+    c.targets = atom(fd, mut c, "TARGETS")
+    c.incr = atom(fd, mut c, "INCR")
+    if c.clipboard == 0 || c.property == 0 || c.targets == 0 || c.incr == 0 { return .Unavailable }
+    transfer(fd, mut c, image)
+}

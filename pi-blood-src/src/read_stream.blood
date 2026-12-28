@@ -1,0 +1,212 @@
+/// The read tool takes a file in pieces and keeps only the lines it can show, so memory does not grow with the file.
+namespace pi.read_stream
+
+const CHUNK: u64 = 65536
+
+/// The lines of one read, fed piece by piece. Line numbers count from 0.
+struct Lines {
+    start: u64,
+    end: u64,
+    stored: Vec<str> = [],
+    stored_bytes: u64 = 0,
+    past_caps: bool = false,
+    line: u64 = 0,
+    selected: u64 = 0,
+    /// Size of the selected lines joined, as UTF-8 text.
+    bytes: u64 = 0,
+    first_bytes: u64 = 0,
+    last_empty: bool = true,
+    current: str = "",
+    current_bytes: u64 = 0,
+    has_text: bool = false,
+}
+
+fn finish(mut s: Lines) {
+    if !s.past_caps {
+        if s.selected == 0 { s.first_bytes = s.current_bytes }
+        // One line past the caps stays: `head` ignores a trailing empty line, so it needs the next one to decide.
+        s.past_caps = s.stored.len() > pi.truncate.MAX_LINES || s.stored_bytes > pi.truncate.MAX_BYTES
+        s.stored_bytes += s.current.len() + (if s.stored.len() > 0 { 1 } else { 0 })
+        s.stored.push(s.current.clone())
+    }
+    s.selected += 1
+    s.last_empty = !s.has_text
+    s.current = ""
+    s.current_bytes = 0
+    s.has_text = false
+}
+
+fn feed(mut s: Lines, text: str) {
+    let d: [u8] = text
+    let at: u64 = 0
+    let from: Option<u64> = .None
+    loop {
+        let wanted = s.line >= s.start && s.line < s.end
+        if wanted && from.is_none() { from = .Some(at) }
+        let stop = std.bytes.find_byte(d, at, d.len(), '\n')
+        if wanted && stop > at {
+            s.has_text = true
+            if !s.past_caps {
+                // A line over the byte cap is never shown: only its size is counted.
+                if s.current_bytes <= pi.truncate.MAX_BYTES { s.current.push(text[at..stop]) }
+                s.current_bytes += stop - at
+            }
+        }
+        if stop >= d.len() { break }
+        if wanted {
+            finish(mut s)
+            if s.line + 1 == s.end {
+                s.bytes += stop - (from ?? stop)
+                from = .None
+            }
+        }
+        s.line += 1
+        at = stop + 1
+    }
+    if from is .Some(f) { s.bytes += d.len() - f }
+}
+
+/// Where `d` can be cut so that no character is split: before a sequence that the next piece completes.
+fn whole(d: [u8]) -> u64 {
+    let n = d.len()
+    for back in 1..std.num.min<u64>(n, 3) + 1 {
+        let b = d[n - back]
+        if (b & 0xc0) == 0x80 { continue }
+        let need: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+        return if need > back { n - back } else { n }
+    }
+    n
+}
+
+/// The next piece, at most up to `left` bytes; empty at the end.
+fn next(fd: std.os.Fd, left: u64) -> Result<Vec<u8>, str> needs { std.os.Libc } {
+    let buf: Vec<u8> = std.Vec.filled<u8>(std.num.min<u64>(left, CHUNK), 0)
+    if buf.len() == 0 { return .Ok(buf) }
+    let got = try { std.os.Fd.read(fd, mut buf)? } catch { std.os.Errno { .. } => return .Err("EIO: i/o error, read") }
+    buf.truncate(got)
+    .Ok(buf)
+}
+
+/// `offset` is 1-based. `shown` names the file in the notes. `stopped` is asked before each piece is used.
+pub fn read(path: str, offset: u64, limit: Option<u64>, shown: str, shrink: bool, limits: pi.images.Limits, stopped: || -> bool) -> pi.tool.Outcome needs { pi.Crew } {
+    if stopped() { return pi.tool.bad("Operation aborted") }
+    if pi.tools.followed(path) is .Some(st) { if st.kind is .Dir { return pi.tool.bad("EISDIR: illegal operation on a directory, read") } }
+    let fd = try { std.sys.Fs.open_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read)? } catch { e => return pi.tool.bad(pi.tools.node_error(e, "access", path)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    // A regular file is read up to its size now, so a file that grows still ends; size 0 (as in /proc) reads to the end.
+    let size = try { std.os.Fd.lseek(fd, 0, 2)? } catch { std.os.Errno { .. } => 0 }
+    if size > 0 { let _ = try std.os.Fd.lseek(fd, 0, 0) }
+    let left = if size == 0 { std.u64.MAX } else { size }
+    let chunk = match next(fd, left) { .Ok(c) => c, .Err(why) => return pi.tool.bad(why) }
+    let mime = pi.images.sniff(chunk)
+    if !mime.is_empty() { return image(path, mime, if shown.is_empty() { path } else { shown }, shrink, limits) }
+
+    of_pieces(move chunk, left, { left => next(fd, left) }, offset, limit, if shown.is_empty() { path } else { shown }, stopped)
+}
+
+/// The read of a text given in pieces: `chunk` is the first, `more` gives the next of at most `left` bytes, and an
+/// empty one ends it.
+pub fn of_pieces(move chunk: Vec<u8>, left: u64, more: |u64| -> Result<Vec<u8>, str>, offset: u64, limit: Option<u64>, named: str, stopped: || -> bool) -> pi.tool.Outcome {
+    let start = if offset == 0 { 0 } else { offset - 1 }
+    let lines = Lines { start, end: if limit is .Some(n) { start + std.num.min<u64>(n, std.u64.MAX - start) } else { std.u64.MAX } }
+    let carry: Vec<u8> = []
+    let remaining = left
+    loop {
+        if stopped() { return pi.tool.bad("Operation aborted") }
+        if chunk.len() == 0 { break }
+        remaining -= std.num.min<u64>(chunk.len(), remaining)
+        for i in 0..chunk.len() { carry.push(chunk[i]) }
+        let d: [u8] = carry
+        let cut = whole(d)
+        feed(mut lines, std.text.from_utf8_lossy(d[0..cut]))
+        let rest: Vec<u8> = []
+        for i in cut..d.len() { rest.push(d[i]) }
+        carry = rest
+        chunk = match more(remaining) { .Ok(c) => c, .Err(why) => return pi.tool.bad(why) }
+    }
+    feed(mut lines, std.text.from_utf8_lossy(carry))
+    if lines.line >= lines.start && lines.line < lines.end { finish(mut lines) }
+    shown_text(lines, offset, limit, named)
+}
+
+/// A number as JavaScript prints it.
+fn number(x: f64) -> str {
+    if x >= 0.0 && x == x.floor() { "${x.to_u64()}" } else if x < 0.0 && x == x.floor() { "-${(0.0 - x).to_u64()}" } else { "$x" }
+}
+
+/// Whether `offset` or `limit` is not a count: upstream then slices the whole list of lines, as `ranged` does.
+pub fn odd(v: std.json.Value) -> bool {
+    for key in ["offset", "limit"] {
+        if v.get_view(key) is .Some(x) { if x.as_f64() is .Some(n) { if n != n.floor() || n < 0.0 { return true } } }
+    }
+    false
+}
+
+/// `lines.slice(start, start + limit)` with JavaScript's rules for fractional and negative bounds.
+pub fn ranged(text: str, offset: f64, limit: Option<f64>, named: str) -> pi.tool.Outcome {
+    let lines = text.split("\n")
+    let total = lines.len()
+    let all = total.to_f64()
+    let start = if offset == 0.0 { 0.0 } else if offset > 1.0 { offset - 1.0 } else { 0.0 }
+    if start >= all { return pi.tool.bad("Offset ${number(offset)} is beyond end of file ($total lines total)") }
+    let end = if limit is .Some(n) { if start + n < all { start + n } else { all } } else { all }
+    let from = start.to_u64()
+    let to = if end >= 0.0 { end.to_u64() } else if end <= 0.0 - all { 0 } else { total - (0.0 - end).to_u64() }
+    let kept = if to > from { std.text.join(lines[from..to].to_vec(), "\n") } else { "" }
+    let cut = pi.truncate.head(kept)
+    let out = kept[0..cut.end].clone()
+    let first = number(start + 1.0)
+    if cut.first_too_long {
+        return pi.tool.Outcome { text: "[Line $first is ${pi.truncate.size(lines[from].len())}, exceeds ${pi.truncate.size(pi.truncate.MAX_BYTES)} limit. Use bash: sed -n '${first}p' $named | head -c ${pi.truncate.MAX_BYTES}]", details: "{\"truncation\":${cut.json("")}}" }
+    }
+    if cut.truncated() {
+        let last = start + cut.lines.to_f64()
+        let why = if cut.by == pi.truncate.Limit.Lines { "" } else { " (${pi.truncate.size(pi.truncate.MAX_BYTES)} limit)" }
+        let details = "{\"truncation\":${cut.json(out)}}"
+        out.push("\n\n[Showing lines $first-${number(last)} of $total$why. Use offset=${number(last + 1.0)} to continue.]")
+        return pi.tool.Outcome { text: out, details }
+    }
+    if limit is .Some(_) { if end < all { out.push("\n\n[${number(all - end)} more lines in file. Use offset=${number(end + 1.0)} to continue.]") } }
+    pi.tool.Outcome { text: out }
+}
+
+fn shown_text(s: Lines, offset: u64, limit: Option<u64>, named: str) -> pi.tool.Outcome {
+    let total = s.line + 1
+    if s.start >= total { return pi.tool.bad("Offset $offset is beyond end of file ($total lines total)") }
+    let kept = std.text.join(s.stored, "\n")
+    let cut = pi.truncate.head(kept)
+    cut.total_lines = if s.bytes == 0 { 0 } else { s.selected - (if s.last_empty { 1 } else { 0 }) }
+    cut.total_bytes = s.bytes
+    let first = s.start + 1
+    if cut.first_too_long {
+        let out = "[Line $first is ${pi.truncate.size(s.first_bytes)}, exceeds ${pi.truncate.size(pi.truncate.MAX_BYTES)} limit. Use bash: sed -n '${first}p' $named | head -c ${pi.truncate.MAX_BYTES}]"
+        return pi.tool.Outcome { text: out, details: "{\"truncation\":${cut.json("")}}" }
+    }
+    let out = kept[0..cut.end].clone()
+    if cut.truncated() {
+        let last = first + cut.lines - 1
+        let why = if cut.by == pi.truncate.Limit.Lines { "" } else { " (${pi.truncate.size(pi.truncate.MAX_BYTES)} limit)" }
+        let details = "{\"truncation\":${cut.json(out)}}"
+        out.push("\n\n[Showing lines $first-$last of $total$why. Use offset=${last + 1} to continue.]")
+        return pi.tool.Outcome { text: out, details }
+    }
+    if limit is .Some(n) { if n < total - s.start { out.push("\n\n[${total - s.start - n} more lines in file. Use offset=${s.start + n + 1} to continue.]") } }
+    pi.tool.Outcome { text: out }
+}
+
+fn image(path: str, mime: str, named: str, shrink: bool, limits: pi.images.Limits) -> pi.tool.Outcome needs { pi.Crew } {
+    let raw = try { std.sys.Fs.read(path)? } catch { e => return pi.tool.bad(pi.tools.node_error(e, "access", path)) }
+    picture(move raw, mime, named, shrink, limits)
+}
+
+pub fn picture(move raw: Vec<u8>, mime: str, named: str, shrink: bool, limits: pi.images.Limits) -> pi.tool.Outcome needs { pi.Crew } {
+    match pi.images.process(raw, mime, shrink, limits) {
+        .Ok(p) => {
+            let o = pi.tool.ok("Read image file $named [${p.mime}]")
+            for h in p.hints { o.text.push("\n"); o.text.push(h) }
+            o.images.push(pi.tool.Image { mime: p.mime.clone(), data: p.data.clone() })
+            o
+        }
+        .Err(why) => pi.tool.ok("Read image file $named [$mime]\n$why"),
+    }
+}

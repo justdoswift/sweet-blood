@@ -1,0 +1,88 @@
+/// Upstream's `utils/estimate.ts` and `clampMaxTokensToContext`: how big the next request is, and the
+/// output limit that still fits behind it.
+namespace pi.estimate
+
+pub struct Estimate { tokens: u64, usage_tokens: u64 = 0, trailing: u64 = 0, last_usage: Option<u64> = Option.None }
+
+const IMAGE: u64 = 4800;
+const MARGIN: u64 = 4096;
+const ROOMY: u64 = 32768;
+
+/// UTF-16 units, as JavaScript counts a string.
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128 || b >= 192 { n += if b >= 240 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// Three and a half characters to a token, rounded up.
+fn tokens(chars: u64) -> u64 { (chars * 2 + 6) / 7 }
+
+pub fn text(s: str) -> u64 { tokens(units(s)) }
+
+pub fn message(m: pi.message.Message) -> u64 {
+    match m {
+        .System { change, .. } => {
+            let n = units(change.render())
+            for d in change.added { n += units(pi.transcript.declaration(d)) }
+            tokens(n)
+        }
+        .User { text, images, .. } => tokens(units(text) + images.len() * IMAGE),
+        .Result { text, images, .. } => tokens(units(text) + images.len() * IMAGE),
+        .Assistant { reply } => {
+            let n: u64 = 0
+            for b in reply.blocks {
+                n += match b { .Text { text } => units(text), .Thinking { text, .. } => units(text), .Call { name, args, .. } => units(name) + units(args) }
+            }
+            tokens(n)
+        }
+    }
+}
+
+fn stamped(m: pi.message.Message) -> u64 {
+    match m {
+        .User { at_ms, .. } => at_ms,
+        .Result { at_ms, .. } => at_ms,
+        .System { at_ms, .. } => at_ms,
+        .Assistant { reply } => reply.at_ms,
+    }
+}
+
+/// What the provider last counted plus the messages after it. A reply older than a message before it (a
+/// compaction summary) counted another prompt, so its usage is not used.
+pub fn context(system: str, tools: Vec<pi.tool.Def>, messages: Vec<pi.message.Message>) -> Estimate {
+    let newest: u64 = 0
+    let found: Option<u64> = .None
+    let used: u64 = 0
+    for i in 0..messages.len() {
+        if messages[i] is .Assistant { reply } {
+            let failed = reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted
+            if reply.at_ms >= newest && !failed && reply.usage.total() > 0 { found = .Some(i); used = reply.usage.total() }
+        }
+        newest = std.num.max<u64>(newest, stamped(messages[i]))
+    }
+    let after: u64 = 0
+    let from = if found is .Some(i) { i + 1 } else {
+        after = text(system)
+        if tools.any({ d => d.reach == pi.tool.Reach.Direct }) { after += text(pi.tool.declare(tools)) }
+        0
+    }
+    for i in from..messages.len() { after += message(messages[i]) }
+    Estimate { tokens: used + after, usage_tokens: used, trailing: after, last_usage: found }
+}
+
+/// `wanted` output tokens, less when the context is nearly full. OpenRouter counts up to 12% more input than
+/// the provider, so a 15% margin is kept while it leaves a useful reply.
+pub fn output_limit(m: pi.model.Model, input: u64, wanted: u64) -> u64 {
+    if m.context == 0 { return std.num.max<u64>(1, wanted) }
+    let margin = std.num.max<u64>(MARGIN, (input * 15 + 99) / 100)
+    let room = if m.context > input + margin { m.context - input - margin } else { 0 }
+    if room < ROOMY {
+        let fixed = if m.context > input + MARGIN { m.context - input - MARGIN } else { 0 }
+        room = std.num.min<u64>(ROOMY, fixed)
+    }
+    std.num.min<u64>(wanted, std.num.max<u64>(1, room))
+}

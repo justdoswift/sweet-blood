@@ -1,0 +1,323 @@
+namespace pi.term_image
+
+// pi-tui's terminal-image.ts: what the terminal can show, and the Kitty and iTerm2 image sequences.
+
+/// `images` is "kitty", "iterm2" or "" for none.
+pub struct Caps { images: str = "", true_color: bool = false, hyperlinks: bool = false }
+
+/// What settings and `PI_*` variables force.
+pub struct Overrides { images: Option<str> = Option.None, true_color: Option<bool> = Option.None, hyperlinks: Option<bool> = Option.None }
+
+fn caps(images: str, true_color: bool, hyperlinks: bool) -> Caps { Caps { images: images.clone(), true_color, hyperlinks } }
+
+fn value(env: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in env { if k == name { return v.clone() } }
+    ""
+}
+
+/// The variables `detect` reads.
+pub const VARIABLES: str = "TERM TERM_PROGRAM ORCA_IMAGE_PROTOCOL TERMINAL_EMULATOR COLORTERM TMUX KITTY_WINDOW_ID GHOSTTY_RESOURCES_DIR WEZTERM_PANE ITERM_SESSION_ID WT_SESSION ALACRITTY_WINDOW_ID WARP_SESSION_ID WARP_TERMINAL_SESSION_UUID PI_HYPERLINKS PI_IMAGE_PROTOCOL PI_TRUE_COLOR";
+
+fn has(env: Vec<(str, str)>, name: str) -> bool { !value(env, name).is_empty() }
+
+fn from_env(env: Vec<(str, str)>, tmux_links: () -> bool) -> Caps {
+    let program = std.text.lower(value(env, "TERM_PROGRAM"))
+    let emulator = std.text.lower(value(env, "TERMINAL_EMULATOR"))
+    let term = std.text.lower(value(env, "TERM"))
+    let color = std.text.lower(value(env, "COLORTERM"))
+    let hint = color == "truecolor" || color == "24bit" || term.ends_with("-direct")
+    // Image protocols are unreliable under tmux, and links work only when tmux forwards them.
+    if has(env, "TMUX") || term.starts_with("tmux") { return caps("", hint, tmux_links()) }
+    if term.starts_with("screen") { return caps("", term.ends_with("-direct"), false) }
+    // Before the outer terminals, whose variables leak into these.
+    if program == "herdr" { return caps("kitty", hint, true) }
+    if program == "rex" { return caps("kitty", true, true) }
+    if program == "orca" && value(env, "ORCA_IMAGE_PROTOCOL") == "kitty" { return caps("kitty", true, true) }
+    if has(env, "KITTY_WINDOW_ID") || program == "kitty" { return caps("kitty", true, true) }
+    if program == "ghostty" || term.contains("ghostty") || has(env, "GHOSTTY_RESOURCES_DIR") { return caps("kitty", true, true) }
+    if has(env, "WEZTERM_PANE") || program == "wezterm" { return caps("kitty", true, true) }
+    if program == "warpterminal" || has(env, "WARP_SESSION_ID") || has(env, "WARP_TERMINAL_SESSION_UUID") { return caps("kitty", true, true) }
+    if has(env, "ITERM_SESSION_ID") || program == "iterm.app" { return caps("iterm2", true, true) }
+    if has(env, "WT_SESSION") { return caps("", true, true) }
+    if program == "alacritty" || term.starts_with("alacritty") || has(env, "ALACRITTY_WINDOW_ID") || program == "vscode" || program == "zed" { return caps("", true, true) }
+    if emulator == "jetbrains-jediterm" { return caps("", true, false) }
+    // An unknown terminal may swallow a link and its URL with it.
+    caps("", hint, false)
+}
+
+fn flag(v: str) -> Option<bool> { if v == "1" { .Some(true) } else if v == "0" { .Some(false) } else { .None } }
+
+/// The capabilities of the terminal that `env` describes. `tmux_links` is asked only under tmux.
+pub fn detect(env: Vec<(str, str)>, tmux_links: () -> bool) -> Caps {
+    let links = flag(value(env, "PI_HYPERLINKS"))
+    let c = from_env(env) { => links ?? tmux_links() }
+    let images = std.text.lower(value(env, "PI_IMAGE_PROTOCOL"))
+    if images == "kitty" || images == "iterm2" { c.images = images.clone() } else if images == "none" || images == "0" { c.images = "" }
+    c.true_color = flag(value(env, "PI_TRUE_COLOR")) ?? c.true_color
+    c.hyperlinks = links ?? c.hyperlinks
+    c
+}
+
+pub fn override_with(c: Caps, o: Overrides) -> Caps {
+    caps(o.images.clone() ?? c.images.clone(), o.true_color ?? c.true_color, o.hyperlinks ?? c.hyperlinks)
+}
+
+/// The capabilities of the terminal the program runs in.
+pub fn current() -> Caps needs { pi.World, std.tasks.Tasks } {
+    let env: Vec<(str, str)> = []
+    for name in VARIABLES.split(" ") { env.push((name.clone(), std.sys.Env.var(name) ?? "")) }
+    let forwarded = false
+    // tmux drops OSC 8 unless the attached client lists the feature.
+    if !(std.sys.Env.var("TMUX") ?? "").is_empty() || (std.sys.Env.var("TERM") ?? "").starts_with("tmux") {
+        let cmd = std.sys.command("tmux")
+        cmd.args = ["display-message", "-p", "#{client_termfeatures}"]
+        cmd.timeout_ns = 250000000
+        if (try std.sys.run_bytes(cmd, 10000)) is .Ok(out) {
+            for f in std.text.from_utf8_lossy(out.stdout).split(",") { if f.trim() == "hyperlinks" { forwarded = true } }
+        }
+    }
+    detect(env) { => forwarded }
+}
+
+const KITTY: str = "\x1b_G";
+const ITERM2: str = "\x1b]1337;File=";
+
+pub fn is_image_line(line: str) -> bool { line.contains(KITTY) || line.contains(ITERM2) }
+
+pub fn hyperlink(text: str, url: str) -> str {
+    if url.len() > 8192 { return text.clone() }
+    "\x1b]8;;$url\x1b\\$text\x1b]8;;\x1b\\"
+}
+
+/// An image id in [1, 2^31 - 1]: some terminals read larger ones as 0.
+pub fn image_id(random: u64) -> u64 { random % 2147483647 + 1 }
+
+/// `columns`, `rows` and `id` of 0 are left to the terminal.
+pub fn encode_kitty(data: str, columns: u64, rows: u64, id: u64, move_cursor: bool) -> str {
+    let params = "a=T,f=100,q=2"
+    if !move_cursor { params.push(",C=1") }
+    if columns > 0 { params.push(",c=$columns") }
+    if rows > 0 { params.push(",r=$rows") }
+    if id > 0 { params.push(",i=$id") }
+    let size: u64 = 4096
+    if data.len() <= size { return "\x1b_G$params;$data\x1b\\" }
+    let out = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(at + size, data.len())
+        let last = at + size >= data.len()
+        if at == 0 { out.push("\x1b_G$params,m=1;") } else { out.push(if last { "\x1b_Gm=0;" } else { "\x1b_Gm=1;" }) }
+        out.push(data[at..end])
+        out.push("\x1b\\")
+        at += size
+    }
+    out
+}
+
+/// The image and its data are freed.
+pub fn delete_kitty(id: u64) -> str { "\x1b_Ga=d,d=I,i=$id,q=2\x1b\\" }
+pub fn delete_all_kitty() -> str { "\x1b_Ga=d,d=A,q=2\x1b\\" }
+/// Placements go, uploaded data stays.
+pub fn delete_all_placements() -> str { "\x1b_Ga=d,d=a,q=2\x1b\\" }
+
+/// The rows an image line says it covers.
+pub fn placement_rows(line: str) -> Option<u64> {
+    let at = line.find(KITTY) ?? return .None
+    let end = line.find_from(";", at) ?? return .None
+    for control in line[at + 3..end].clone().split(",") {
+        if control.starts_with("r=") {
+            let n = std.num.parse_u64(control[2..].clone()) ?? 0
+            if n > 0 { return .Some(n) }
+        }
+    }
+    .None
+}
+
+fn decoded_size(data: str) -> u64 {
+    let n = data.len()
+    while n > 0 && data.byte(n - 1) == '=' { n -= 1 }
+    n * 3 / 4
+}
+
+pub fn encode_iterm2(data: str, width: str, height: str, name: str, keep_ratio: bool) -> str {
+    let params = "inline=1;size=${decoded_size(data)}"
+    if !width.is_empty() { params.push(";width=$width") }
+    if !height.is_empty() { params.push(";height=$height") }
+    if !name.is_empty() { params.push(";name=${std.enc.base64_str(name, std.enc.Base64.Standard)}") }
+    if !keep_ratio { params.push(";preserveAspectRatio=0") }
+    "$ITERM2$params:$data\x07"
+}
+
+/// The pixel size of a terminal cell.
+pub struct Cell { width: u64 = 9, height: u64 = 18 }
+
+/// The count of cells that stretches the image less: `upper` or one fewer.
+fn less_distorted(upper: u64, ideal: f64) -> u64 {
+    if upper <= 1 { return upper }
+    let lower = upper - 1
+    let up = std.f64.max(upper.to_f64() / ideal, ideal / upper.to_f64())
+    let down = std.f64.max(lower.to_f64() / ideal, ideal / lower.to_f64())
+    if down < up { lower } else { upper }
+}
+
+fn cells(v: f64) -> u64 { std.num.max<u64>(1, std.f64.ceil(v).to_u64()) }
+
+/// Columns and rows for an image. `max_rows` of 0 is no limit; `exact` favors proportions over coverage.
+pub fn cell_size(width: u64, height: u64, max_columns: u64, max_rows: u64, cell: Cell, exact: bool) -> (u64, u64) {
+    let most = std.num.max<u64>(1, max_columns)
+    let w = std.num.max<u64>(1, width).to_f64()
+    let h = std.num.max<u64>(1, height).to_f64()
+    let cw = cell.width.to_f64()
+    let ch = cell.height.to_f64()
+    let by_width = most.to_f64() * cw / w
+    let by_height = if max_rows == 0 { by_width } else { max_rows.to_f64() * ch / h }
+    let scale = std.f64.min(by_width, by_height)
+    let columns = std.num.min<u64>(most, cells(w * scale / cw))
+    let rows = cells(h * scale / ch)
+    if max_rows > 0 { rows = std.num.min<u64>(max_rows, rows) }
+    if !exact { return (columns, rows) }
+    if by_width <= by_height { rows = less_distorted(rows, columns.to_f64() * cw * h / (w * ch)) }
+    else { columns = less_distorted(columns, rows.to_f64() * ch * w / (h * cw)) }
+    (columns, rows)
+}
+
+pub struct Render { max_columns: u64 = 80, max_rows: u64 = 0, id: u64 = 0, move_cursor: bool = true, cell: Cell = Cell {} }
+
+pub struct Placed { sequence: str, columns: u64, rows: u64 }
+
+pub fn render(data: str, width: u64, height: u64, options: Render, c: Caps) -> Option<Placed> {
+    if c.images.is_empty() { return .None }
+    let (columns, rows) = cell_size(width, height, options.max_columns, options.max_rows, options.cell, c.images == "kitty")
+    let sequence = if c.images == "kitty" { encode_kitty(data, columns, rows, options.id, options.move_cursor) }
+        else { encode_iterm2(data, "$columns", "auto", "", true) }
+    .Some(Placed { sequence, columns, rows })
+}
+
+/// What is shown where an image cannot be: its file, type and size.
+pub fn fallback(mime: str, size: Option<(u64, u64)>, filename: str, links: bool, home: str) -> str {
+    let parts = ""
+    if !filename.is_empty() {
+        let shown = if !home.is_empty() && (filename == home || filename.starts_with("$home/")) { "~${filename[home.len()..]}" } else { filename.clone() }
+        if links && filename.starts_with("/") { parts.push(hyperlink(shown, "file://$filename")) } else { parts.push(shown) }
+        parts.push(" ")
+    }
+    parts.push("[$mime]")
+    if size is .Some((w, h)) { parts.push(" ${w}x$h") }
+    "[Image: $parts]"
+}
+
+pub fn dimensions(data: str) -> Option<(u64, u64)> {
+    let bytes = std.enc.base64_decode_vec(data, std.enc.Base64.Standard) ?? return .None
+    pi.images.dimensions(bytes)
+}
+
+pub struct View { max_columns: u64 = 60, max_rows: u64 = 0, id: u64 = 0, filename: str = "", home: str = "", cell: Cell = Cell {} }
+
+/// The screen lines of an image at `cols` columns: the sequence and the empty rows it covers, or one line
+/// of text. `to_png` is asked only when the terminal takes nothing else.
+pub fn lines(data: str, mime: str, size: Option<(u64, u64)>, view: View, c: Caps, cols: u64, to_png: (str) -> Option<str>) -> Vec<str> {
+    let known = size.clone()
+    if known is .None { known = dimensions(data) }
+    let (width, height) = known ?? (800, 600)
+    let most = std.num.max<u64>(1, std.num.min<u64>(if cols > 2 { cols - 2 } else { 1 }, view.max_columns))
+    let cell = view.cell
+    let max_rows = if view.max_rows > 0 { view.max_rows } else { std.num.max<u64>(1, (most * cell.width + cell.height - 1) / cell.height) }
+    let shown = data.clone()
+    let ready = !c.images.is_empty()
+    if c.images == "kitty" && mime != "image/png" {
+        if to_png(data) is .Some(png) {
+            shown = png.clone()
+            // Conversion may rotate the picture, so the PNG's own size wins.
+            if dimensions(shown) is .Some((w, h)) { width = w; height = h }
+        } else { ready = false }
+    }
+    let out: Vec<str> = []
+    if ready && render(shown, width, height, Render { max_columns: most, max_rows, id: view.id, move_cursor: false, cell }, c) is .Some(p) {
+        if c.images == "kitty" {
+            out.push(p.sequence.clone())
+            for _ in 1..p.rows { out.push("") }
+        } else {
+            // iTerm2 moves the cursor itself: draw from the last of the reserved rows.
+            for _ in 1..p.rows { out.push("") }
+            out.push(if p.rows > 1 { "\x1b[${p.rows - 1}A${p.sequence}" } else { p.sequence.clone() })
+        }
+        return out
+    }
+    out.push(pi.ansi.truncate(fallback(mime, known, view.filename, c.hyperlinks, view.home), cols, "...", false))
+    out
+}
+
+// ---- cropping ----
+
+// A view that scrolls places only the visible rows of an image the terminal already has.
+
+/// What cropping needs to know of a transmitted image.
+pub struct Sent { id: u64, columns: u64, rows: u64, width: u64, height: u64 }
+
+/// The span of the first Kitty control list of `line`.
+fn controls(line: str) -> Option<(u64, u64)> {
+    let at = line.find(KITTY) ?? return .None
+    let end = line.find_from(";", at) ?? return .None
+    .Some((at + KITTY.len(), end))
+}
+
+fn control(list: str, key: str) -> u64 {
+    for one in list.split(",") { if one.starts_with("$key=") { return std.num.parse_u64(one[2..].clone()) ?? 0 } }
+    0
+}
+
+/// The image a line transmits, whose pixels are `width` by `height`.
+pub fn sent(line: str, width: u64, height: u64) -> Option<Sent> {
+    let (from, to) = controls(line) ?? return .None
+    let list = line[from..to].clone()
+    let s = Sent { id: control(list, "i"), columns: control(list, "c"), rows: control(list, "r"), width, height }
+    if s.id == 0 || s.columns == 0 || s.rows == 0 { return .None }
+    .Some(s)
+}
+
+/// `line` limited to `visible` rows after the first `hidden` ones.
+pub fn crop(line: str, image: Sent, hidden: u64, visible: u64) -> str {
+    let (from, to) = controls(line) ?? return line.clone()
+    if hidden >= image.rows || visible == 0 { return line.clone() }
+    let rows = std.num.min<u64>(visible, image.rows - hidden)
+    if hidden == 0 && rows == image.rows { return line.clone() }
+    let top = image.height * hidden / image.rows
+    let bottom = (image.height * (hidden + rows) + image.rows - 1) / image.rows
+    let height = std.num.max<u64>(1, std.num.min<u64>(image.height, bottom) - top)
+    let kept: Vec<str> = []
+    let list = line[from..to].clone()
+    for one in list.split(",") { if !(one.starts_with("y=") || one.starts_with("h=") || one.starts_with("r=")) { kept.push(one.clone()) } }
+    kept.push("y=$top")
+    kept.push("h=$height")
+    kept.push("r=$rows")
+    "${line[0..from]}${std.text.join(kept, ",")}${line[to..]}"
+}
+
+/// A command that places the already transmitted image again, and `line` with it instead of the data.
+pub struct Placement { sequence: str, replacement: str, rows: u64, transmission_bytes: u64, decoded_bytes: u64 }
+
+pub fn placement(line: str, image: Sent) -> Option<Placement> {
+    let (from, to) = controls(line) ?? return .None
+    let start = from - KITTY.len()
+    let at = start
+    let list = line[from..to].clone()
+    let chunk = list.clone()
+    let end: u64 = 0
+    loop {
+        end = (line.find_from("\x1b\\", at + KITTY.len()) ?? return .None) + 2
+        if !chunk.split(",").contains("m=1") { break }
+        at = end
+        if !line[at..].starts_with(KITTY) { return .None }
+        let stop = line.find_from(";", at + KITTY.len()) ?? return .None
+        chunk = line[at + KITTY.len()..stop].clone()
+    }
+    let keys = "i p x y w h X Y c r C U z P Q H V".split(" ")
+    let kept: Vec<str> = []
+    for one in list.split(",") { let parts = one.split("="); if keys.contains(parts[0]) { kept.push(one.clone()) } }
+    let sequence = "${KITTY}a=p,q=2,${std.text.join(kept, ",")}\x1b\\"
+    let rows = control(list, "r")
+    .Some(Placement {
+        replacement: "${line[0..start]}$sequence${line[end..]}", sequence,
+        rows: if rows > 0 { rows } else { image.rows }, transmission_bytes: end - start, decoded_bytes: image.width * image.height * 4,
+    })
+}

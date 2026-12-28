@@ -1,0 +1,172 @@
+namespace pi.pkg
+
+// What a package source names: `npm:<spec>`, a git URL, or a local path. As upstream's utils/git.ts and
+// package-manager.ts (MIT).
+
+pub enum Kind { Npm, Git, Local }
+
+/// Npm: `spec`, `name`, `version` (what follows `@`). Git: `repo` (clone URL), `host`, `path`, `git_ref`.
+/// Local: `path`.
+pub struct Source {
+    kind: Kind = Kind.Local,
+    spec: str = "",
+    name: str = "",
+    version: str = "",
+    repo: str = "",
+    host: str = "",
+    path: str = "",
+    git_ref: str = "",
+}
+
+/// Exact npm versions and git refs stay where the user put them.
+pub fn Source.pinned(s: Source) -> bool {
+    match s.kind {
+        .Npm => pi.semver.parse(s.version).is_some(),
+        .Git => !s.git_ref.is_empty(),
+        .Local => false,
+    }
+}
+
+/// The package without its version or ref, so the SSH and HTTPS forms of one repository are one package.
+/// Local paths are compared by the caller, which knows what they are relative to.
+pub fn Source.key(s: Source) -> str {
+    match s.kind {
+        .Npm => "npm:${s.name}",
+        .Git => "git:${s.host}/${s.path}",
+        .Local => "local:${s.path}",
+    }
+}
+
+pub fn parse_source(source: str) -> Source {
+    if source.starts_with("npm:") {
+        let spec = source[4..].trim()
+        let at = pi.pkg.pos(if spec.len() > 1 { spec[1..].clone() } else { "" }, "@")
+        let name = spec.clone()
+        let version = ""
+        if at is .Some(n) && n + 2 < spec.len() { name = spec[0..n + 1].clone(); version = spec[n + 2..].clone() }
+        return Source { kind: Kind.Npm, spec: spec.clone(), name, version }
+    }
+    if !local_path(source) { if parse_git(source) is .Some(g) { return g.clone() } }
+    Source { kind: Kind.Local, path: source.clone() }
+}
+
+fn local_path(value: str) -> bool {
+    let t = value.trim()
+    for prefix in ["npm:", "git:", "github:", "http:", "https:", "ssh:"] { if t.starts_with(prefix) { return false } }
+    true
+}
+
+pub fn pos(s: str, needle: str) -> Option<u64> { .Some(s.find(needle) ?? return .None) }
+
+fn last_pos(s: str, needle: str) -> Option<u64> { .Some(s.rfind(needle) ?? return .None) }
+
+fn scp_parts(url: str) -> Option<(str, str)> {
+    if !url.starts_with("git@") { return .None }
+    let colon = url.find(":") ?? return .None
+    if colon == 4 || colon + 1 == url.len() { return .None }
+    .Some((url[4..colon].clone(), url[colon + 1..].clone()))
+}
+
+fn protocol(url: str) -> bool {
+    let low = std.text.lower(url)
+    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("ssh://") || low.starts_with("git://")
+}
+
+/// `(before the path, path)` of a URL with a scheme.
+fn url_parts(url: str) -> (str, str) {
+    let scheme = (url.find("://") ?? 0) + 3
+    let slash = url.find_from("/", scheme) ?? url.len()
+    let path = slash
+    while path < url.len() && url.byte(path) == '/' { path += 1 }
+    (url[0..slash].clone(), url[path..].clone())
+}
+
+fn host_of(authority: str) -> str {
+    let start = (authority.find("://") ?? 0) + 3
+    let rest = authority[start..].clone()
+    if last_pos(rest, "@") is .Some(i) { rest = rest[i + 1..].clone() }
+    if pos(rest, ":") is .Some(i) { rest = rest[0..i].clone() }
+    std.text.lower(rest)
+}
+
+/// Splits `<repo>@<ref>`.
+fn split_ref(url: str) -> (str, str) {
+    let head = ""
+    let path = ""
+    if scp_parts(url) is .Some((host, p)) { head = "git@$host:"; path = p.clone() } else if url.contains("://") {
+        let (authority, p) = url_parts(url)
+        head = "$authority/"
+        path = p
+    } else {
+        let slash = url.find("/") ?? return (url.clone(), "")
+        head = "${url[0..slash]}/"
+        path = url[slash + 1..].clone()
+    }
+    let at = path.find("@") ?? return (url.clone(), "")
+    if at == 0 || at + 1 == path.len() { return (url.clone(), "") }
+    ("$head${path[0..at]}", path[at + 1..].clone())
+}
+
+/// Percent escapes undone, or `.None` when one is broken.
+fn decoded(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) != '%' { out.push_byte(value.byte(i)); i += 1; continue }
+        if i + 2 >= value.len() { return .None }
+        let high = hex(value.byte(i + 1)) ?? return .None
+        let low = hex(value.byte(i + 2)) ?? return .None
+        out.push_byte(high * 16 + low)
+        i += 3
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+fn unsafe_part(value: str, slashes: bool) -> bool {
+    let plain = decoded(value) ?? return true
+    for c in [value.clone(), plain] {
+        if c.contains("\0") || c.contains("\\") || c.starts_with("/") || (!slashes && c.contains("/")) { return true }
+        for part in c.split("/") { if part == ".." { return true } }
+    }
+    false
+}
+
+/// A git source, when the text is one. Without `git:` only URLs with a scheme count.
+pub fn parse_git(source: str) -> Option<Source> {
+    let trimmed = source.trim()
+    let prefixed = trimmed.starts_with("git:") && !trimmed.starts_with("git://")
+    let url = if prefixed { trimmed[4..].trim() } else { trimmed.clone() }
+    if !prefixed && !protocol(url) { return .None }
+    for (short, domain) in [("github:", "github.com"), ("gitlab:", "gitlab.com"), ("bitbucket:", "bitbucket.org")] {
+        if url.starts_with(short) { url = "https://$domain/${url[short.len()..]}" }
+    }
+    let fragment = ""
+    if pos(url, "#") is .Some(i) { fragment = url[i + 1..].clone(); url = url[0..i].clone() }
+    let (repo, git_ref) = split_ref(url)
+    if git_ref.is_empty() { git_ref = fragment }
+    let host = ""
+    let path = ""
+    if scp_parts(repo) is .Some((h, p)) { host = h.clone(); path = p.clone() } else if protocol(repo) {
+        let (authority, p) = url_parts(repo)
+        host = host_of(authority)
+        path = p
+    } else {
+        let slash = repo.find("/") ?? return .None
+        host = repo[0..slash].clone()
+        path = repo[slash + 1..].clone()
+        if !host.contains(".") && host != "localhost" { return .None }
+        repo = "https://$repo"
+    }
+    if path.starts_with("/") { return .None }
+    if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if host.is_empty() || path.is_empty() || !path.contains("/") || unsafe_part(host, false) || unsafe_part(path, true) { return .None }
+    .Some(Source { kind: Kind.Git, repo, host, path, git_ref })
+}

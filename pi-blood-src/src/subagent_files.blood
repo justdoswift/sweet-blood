@@ -1,0 +1,117 @@
+/// Agent files: Markdown files in `.agents/agents`, `.claude/agents` and `.pi-blood/agents` that take over a task
+/// whose name and text match their `description`.
+namespace pi.subagent
+
+pub struct AgentFile { body: str, path: str, model: str = "", tools: Vec<str> = [], description: str = "" }
+
+const AGENT_DIRS: str = ".agents/agents .claude/agents .pi-blood/agents";
+const STOP_WORDS: str = "the a an of for and or to in on with by at during your you their its is are be as how what who from into this that it all any per via other";
+const MAX_BODY: u64 = 64000;
+
+/// The words of `text` that carry meaning, with plural and `-ing` endings cut.
+pub fn words(text: str) -> Vec<str> {
+    let stop = STOP_WORDS.split(" ")
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let lower = std.text.lower(text)
+    for i in 0..lower.len() + 1 {
+        let b: u8 = if i < lower.len() { lower.byte(i) } else { ' ' }
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { word.push_byte(b); continue }
+        if word.is_empty() { continue }
+        let t = word.to_str() ?? ""
+        word.clear()
+        if t.len() < 2 || stop.contains(t) { continue }
+        if t.ends_with("ing") && t.len() > 5 { t = t[..t.len() - 3].clone() }
+        let sibilant = t.ends_with("ches") || t.ends_with("shes") || t.ends_with("sses") || t.ends_with("xes") || t.ends_with("zes") || t.ends_with("ses")
+        if sibilant && t.len() > 4 { t = t[..t.len() - 2].clone() }
+        else if t.ends_with("s") && !t.ends_with("ss") && t.len() > 3 { t = t[..t.len() - 1].clone() }
+        out.push(t)
+    }
+    out
+}
+
+fn unique(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in all { if !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+/// How many words the description shares with the task; 0 when too few for a match.
+fn score(query: Vec<str>, description: str) -> u64 {
+    let desc = unique(words(description))
+    if desc.is_empty() { return 0 }
+    let asked = unique(query.clone())
+    let shared: u64 = 0
+    for w in desc { if asked.contains(w) { shared += 1 } }
+    if shared < 2 { return 0 }
+    // At least 40% of the shorter side.
+    if shared * 5 < std.num.min<u64>(desc.len(), asked.len()) * 2 { return 0 }
+    shared
+}
+
+fn unquoted(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && (t.starts_with("\"") && t.ends_with("\"") || t.starts_with("'") && t.ends_with("'")) { t[1..t.len() - 1].clone() } else { t.clone() }
+}
+
+/// The names of a `tools` field: a comma list or a YAML list.
+fn names(field: str) -> Vec<str> {
+    let t = field.trim()
+    let inner = if t.starts_with("[") && t.ends_with("]") { t[1..t.len() - 1].clone() } else { t.clone() }
+    let out: Vec<str> = []
+    for part in inner.split(",") {
+        let name = unquoted(part)
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+pub fn parse_agent_file(text: str, path: str) -> Option<AgentFile> {
+    let front = match pi.frontmatter.parse(text) { .Ok(f) => f.clone(), .Err(_) => return .None }
+    let body = front.body.clone()
+    if body.len() > MAX_BODY {
+        let end = MAX_BODY
+        while !body.is_char_boundary(end) { end -= 1 }
+        body = "${body[..end]}\n\n[truncated: agent file exceeded $MAX_BODY chars — slim it down]"
+    }
+    .Some(AgentFile {
+        body, path: path.clone(), model: (front.get("model") ?? "").trim().clone(), tools: names(front.get("tools") ?? ""),
+        description: front.get("description") ?? "",
+    })
+}
+
+fn read_dir_of(dir: str, mut out: Vec<AgentFile>) needs { pi.Crew } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    let found: Vec<str> = []
+    for e in entries { if e.name.ends_with(".md") { found.push(e.name.clone()) } }
+    found.sort()
+    for name in found {
+        let path = "$dir/$name"
+        let text = std.sys.Fs.read_text(path) ?? continue
+        if parse_agent_file(text, path) is .Some(f) { out.push(f.clone()) }
+    }
+}
+
+/// The file that describes the task best: of each directory from `cwd` up, then of the home directory.
+pub fn agent_file(name: str, task: str, cwd: str, home: str) -> Option<AgentFile> needs { pi.Crew } {
+    let files: Vec<AgentFile> = []
+    let dir = cwd.clone()
+    loop {
+        for sub in AGENT_DIRS.split(" ") { read_dir_of("${if dir == "/" { "" } else { dir }}/$sub", mut files) }
+        if dir == "/" { break }
+        let cut = dir.rfind("/") ?? break
+        dir = if cut == 0 { "/" } else { dir[..cut].clone() }
+    }
+    for sub in AGENT_DIRS.split(" ") { read_dir_of("$home/$sub", mut files) }
+    let query = words("$name $task")
+    let best: Option<AgentFile> = .None
+    let top: u64 = 0
+    for f in files {
+        let s = score(query, f.description)
+        if s > top {
+            best = .Some(f.clone())
+            top = s
+        }
+    }
+    best
+}

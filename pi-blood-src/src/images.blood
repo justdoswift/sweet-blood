@@ -1,0 +1,355 @@
+namespace pi.images
+
+// Images are decoded and encoded by macOS `sips`, or else ImageMagick (`magick`, `convert`). Without
+// one of them an image that is within the limits still goes through unchanged; one that needs
+// resizing or converting is left out, with a note that says so.
+
+/// The limits an image must meet to be sent inline. `max_bytes` counts base64 bytes: 4.5 MB leaves
+/// headroom under Anthropic's 5 MB.
+@derive(Copy, Eq)
+pub struct Limits { max_width: u64 = 2000, max_height: u64 = 2000, max_bytes: u64 = 4718592, quality: u64 = 80 }
+
+/// Reads a model's `inputLimits.images.resize` object; absent members keep their defaults.
+pub fn Limits.read(json: str) -> Limits {
+    let l = Limits {}
+    if json.is_empty() { return l }
+    let v = std.json.Value.parse(json) ?? return l
+    l.max_width = pi.tool.count_at(v, "maxWidth", l.max_width)
+    l.max_height = pi.tool.count_at(v, "maxHeight", l.max_height)
+    l.max_bytes = pi.tool.count_at(v, "maxBytes", l.max_bytes)
+    l.quality = pi.tool.count_at(v, "jpegQuality", l.quality)
+    l
+}
+
+pub struct Resized { data: str, mime: str, original_width: u64, original_height: u64, width: u64, height: u64, resized: bool }
+
+pub struct Processed { data: str, mime: str, hints: Vec<str> }
+
+pub const UNCONVERTIBLE: str = "[Image omitted: could not be converted to a supported inline image format.]"
+pub const TOO_LARGE: str = "[Image omitted: could not be resized below the inline image size limit.]"
+
+fn has_at(d: [u8], at: u64, text: str) -> bool {
+    if d.len() < at + text.len() { return false }
+    for i in 0..text.len() { if d[at + i] != text.byte(i) { return false } }
+    true
+}
+
+fn be16(d: [u8], at: u64) -> u64 { d[at].to_u64() * 256 + d[at + 1].to_u64() }
+fn be32(d: [u8], at: u64) -> u64 { be16(d, at) * 65536 + be16(d, at + 2) }
+fn le16(d: [u8], at: u64) -> u64 { d[at + 1].to_u64() * 256 + d[at].to_u64() }
+fn le24(d: [u8], at: u64) -> u64 { le16(d, at) + d[at + 2].to_u64() * 65536 }
+fn le32(d: [u8], at: u64) -> u64 { le16(d, at) + le16(d, at + 2) * 65536 }
+
+fn animated_png(d: [u8]) -> bool {
+    let at: u64 = 8
+    while at + 8 <= d.len() {
+        if has_at(d, at + 4, "acTL") { return true }
+        if has_at(d, at + 4, "IDAT") { return false }
+        let next = at + 12 + be32(d, at)
+        if next > d.len() { return false }
+        at = next
+    }
+    false
+}
+
+fn bmp(d: [u8]) -> bool {
+    if d.len() < 26 || !has_at(d, 0, "BM") { return false }
+    let size = le32(d, 2)
+    let pixels = le32(d, 10)
+    let header = le32(d, 14)
+    if (size != 0 && (size < 26 || pixels >= size)) || pixels < 14 + header { return false }
+    let at: u64 = if header == 12 { 22 } else { 26 }
+    if header != 12 && (header < 40 || header > 124 || d.len() < 30) { return false }
+    let depth = le16(d, at + 2)
+    le16(d, at) == 1 && (depth == 1 || depth == 4 || depth == 8 || depth == 16 || depth == 24 || depth == 32)
+}
+
+/// The image type by its first bytes, or "". Animated PNG and lossless JPEG are not images to us.
+pub fn sniff(d: [u8]) -> str {
+    if d.len() >= 3 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff {
+        return if d.len() > 3 && d[3] == 0xf7 { "" } else { "image/jpeg" }
+    }
+    if has_at(d, 1, "PNG\r\n\x1a\n") && d[0] == 0x89 {
+        return if d.len() >= 16 && be32(d, 8) == 13 && has_at(d, 12, "IHDR") && !animated_png(d) { "image/png" } else { "" }
+    }
+    if has_at(d, 0, "GIF87a") || has_at(d, 0, "GIF89a") { return "image/gif" }
+    if has_at(d, 0, "RIFF") && has_at(d, 8, "WEBP") { return "image/webp" }
+    if bmp(d) { return "image/bmp" }
+    ""
+}
+
+/// Width and height from the header, as stored (before EXIF rotation).
+pub fn dimensions(d: [u8]) -> Option<(u64, u64)> {
+    let kind = sniff(d)
+    if kind == "image/png" { return if d.len() >= 24 { .Some((be32(d, 16), be32(d, 20))) } else { .None } }
+    if kind == "image/gif" { return if d.len() >= 10 { .Some((le16(d, 6), le16(d, 8))) } else { .None } }
+    if kind == "image/bmp" {
+        if le32(d, 14) == 12 { return .Some((le16(d, 18), le16(d, 20))) }
+        let h = le32(d, 22)
+        return .Some((le32(d, 18), if h >= 0x80000000 { 0x100000000 - h } else { h }))
+    }
+    if kind == "image/webp" {
+        if d.len() < 30 { return .None }
+        if has_at(d, 12, "VP8X") { return .Some((le24(d, 24) + 1, le24(d, 27) + 1)) }
+        if has_at(d, 12, "VP8 ") { return .Some((le16(d, 26) % 16384, le16(d, 28) % 16384)) }
+        if has_at(d, 12, "VP8L") {
+            let bits = le32(d, 21)
+            return .Some((bits % 16384 + 1, bits / 16384 % 16384 + 1))
+        }
+        return .None
+    }
+    if kind != "image/jpeg" { return .None }
+    let at: u64 = 2
+    while at + 9 <= d.len() {
+        if d[at] != 0xff { return .None }
+        let marker = d[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc { return .Some((be16(d, at + 7), be16(d, at + 5))) }
+        at += 2 + be16(d, at + 2)
+    }
+    .None
+}
+
+fn word(d: [u8], at: u64, little: bool) -> u64 { if little { le16(d, at) } else { be16(d, at) } }
+
+fn tiff_orientation(d: [u8], start: u64) -> u64 {
+    if start + 8 > d.len() { return 1 }
+    let little = be16(d, start) == 0x4949
+    let ifd = start + if little { le32(d, start + 4) } else { be32(d, start + 4) }
+    if ifd + 2 > d.len() { return 1 }
+    for i in 0..word(d, ifd, little) {
+        let entry = ifd + 2 + i * 12
+        if entry + 12 > d.len() { return 1 }
+        if word(d, entry, little) == 0x0112 {
+            let value = word(d, entry + 8, little)
+            return if value >= 1 && value <= 8 { value } else { 1 }
+        }
+    }
+    1
+}
+
+/// The EXIF orientation of a JPEG or WebP, 1 to 8.
+pub fn orientation(d: [u8]) -> u64 {
+    if d.len() >= 2 && d[0] == 0xff && d[1] == 0xd8 {
+        let at: u64 = 2
+        while at + 4 <= d.len() {
+            if d[at] != 0xff { return 1 }
+            if d[at + 1] == 0xff { at += 1; continue }
+            if d[at + 1] == 0xe1 && has_at(d, at + 4, "Exif\0\0") { return tiff_orientation(d, at + 10) }
+            at += 2 + be16(d, at + 2)
+        }
+        return 1
+    }
+    if !(has_at(d, 0, "RIFF") && has_at(d, 8, "WEBP")) { return 1 }
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let size = le32(d, at + 4)
+        if has_at(d, at, "EXIF") {
+            if at + 8 + size > d.len() { return 1 }
+            return tiff_orientation(d, if has_at(d, at + 8, "Exif\0\0") { at + 14 } else { at + 8 })
+        }
+        at += 8 + size + size % 2
+    }
+    1
+}
+
+fn run(program: str, args: Vec<str>) -> bool needs { pi.Crew } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 60000000000
+    let out = std.sys.run_bytes(cmd, 100000) ?? return false
+    out.status is .Code { code: 0 }
+}
+
+/// Decodes `source`, turns it upright, scales it to `size` ((0, 0) keeps it) and encodes it as PNG, or
+/// as JPEG when `quality` is above 0.
+fn convert(source: str, upright: u64, size: (u64, u64), quality: u64, out: str) -> bool needs { pi.Crew } {
+    let format = if quality > 0 { "jpeg" } else { "png" }
+    let options: Vec<str> = []
+    if quality > 0 { options = ["-s", "formatOptions", "$quality"] }
+    // sips applies the EXIF orientation only when it writes a BMP, which also drops the metadata.
+    let plain = "$out.bmp"
+    let from = source.clone()
+    let ready = upright == 1 || run("/usr/bin/sips", ["-s", "format", "bmp", source.clone(), "--out", plain.clone()])
+    if upright != 1 { from = plain.clone() }
+    let args: Vec<str> = []
+    if size.0 > 0 { for a in ["-z", "${size.1}", "${size.0}"] { args.push(a.clone()) } }
+    for a in ["-s", "format", format.clone()] { args.push(a.clone()) }
+    for a in options { args.push(a.clone()) }
+    for a in [from, "--out", out.clone()] { args.push(a.clone()) }
+    let done = ready && run("/usr/bin/sips", args) && (std.sys.Fs.exists(out) ?? false)
+    let _ = try std.sys.Fs.remove_tree(plain)
+    if done { return true }
+    for program in ["magick", "convert"] {
+        let args: Vec<str> = [program.clone(), "$source[0]", "-auto-orient", "-strip"]
+        if size.0 > 0 { args.push("-resize"); args.push("${size.0}x${size.1}!") }
+        if quality > 0 { args.push("-quality"); args.push("$quality") }
+        args.push("$format:$out")
+        // Through env, which searches PATH.
+        if run("/usr/bin/env", args) && (std.sys.Fs.exists(out) ?? false) { return true }
+    }
+    false
+}
+
+fn encode(source: str, upright: u64, size: (u64, u64), quality: u64) -> Option<Vec<u8>> needs { pi.Crew } {
+    let out = "/tmp/pi-img-${pi.random_hex(8)}.out"
+    let bytes: Vec<u8> = []
+    if convert(source, upright, size, quality, out) { bytes = std.sys.Fs.read(out) ?? [] }
+    let _ = try std.sys.Fs.remove_tree(out)
+    if bytes.len() == 0 { .None } else { .Some(bytes) }
+}
+
+/// An upright PNG of any image a system program can decode.
+pub fn to_png(d: [u8]) -> Option<Vec<u8>> needs { pi.Crew } {
+    let source = pi.spill(d, "")
+    if source.is_empty() { return .None }
+    let got = encode(source, orientation(d), (0, 0), 0)
+    let _ = try std.sys.Fs.remove_tree(source)
+    got
+}
+
+/// Any image as PNG, which terminals that draw images need. A PNG is returned as it is.
+pub fn convert_png(data: str, mime: str) -> Option<pi.tool.Image> needs { pi.Crew } {
+    if mime == "image/png" { return .Some(pi.tool.Image { mime: mime.clone(), data: data.clone() }) }
+    let bytes = std.enc.base64_decode_vec(data, std.enc.Base64.Standard) ?? return .None
+    let png = to_png(bytes) ?? return .None
+    .Some(pi.tool.Image { mime: "image/png", data: base64(png) })
+}
+
+fn base64(d: [u8]) -> str { std.enc.base64_str(d, std.enc.Base64.Standard) }
+
+/// Fits `d` within `limits`: PNG or JPEG, whichever is smaller, then lower JPEG quality, then smaller
+/// dimensions. `.None` when nothing fits or the image cannot be decoded.
+pub fn resize(d: [u8], mime: str, limits: Limits) -> Option<Resized> needs { pi.Crew } {
+    let .Some(stored) = dimensions(d) else { return .None }
+    let upright = orientation(d)
+    let (w, h) = if upright >= 5 { (stored.1, stored.0) } else { stored }
+    if w == 0 || h == 0 { return .None }
+    if w <= limits.max_width && h <= limits.max_height && std.enc.base64_encoded_len(d.len(), std.enc.Base64.Standard) < limits.max_bytes {
+        return .Some(Resized { data: base64(d), mime: mime.clone(), original_width: w, original_height: h, width: w, height: h, resized: false })
+    }
+    let tw = w
+    let th = h
+    if tw > limits.max_width { th = std.num.max<u64>(1, (th * limits.max_width * 2 + tw) / (tw * 2)); tw = limits.max_width }
+    if th > limits.max_height { tw = std.num.max<u64>(1, (tw * limits.max_height * 2 + th) / (th * 2)); th = limits.max_height }
+    let source = pi.spill(d, "")
+    if source.is_empty() { return .None }
+    let found = shrink(source, upright, tw, th, limits)
+    let _ = try std.sys.Fs.remove_tree(source)
+    let (data, kind, width, height) = found ?? return .None
+    .Some(Resized { data: data.clone(), mime: kind.clone(), original_width: w, original_height: h, width, height, resized: true })
+}
+
+fn shrink(source: str, upright: u64, width: u64, height: u64, limits: Limits) -> Option<(str, str, u64, u64)> needs { pi.Crew } {
+    let w = width
+    let h = height
+    let lower: Vec<u64> = []
+    for q in [85u64, 70, 55, 40] { if q != limits.quality { lower.push(q) } }
+    loop {
+        let png = base64(encode(source, upright, (w, h), 0) ?? return .None)
+        let jpeg = base64(encode(source, upright, (w, h), limits.quality) ?? return .None)
+        let small = if jpeg.len() < png.len() { (jpeg.clone(), "image/jpeg") } else { (png.clone(), "image/png") }
+        if small.0.len() < limits.max_bytes { return .Some((small.0.clone(), small.1.clone(), w, h)) }
+        for q in lower {
+            let next = base64(encode(source, upright, (w, h), q) ?? return .None)
+            if next.len() < limits.max_bytes { return .Some((next, "image/jpeg", w, h)) }
+        }
+        if w == 1 && h == 1 { return .None }
+        w = std.num.max<u64>(1, w * 3 / 4)
+        h = std.num.max<u64>(1, h * 3 / 4)
+    }
+}
+
+fn hundredths(n: u64) -> str { "${n / 100}.${"${100 + n % 100}"[1..3]}" }
+
+/// Tells the model how to map coordinates back; "" for an image that was not resized.
+pub fn note(r: Resized) -> str {
+    if !r.resized { return "" }
+    let scale = (r.original_width * 200 + r.width) / (r.width * 2)
+    "[Image: original ${r.original_width}x${r.original_height}, displayed at ${r.width}x${r.height}. Multiply coordinates by ${hundredths(scale)} to map to original image.]"
+}
+
+fn supported(mime: str) -> str {
+    let base = std.text.lower((mime.split(";"))[0].trim())
+    if base == "image/jpg" { return "image/jpeg" }
+    if base == "image/png" || base == "image/jpeg" || base == "image/gif" || base == "image/webp" { return base }
+    ""
+}
+
+/// Makes `d` something a provider accepts. The error text stands in for an image that cannot be sent.
+pub fn process(d: [u8], mime: str, auto: bool, limits: Limits) -> Result<Processed, str> needs { pi.Crew } {
+    let kind = supported(mime)
+    let bytes: Vec<u8> = []
+    let from = ""
+    if kind.is_empty() {
+        bytes = to_png(d) ?? return .Err(UNCONVERTIBLE)
+        from = std.text.lower((mime.split(";"))[0].trim())
+        kind = "image/png"
+    } else { bytes = d.to_vec() }
+    let hints: Vec<str> = []
+    let data = ""
+    let out = kind.clone()
+    let dimension = ""
+    if auto {
+        let r = resize(bytes, kind, limits) ?? return .Err(TOO_LARGE)
+        data = r.data.clone()
+        out = r.mime.clone()
+        dimension = note(r)
+    } else { data = base64(bytes) }
+    if !from.is_empty() && from != out { hints.push("[Image converted from $from to $out.]") }
+    if !dimension.is_empty() { hints.push(dimension) }
+    .Ok(Processed { data, mime: out, hints })
+}
+
+/// Fits the images a tool returned, in place, before they enter history. An image that cannot be
+/// processed stays as it is: the tool made it, and dropping it would lose its output.
+pub fn normalize(parts: Vec<pi.mcp.Part>, auto: bool, limits: Limits) -> Vec<pi.mcp.Part> needs { pi.Crew } {
+    let out: Vec<pi.mcp.Part> = []
+    for part in parts {
+        let .Image(i) = part else { out.push(part.clone()); continue }
+        let bytes = try std.enc.base64_decode_vec(i.data, std.enc.Base64.Standard)
+        let done: Result<Processed, str> = .Err("")
+        if bytes is .Ok(b) { done = process(b, i.mime, auto, limits) }
+        match done {
+            .Ok(p) => {
+                out.push(pi.mcp.Part.Image(pi.tool.Image { mime: p.mime.clone(), data: p.data.clone() }))
+                if p.hints.len() > 0 { out.push(pi.mcp.Part.Text(std.text.join(p.hints.clone(), "\n"))) }
+            }
+            .Err(_) => out.push(part.clone()),
+        }
+    }
+    out
+}
+
+/// `normalize` for an outcome, whose text is one string: the notes go after it.
+pub fn fit(mut o: pi.tool.Outcome, auto: bool, limits: Limits) needs { pi.Crew } {
+    if o.images.len() == 0 { return }
+    let parts: Vec<pi.mcp.Part> = []
+    for i in o.images { parts.push(pi.mcp.Part.Image(i.clone())) }
+    let images: Vec<pi.tool.Image> = []
+    for part in normalize(parts, auto, limits) {
+        match part {
+            .Image(i) => images.push(i.clone()),
+            .Text(t) => { if !o.text.is_empty() { o.text.push("\n") }; o.text.push(t) }
+        }
+    }
+    o.images = move images
+}
+
+/// What a provider gets instead of images when the user blocks them.
+pub const BLOCKED: str = "Image reading is disabled."
+
+pub fn block(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
+    let out: Vec<pi.message.Message> = []
+    for m in messages {
+        match m {
+            .User { text, images, at_ms } if images.len() > 0 => out.push(pi.message.Message.User { text: without(text), images: [], at_ms }),
+            .Result { call, tool, text, images, failed, at_ms } if images.len() > 0 =>
+                out.push(pi.message.Message.Result { call: call.clone(), tool: tool.clone(), text: without(text), images: [], failed, at_ms }),
+            _ => out.push(m.clone()),
+        }
+    }
+    out
+}
+
+fn without(text: str) -> str { if text.is_empty() { BLOCKED } else { "$text\n$BLOCKED" } }

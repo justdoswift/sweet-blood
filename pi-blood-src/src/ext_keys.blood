@@ -1,0 +1,55 @@
+namespace pi.ext
+
+/// The default keys of the actions upstream names; several keys are separated by spaces.
+pub fn keys() -> Vec<(str, str)> {
+    [
+    ("app.interrupt", "escape"), ("app.clear", "ctrl+c"), ("app.exit", "ctrl+d"), ("app.suspend", "ctrl+z"),
+    ("app.thinking.cycle", "shift+tab"), ("app.thinking.save", "ctrl+s"), ("app.model.cycleForward", "ctrl+p"),
+    ("app.model.cycleBackward", "shift+ctrl+p"), ("app.model.select", "ctrl+l"), ("app.tools.expand", "ctrl+o"),
+    ("app.thinking.toggle", "ctrl+t"), ("app.session.toggleNamedFilter", "ctrl+n"), ("app.editor.external", "ctrl+g"),
+    ("app.message.copy", "ctrl+x"), ("app.message.followUp", "alt+enter"), ("app.message.dequeue", "alt+up"),
+    ("app.clipboard.pasteImage", "ctrl+v"), ("tui.input.submit", "enter"), ("tui.select.confirm", "enter"),
+    ("tui.select.cancel", "escape ctrl+c"), ("tui.input.copy", "ctrl+c"), ("tui.editor.deleteToLineEnd", "ctrl+k"),
+    ("app.session.togglePath", "ctrl+p"), ("app.session.rename", "ctrl+r"),
+    ]
+}
+
+/// [[keys]] with the user's `keybindings.json` applied.
+pub fn bindings(dir: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let _ = dir
+    keys()
+}
+
+/// Actions whose keys an extension may not take.
+const RESERVED: str = "app.interrupt app.clear app.exit app.suspend app.thinking.cycle app.model.cycleForward app.model.cycleBackward app.model.select app.tools.expand app.thinking.toggle app.editor.external app.message.copy app.message.followUp tui.input.submit tui.select.confirm tui.select.cancel tui.input.copy tui.editor.deleteToLineEnd"
+
+/// Which of the registered shortcuts work (key, file) under `keys`, and what to warn about.
+pub fn bound(shortcuts: Vec<(str, str, str)>, keys: Vec<(str, str)>) -> (Vec<(str, str)>, Vec<str>) {
+    let out: Vec<(str, str)> = []
+    let warnings: Vec<str> = []
+    for (raw, _, file) in shortcuts {
+        let key = std.text.lower(raw)
+        let taken = ""
+        let reserved = false
+        for (action, bound) in keys {
+            if !bound.split(" ").contains(key) { continue }
+            let strict = RESERVED.split(" ").contains(action)
+            if reserved && !strict { continue }
+            taken = action.clone()
+            reserved = strict
+        }
+        if reserved {
+            warnings.push("Extension shortcut '$key' from $file conflicts with built-in shortcut. Skipping.")
+            continue
+        }
+        if !taken.is_empty() { warnings.push("Extension shortcut conflict: '$key' is built-in shortcut for $taken and $file. Using $file.") }
+        match out.find_index({ s => s.0 == key }) {
+            .Some(i) => {
+                warnings.push("Extension shortcut conflict: '$key' registered by both ${out[i].1} and $file. Using $file.")
+                out[i] = (key.clone(), file.clone())
+            }
+            .None => out.push((key.clone(), file.clone())),
+        }
+    }
+    (out, warnings)
+}

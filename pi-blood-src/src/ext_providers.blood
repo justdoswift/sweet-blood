@@ -1,0 +1,383 @@
+namespace pi.ext_providers
+
+// The parts of an extension's `registerProvider` that are functions: `oauth`, `streamSimple` and
+// `getDefaultModelId`. They stay in the extension VM; the registry keeps which of them a provider has.
+
+/// The `hooks` of the provider an extension registered, or null.
+pub fn hooks(models: pi.model.Registry, provider: str) -> std.json.Value {
+    let found = std.json.Value.Null
+    for (name, config) in models.registered {
+        if name != provider { continue }
+        let v = std.json.Value.parse(config) ?? continue
+        if v.get_view("hooks") is .Some(h) { found = h.to_owned() }
+    }
+    found
+}
+
+fn oauth(models: pi.model.Registry, provider: str) -> Option<std.json.Value> {
+    let v = hooks(models, provider)
+    let found = v.get_view("oauth") ?? return .None
+    .Some(found.to_owned())
+}
+
+/// An extension's sign-in without a key of its own: there is no API key to ask for.
+pub fn oauth_only(models: pi.model.Registry, provider: str) -> bool {
+    if oauth(models, provider) is .None { return false }
+    !models.registered.any({ p => p.0 == provider && !pi.tool.text_at(std.json.Value.parse(p.1) ?? std.json.Value.Null, "apiKey").is_empty() })
+}
+
+/// Whether the extension's own code answers `m`: a whole provider object names the APIs it serves.
+fn streams(models: pi.model.Registry, m: pi.model.Model) -> bool {
+    let v = hooks(models, m.provider)
+    pi.tool.flag_at(v.clone(), "stream", false) && (v.get_view("apis").is_none() || pi.tool.strings_at(v, "apis").contains(m.api))
+}
+
+/// Whether an extension brought the classifier or image implementation of `api` for `provider`.
+pub fn implements(registered: Vec<(str, str)>, provider: str, kind: str, api: str) -> bool {
+    let found = false
+    for (name, config) in registered {
+        if name != provider { continue }
+        let v = std.json.Value.parse(config) ?? continue
+        let .Some(h) = v.get_view("hooks") else { continue }
+        found = pi.tool.strings_at(h.to_owned(), if kind == "image" { "images" } else { "classifiers" }).contains(api)
+    }
+    found
+}
+
+/// What the extension's `generateImages` or `classify` answered to `c.own`.
+pub fn pi.host.Host.own_outcome(mut h: pi.host.Host, c: pi.codemode_models.Checked) -> pi.classify.Outcome needs { pi.World, std.tasks.Tasks } {
+    let out = pi.classify.Outcome { api: c.model.api.clone(), provider: c.model.provider.clone(), model: c.model.id.clone(), at_ms: pi.now_ms() }
+    let got = match h.provider(c.model.provider, c.own) {
+        .Ok(v) => v.clone()
+        .Err(why) => { out.stop = pi.message.Stop.Error; out.error = why.split("\n")[0].clone(); return out }
+    }
+    out.stop = pi.message.stop_named(pi.tool.text_at(got, "stopReason"))
+    out.error = pi.tool.text_at(got, "errorMessage")
+    let answers = pi.tool.raw_at(got, "answers")
+    if !answers.is_empty() { out.answers = answers }
+    if got.get_view("output") is .Some(list) {
+        for i in 0..list.len() {
+            let b = list.at_view(i).map({ move x => x.to_owned() }) ?? break
+            if pi.tool.text_at(b, "type") == "image" { out.output.push(pi.classify.Output.Image { data: pi.tool.text_at(b, "data"), mime: pi.tool.text_at(b, "mimeType") }) }
+            else { out.output.push(pi.classify.Output.Text { text: pi.tool.text_at(b, "text") }) }
+        }
+    }
+    if got.get_view("usage") is .Some(u) { out.usage = .Some(pi.message.Usage.read(u.to_owned())) }
+    out
+}
+
+/// `ctx.modelRegistry.classify` and `generateImages`, with the usage recorded in the session.
+pub fn request_media(mut h: pi.host.Host, op: str, v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let model = pi.tool.raw_at(v, "model")
+    let context = pi.tool.raw_at(v, "context")
+    let options = pi.tool.raw_at(v, "options")
+    let args = "[${if model.is_empty() { "null" } else { model }},${if context.is_empty() { "null" } else { context }},${if options.is_empty() { "null" } else { options }}]"
+    let name = if op == "classify" { "models.classify" } else { "models.generateImages" }
+    let c = match pi.codemode_models.check(h.dir, h.session, name, args, h.stop, h.label_tokens, h.ext.provided) {
+        .Ok(c) => c.clone()
+        .Err(why) => return (true, "{\"stopReason\":\"error\",\"errorMessage\":${pi.tool.quoted(why)}}")
+    }
+    let (outcome, ms) = c.run(h.stop)
+    let done = c.done(outcome, ms)
+    if done.ran is .Some(ran) {
+        if !ran.usage_json.is_empty() { h.ext.actions.push(("usage", "{\"kind\":\"extension\",\"provider\":${pi.tool.quoted(ran.provider)},\"model\":${pi.tool.quoted(ran.model)},\"usage\":${ran.usage_json}}")) }
+    }
+    (true, done.value.clone())
+}
+
+/// `ctx.modelRegistry`'s `getApiKeyAndHeaders` and `complete` for a model pi-blood itself serves.
+pub fn request_model(h: pi.host.Host, op: str, v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.load(h.dir)
+    r.override_key = h.ext.api_key.0.clone()
+    r.override_provider = h.ext.api_key.1.clone()
+    for (name, config) in h.ext.provided { pi.model.add_provider(mut r, name, std.json.Value.parse(config) ?? continue) }
+    let provider = pi.tool.text_at(v, "provider")
+    let id = pi.tool.text_at(v, "id")
+    let all = r.all()
+    if op == "model_auth" { for kind in ["classifier", "image"] { for m in pi.classify.listed(r, kind, provider) { all.push(m.clone()) } } }
+    let .Some(found) = all.find_index({ m => m.provider == provider && m.id == id }) else { return (false, "Unknown model \"$provider/$id\"") }
+    let m = all[found].clone()
+    let auth = r.request_auth(m)
+    if op == "model_auth" {
+        return match auth {
+            .Ok(a) => {
+                let headers: Vec<str> = []
+                for (name, value) in a.headers { headers.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+                let key = ",\"apiKey\":${pi.tool.quoted(a.key)}"
+                let env = ""
+                // Cloudflare's gateway takes its token in a header of its own, never as the key.
+                if m.provider == "cloudflare-ai-gateway" && !a.key.is_empty() {
+                    key = ""
+                    headers.push("\"cf-aig-authorization\":${pi.tool.quoted("Bearer ${a.key}")},\"Authorization\":null,\"x-api-key\":null")
+                    let set: Vec<str> = []
+                    for (name, value) in r.cloudflare_env(m.provider) { set.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+                    env = ",\"env\":{${std.text.join(set, ",")}}"
+                }
+                (true, "{\"ok\":true$key,\"headers\":{${std.text.join(headers, ",")}}$env}")
+            }
+            .Err(why) => (true, "{\"ok\":false,\"error\":${pi.tool.quoted(why)}}"),
+        }
+    }
+    let context = v.get_view("context").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+    let options = v.get_view("options").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+    let messages: Vec<pi.message.Message> = []
+    if context.get_view("messages") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i).map({ move x => x.to_owned() }) ?? break
+            if pi.message.Message.read(x) is .Some(said) { messages.push(said) }
+        }
+    }
+    let tools: Vec<pi.tool.Def> = []
+    if context.get_view("tools") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i).map({ move x => x.to_owned() }) ?? break
+            tools.push(pi.tool.Def { name: pi.tool.text_at(x, "name"), about: pi.tool.text_at(x, "description"), schema: pi.tool.raw_at(x, "parameters"), reach: pi.tool.Reach.Direct, runner: pi.tool.Runner.Extension })
+        }
+    }
+    let q = pi.provider.Ask {
+        system: pi.tool.text_at(context, "systemPrompt"), tools, messages,
+        max_tokens: pi.tool.count_at(options, "maxTokens", m.max_output),
+        session: pi.tool.text_at(options, "sessionId"), cache: pi.tool.text_at(options, "cacheRetention"),
+    }
+    if !pi.tool.text_at(options, "reasoning").is_empty() { q.thinking = m.clamp(pi.tool.text_at(options, "reasoning")) }
+    // What the caller brings wins over what is configured.
+    let key = pi.tool.text_at(options, "apiKey")
+    if !key.is_empty() { r.override_key = key; r.override_provider = m.provider.clone() }
+    if options.get_view("headers") is .Some(set) {
+        if set.to_owned() is .Object { keys, values } { for i in 0..keys.len() { if values[i].as_str() is .Some(value) { q.headers.push((keys[i].clone(), value.clone())) } } }
+    }
+    let io = pi.agent.Io.new(pi.agent.Out.None, h.stop)
+    let (reply, _) = pi.login.stream(r, m, q, io)
+    io.close()
+    let out = std.bytes.Bytes.new()
+    pi.message.Message.Assistant { reply }.put(mut out)
+    (true, out.to_str() ?? "null")
+}
+
+/// Providers `/login` offers for extensions, as (id, name of the sign-in).
+pub fn sign_ins(models: pi.model.Registry) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, _) in models.registered {
+        if out.any({ s => s.0 == name }) { continue }
+        if oauth(models, name) is .Some(o) { out.push((name.clone(), pi.ansi.clean(pi.tool.text_at(o, "name")))) }
+    }
+    out
+}
+
+fn pi.host.Host.provider(mut h: pi.host.Host, name: str, ask: str) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
+    let d = pi.ext.call(mut h, "provider", name, ask)
+    if !d.ok { return .Err(d.text.clone()) }
+    .Ok(std.json.Value.parse(d.text) ?? std.json.Value.Null)
+}
+
+/// The sign-in of an extension's provider is a subscription, which the footer marks.
+pub fn subscription(models: pi.model.Registry, provider: str) -> bool { oauth(models, provider).map({ move o => pi.tool.flag_at(o, "isSubscription", false) }) ?? false }
+
+/// The registry holds what `auth.json` said when it was read.
+fn pi.agent.Agent.reread_auth(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    a.models.auth = std.json.Value.parse(std.sys.Fs.read_text(pi.login.file_of(a.models.dir)) ?? "{}") ?? std.json.Value.Null
+}
+
+fn credential(got: std.json.Value) -> Option<str> {
+    let text = got.encode()
+    if pi.tool.text_at(got, "apiKey").is_empty() || text.len() < 2 { return .None }
+    .Some("{\"type\":\"oauth\",${text[1..text.len()]}")
+}
+
+/// `/login <provider>` for an extension's sign-in. `.None` when no extension has one for it.
+pub fn pi.agent.Agent.extension_login(mut a: pi.agent.Agent, args: str) -> Option<(str, bool)> needs { pi.World, std.tasks.Tasks } {
+    let id = args.split(" ")[0].clone()
+    let keyed = pi.tool.flag_at(hooks(a.models, id), "keyLogin", false)
+    if keyed && (args.ends_with(" api_key") || oauth(a.models, id) is .None) { return .Some(a.key_login(id)) }
+    if args.ends_with(" api_key") { return .None }
+    let o = oauth(a.models, id) ?? return .None
+    let name = pi.ansi.clean(pi.tool.text_at(o, "name"))
+    let got = match a.host.provider(id, "{\"op\":\"login\"}") {
+        .Ok(v) => v.clone()
+        .Err(why) => return .Some(("Failed to log in to $name: ${why.split("\n")[0]}", true))
+    }
+    let .Some(text) = credential(got) else { return .Some(("Failed to log in to $name: getApiKey returned no key", true)) }
+    let wrong = pi.login.save(a.models.dir, id, text)
+    if !wrong.is_empty() { return .Some((wrong.clone(), true)) }
+    a.reread_auth()
+    .Some(("Logged in to $name. Credentials saved to ${pi.login.file_of(a.models.dir)}", false))
+}
+
+/// The provider object's own `apiKey.login`, which asks what it needs and returns the credential.
+fn pi.agent.Agent.key_login(mut a: pi.agent.Agent, id: str) -> (str, bool) needs { pi.World, std.tasks.Tasks } {
+    let name = a.models.display_name(id)
+    let got = match a.host.provider(id, "{\"op\":\"login_key\"}") {
+        .Ok(v) => v.clone()
+        .Err(why) => return ("Failed to save API key for $name: ${why.split("\n")[0]}", true)
+    }
+    if pi.tool.text_at(got, "type") != "api_key" { return ("Failed to save API key for $name: apiKey.login returned no credential", true) }
+    let wrong = pi.login.save(a.models.dir, id, got.encode())
+    if !wrong.is_empty() { return (wrong.clone(), true) }
+    a.reread_auth()
+    ("Saved API key for $name. Credentials saved to ${pi.login.file_of(a.models.dir)}", false)
+}
+
+fn pi.agent.Agent.renew(mut a: pi.agent.Agent, id: str) -> str needs { pi.World, std.tasks.Tasks } {
+    // Another process may have refreshed while this one waited for the lock.
+    let c = pi.login.stored(a.models.dir, id) ?? return ""
+    if pi.tool.text_at(c, "type") != "oauth" || pi.now_ms() < pi.tool.count_at(c, "expires", 0) { return "" }
+    let got = match a.host.provider(id, "{\"op\":\"refresh\",\"credential\":${c.encode()}}") {
+        .Ok(v) => v.clone()
+        .Err(why) => return why.split("\n")[0].clone()
+    }
+    let .Some(text) = credential(got) else { return "getApiKey returned no key" }
+    pi.login.write(a.models.dir, id, text)
+}
+
+fn expired(c: std.json.Value) -> bool needs { pi.World, std.tasks.Tasks } { pi.tool.text_at(c, "type") == "oauth" && pi.now_ms() >= pi.tool.count_at(c, "expires", 0) }
+
+/// Refreshes the extension sign-in of `provider` when it has run out. A started refresh may have rotated the token,
+/// so a stop only ends the wait: the refresh runs in a process of its own, as for the built-in sign-ins.
+/// Returns why it could not, or "".
+pub fn pi.agent.Agent.extension_auth(mut a: pi.agent.Agent, provider: str, halt: std.tasks.CancelToken) -> str needs { pi.World, std.tasks.Tasks } {
+    if oauth(a.models, provider) is .None { return "" }
+    let c = pi.login.stored(a.models.dir, provider) ?? return ""
+    if !expired(c) { return "" }
+    let apart = pi.refresh_apart.program()
+    if !apart.is_empty() {
+        let why = pi.refresh_apart.renew(apart, a.models.dir, provider, "", halt, a.host.cwd, std.text.join(a.host.extra_extensions.clone(), "\n"))
+        a.reread_auth()
+        // A provider the other process does not have, one registered during this session, is renewed here.
+        if !why.is_empty() || halt.is_cancelled() || !expired(pi.login.stored(a.models.dir, provider) ?? std.json.Value.Null) { return why }
+    }
+    a.extension_auth_here(provider)
+}
+
+/// [[extension_auth]] in this process, under the lock of `auth.json`.
+pub fn pi.agent.Agent.extension_auth_here(mut a: pi.agent.Agent, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let o = oauth(a.models, provider) ?? return ""
+    let c = pi.login.stored(a.models.dir, provider) ?? return ""
+    if !expired(c) { return "" }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let why = pi.locked(pi.login.lock_of(a.models.dir), stop, { => a.renew(provider) }) ?? "could not lock ${pi.login.file_of(a.models.dir)}"
+    a.reread_auth()
+    if why.is_empty() { "" } else { "Could not refresh the ${pi.tool.text_at(o, "name")} sign-in: $why" }
+}
+
+/// What the providers' `getDefaultModelId` say now. One that throws says nothing.
+pub fn pi.agent.Agent.extension_recommendations(mut a: pi.agent.Agent) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    for (name, _) in a.models.registered { if pi.tool.flag_at(hooks(a.models, name), "recommend", false) && !names.contains(name) { names.push(name.clone()) } }
+    let out: Vec<(str, str)> = []
+    for name in names {
+        if a.host.provider(name, "{\"op\":\"recommend\"}") is .Ok(v) { if v.as_str() is .Some(id) { out.push((name.clone(), id.clone())) } }
+    }
+    out
+}
+
+fn headers_json(models: pi.model.Registry, m: pi.model.Model, q: pi.provider.Ask) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let auth = match models.request_auth(m) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let sent = auth.headers.clone()
+    for (name, value) in q.headers {
+        sent.retain({ h => std.text.lower(h.0) != std.text.lower(name) })
+        if !value.is_empty() { sent.push((name.clone(), value.clone())) }
+    }
+    let out: Vec<str> = []
+    for (name, value) in sent { out.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+    .Ok("{${std.text.join(out, ",")}}")
+}
+
+/// The models of an extension's provider again, for a sign-in that changed.
+pub fn pi.agent.Agent.relist_provider(mut a: pi.agent.Agent, name: str) needs { pi.World, std.tasks.Tasks } {
+    for (provider, config) in a.models.registered.clone() {
+        if provider != name { continue }
+        let listed = a.extension_models(name, std.json.Value.parse(config) ?? continue)
+        pi.model.add_provider(mut a.models, name, listed)
+    }
+    a.host.ext.provided = a.models.registered.clone()
+}
+
+/// The request as `streamSimple(model, context, options)` gets it.
+fn request(models: pi.model.Registry, m: pi.model.Model, q: pi.provider.Ask) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let headers = match headers_json(models, m, q) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"stream\",\"model\":{\"provider\":${pi.tool.quoted(m.provider)},\"id\":${pi.tool.quoted(m.id)},\"name\":${pi.tool.quoted(m.name)},\"api\":${pi.tool.quoted(m.api)},\"baseUrl\":${pi.tool.quoted(m.base)},\"reasoning\":${m.has("r")},\"contextWindow\":${m.context},\"maxTokens\":${m.max_output}}")
+    out.push_str(",\"context\":{\"systemPrompt\":${pi.tool.quoted(q.system)},\"messages\":[")
+    for i in 0..q.messages.len() {
+        if i > 0 { out.push_byte(',') }
+        q.messages[i].put(mut out)
+    }
+    out.push_str("],\"tools\":[")
+    let tools: Vec<str> = []
+    for d in q.tools { tools.push("{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parameters\":${d.schema}}") }
+    out.push_str(std.text.join(tools, ","))
+    out.push_str("]},\"options\":{\"apiKey\":${pi.tool.quoted(models.key(m))},\"headers\":$headers,\"sessionId\":${pi.tool.quoted(q.session)},\"reasoning\":${pi.tool.quoted(q.thinking)},\"maxTokens\":${q.max_tokens},\"timeoutMs\":${q.header_ms},\"websocketConnectTimeoutMs\":${q.connect_ms},\"maxRetries\":${q.max_retries},\"maxRetryDelayMs\":${q.max_retry_delay_ms}}}")
+    .Ok(out.to_str() ?? "{}")
+}
+
+/// The reply of an extension's `streamSimple`, with the events a streamed one would have made. `.None` when the
+/// provider of `m` has none.
+pub fn pi.agent.Agent.extension_stream(mut a: pi.agent.Agent, m: pi.model.Model, q: pi.provider.Ask, io: pi.agent.Io) -> Option<pi.message.Reply> needs { pi.World, std.tasks.Tasks } {
+    if !streams(a.models, m) { return .None }
+    let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
+    let got = match request(a.models, m, q) { .Ok(text) => a.host.provider(m.provider, text), .Err(why) => Result<std.json.Value, str>.Err(why.clone()) }
+    match got {
+        .Ok(v) => {
+            let told = v.clone()
+            if told.get_view("content") is .Some(c) {
+                for i in 0..c.len() {
+                    let .Some(b) = c.at_view(i) else { break }
+                    let b = b.to_owned()
+                    let kind = pi.tool.text_at(b, "type")
+                    if kind == "text" { f.grow(pi.stream.Kind.Text, pi.tool.text_at(b, "text")) }
+                    else if kind == "thinking" { f.grow(pi.stream.Kind.Thinking, pi.tool.text_at(b, "thinking")) }
+                    else if kind == "toolCall" {
+                        f.call(i, pi.tool.text_at(b, "id"), pi.tool.text_at(b, "name"))
+                        f.args(i, pi.tool.raw_at(b, "arguments"))
+                        f.called(i)
+                    }
+                }
+                f.shut()
+            }
+            if told.get_view("usage") is .Some(u) { f.r.usage = pi.message.Usage.read(u.to_owned()) }
+            f.r.error = pi.tool.text_at(told, "errorMessage")
+            let stop = pi.tool.text_at(told, "stopReason")
+            f.r.stop = pi.message.stop_named(if !stop.is_empty() { stop } else if told.get_view("content") is .None { "error" } else { "stop" })
+            if told.get_view("content") is .None && f.r.error.is_empty() { f.r.error = "streamSimple returned no message" }
+        }
+        .Err(why) => { f.r.stop = pi.message.Stop.Error; f.r.error = why.split("\n")[0].clone() }
+    }
+    for e in f.events { io.update(f.r.usage, e) }
+    .Some(f.r.clone())
+}
+
+/// A request outside the conversation (a summary), through the extension when the provider is its own.
+pub fn pi.agent.Agent.ask_once(mut a: pi.agent.Agent, m: pi.model.Model, q: pi.provider.Ask, io: pi.agent.Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let why = a.extension_auth(m.provider, io.stop.token())
+    if !why.is_empty() { return pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
+    if a.extension_stream(m, q, io) is .Some(own) { return own.clone() }
+    let (got, _) = pi.login.stream(a.models, m, q, io)
+    got.clone()
+}
+
+/// Applies what extensions registered while loading.
+pub fn pi.agent.Agent.extension_actions(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    a.apply(io)
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+}
+
+/// `config` with the models its `refreshModels` and `oauth.modifyModels` give. One that fails keeps what it named.
+pub fn pi.agent.Agent.extension_models(mut a: pi.agent.Agent, name: str, config: std.json.Value) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    let found = config.get_view("hooks") ?? return config.clone()
+    if !pi.tool.flag_at(found.to_owned(), "models", false) { return config.clone() }
+    let kept = pi.login.stored(a.models.dir, name) ?? std.json.Value.Null
+    let credential = if pi.tool.text_at(kept, "type") == "oauth" { kept.encode() } else { "null" }
+    let got = match a.host.provider(name, "{\"op\":\"models\",\"offline\":${a.wanted.offline},\"credential\":$credential}") {
+        .Ok(v) => v.clone()
+        .Err(why) => { a.host.notes.push("Provider \"$name\": ${why.split("\n")[0]}"); return config.clone() }
+    }
+    let .Object { keys, values } = config else { return config.clone() }
+    let out: Vec<str> = []
+    for i in 0..values.len() { if keys[i] != "models" { out.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    out.push("\"models\":${got.encode()}")
+    std.json.Value.parse("{${std.text.join(out, ",")}}") ?? config.clone()
+}

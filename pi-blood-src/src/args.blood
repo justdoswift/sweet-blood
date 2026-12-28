@@ -1,0 +1,250 @@
+namespace pi.args
+
+pub struct Diagnostic { kind: str, message: str }
+
+pub struct Args {
+    provider: str = "",
+    model: str = "",
+    api_key: str = "",
+    system_prompt: str = "",
+    append: Vec<str> = [],
+    thinking: str = "",
+    cont: bool = false,
+    resume: bool = false,
+    help: bool = false,
+    version: bool = false,
+    mode: str = "",
+    name: Option<str> = .None,
+    no_session: bool = false,
+    session: str = "",
+    session_id: str = "",
+    fork_of: str = "",
+    session_dir: str = "",
+    models: Option<Vec<str>> = .None,
+    tools: Option<Vec<str>> = .None,
+    exclude: Vec<str> = [],
+    no_tools: bool = false,
+    no_builtin: bool = false,
+    extensions: Vec<str> = [],
+    no_extensions: bool = false,
+    no_mcp: bool = false,
+    print: bool = false,
+    export_from: str = "",
+    skills: Vec<str> = [],
+    no_skills: bool = false,
+    templates: Vec<str> = [],
+    no_templates: bool = false,
+    themes: Vec<str> = [],
+    use_theme: str = "",
+    no_themes: bool = false,
+    /// A subagent of a terminal screen: its codemode scripts need a title.
+    codemode_titles: bool = false,
+    no_context: bool = false,
+    /// `--list-models`; the search text is empty without one.
+    list_models: Option<str> = .None,
+    offline: bool = false,
+    tui_mode: str = "",
+    verbose: bool = false,
+    /// `--approve` or `--no-approve`, for this run only.
+    trust: Option<bool> = .None,
+    messages: Vec<str> = [],
+    files: Vec<str> = [],
+    /// Long flags pi does not know, for extensions: the value is `.None` for a bare flag.
+    unknown: Vec<(str, Option<str>)> = [],
+    start_mode: str = "",
+    /// The tool, resource and trust flags with their values, as typed: what a resume command repeats.
+    resume_flags: Vec<str> = [],
+    diagnostics: Vec<Diagnostic> = [],
+}
+
+/// Without these a resumed session would have other tools, resources or instructions than the one that ran.
+const RESUME_FLAGS: str = "--tools -t --exclude-tools -xt --no-tools -nt --no-builtin-tools -nbt --extension -e --no-extensions -ne --no-mcp --skill --no-skills -ns --prompt-template --no-prompt-templates -np --theme --no-themes --no-context-files -nc --system-prompt --append-system-prompt --approve -a --no-approve -na --models";
+
+pub fn session_name(value: str) -> Option<str> {
+    let name = value.trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+fn list(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in value.split(",") { if !p.trim().is_empty() { out.push(p.trim()) } }
+    out
+}
+
+/// Why a `--tools` list cannot be used; "" when it can.
+pub fn tool_list_error(entries: Vec<str>) -> str {
+    let changes: u64 = 0
+    let pattern = ""
+    for e in entries {
+        if !e.starts_with("+") && !e.starts_with("-") { continue }
+        changes += 1
+        if pattern.is_empty() && e.contains("*") { pattern = e.clone() }
+    }
+    if changes == 0 { return "" }
+    if changes < entries.len() { return "tool names cannot be mixed with +name or -name entries" }
+    if !pattern.is_empty() { return "+name and -name entries take exact tool names, not patterns: $pattern" }
+    ""
+}
+
+fn error(mut a: Args, message: str) { a.diagnostics.push(Diagnostic { kind: "error", message: message.clone() }) }
+
+fn switch(mut a: Args, arg: str) -> bool {
+    if arg == "--help" || arg == "-h" { a.help = true }
+    else if arg == "--version" || arg == "-v" { a.version = true }
+    else if arg == "--continue" || arg == "-c" { a.cont = true }
+    else if arg == "--resume" || arg == "-r" { a.resume = true }
+    else if arg == "--no-session" { a.no_session = true }
+    else if arg == "--no-tools" || arg == "-nt" { a.no_tools = true }
+    else if arg == "--no-builtin-tools" || arg == "-nbt" { a.no_builtin = true }
+    else if arg == "--no-extensions" || arg == "-ne" { a.no_extensions = true }
+    else if arg == "--no-mcp" { a.no_mcp = true }
+    else if arg == "--no-skills" || arg == "-ns" { a.no_skills = true }
+    else if arg == "--no-prompt-templates" || arg == "-np" { a.no_templates = true }
+    else if arg == "--no-themes" { a.no_themes = true }
+    else if arg == "--codemode-titles" { a.codemode_titles = true }
+    else if arg == "--no-context-files" || arg == "-nc" { a.no_context = true }
+    else if arg == "--verbose" { a.verbose = true }
+    else if arg == "--approve" || arg == "-a" || arg == "--trust" { a.trust = .Some(true) }
+    else if arg == "--no-approve" || arg == "-na" { a.trust = .Some(false) }
+    else if arg == "--offline" { a.offline = true }
+    else { return false }
+    true
+}
+
+const VALUED: str = "--provider --model --api-key --system-prompt --append-system-prompt --session --session-id --fork --session-dir --models --tools -t --exclude-tools -xt --thinking --export --extension -e --skill --prompt-template --theme";
+
+fn valued(mut a: Args, arg: str, move value: str) {
+    if arg == "--provider" { a.provider = value }
+    else if arg == "--model" { a.model = value }
+    else if arg == "--api-key" { a.api_key = value }
+    else if arg == "--system-prompt" { a.system_prompt = value }
+    else if arg == "--append-system-prompt" { a.append.push(value) }
+    else if arg == "--session" { a.session = value }
+    else if arg == "--session-id" {
+        if value.is_empty() { error(mut a, "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character") }
+        a.session_id = value
+    }
+    else if arg == "--fork" { a.fork_of = value }
+    else if arg == "--session-dir" { a.session_dir = value }
+    else if arg == "--models" { a.models = .Some(list(value)) }
+    else if arg == "--tools" || arg == "-t" {
+        let names = list(value)
+        let wrong = tool_list_error(names)
+        if wrong.is_empty() { a.tools = .Some(names) } else { error(mut a, "$arg: $wrong") }
+    }
+    else if arg == "--exclude-tools" || arg == "-xt" { a.exclude = list(value) }
+    else if arg == "--thinking" {
+        if pi.model.known_level(value) { a.thinking = value }
+        else { a.diagnostics.push(Diagnostic { kind: "warning", message: "Invalid thinking level \"$value\". Valid values: off, minimal, low, medium, high, xhigh, max" }) }
+    }
+    else if arg == "--export" { a.export_from = value }
+    else if arg == "--extension" || arg == "-e" { a.extensions.push(value) }
+    else if arg == "--skill" { a.skills.push(value) }
+    else if arg == "--prompt-template" { a.templates.push(value) }
+    else { a.themes.push(value) }
+}
+
+pub fn parse(argv: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        let start = i
+        let next: Option<str> = if i + 1 < argv.len() { .Some(argv[i + 1].clone()) } else { .None }
+        i += 1
+        if arg == "--" {
+            while i < argv.len() {
+                if argv[i].starts_with("@") { a.files.push(argv[i][1..].clone()) } else { a.messages.push(argv[i].clone()) }
+                i += 1
+            }
+            break
+        }
+        if switch(mut a, arg) {}
+        else if arg == "--mode" {
+            let mode = next ?? "-"
+            if mode.starts_with("-") { error(mut a, "--mode requires text, json, or rpc") }
+            else {
+                i += 1
+                if mode == "text" || mode == "json" || mode == "rpc" { a.mode = mode }
+                else { error(mut a, "Invalid mode \"$mode\". Valid values: text, json, rpc") }
+            }
+        }
+        else if arg == "--name" || arg == "-n" {
+            if next is .Some(v) { a.name = .Some(v.clone()); i += 1 } else { error(mut a, "--name requires a value") }
+        }
+        else if VALUED.split(" ").contains(arg) && i < argv.len() {
+            valued(mut a, arg, argv[i].clone())
+            i += 1
+        }
+        else if arg == "-p" || arg == "--print" {
+            a.print = true
+            if next is .Some(v) {
+                if !v.starts_with("@") && (!v.starts_with("-") || v.starts_with("---")) { a.messages.push(v.clone()); i += 1 }
+            }
+        }
+        else if arg == "--start-mode" || arg.starts_with("--start-mode=") {
+            if arg.len() > 13 { a.start_mode = arg[13..].clone() }
+            else if next is .Some(v) && !v.starts_with("-") { a.start_mode = v.clone(); i += 1 }
+            else { error(mut a, "--start-mode requires a mode name") }
+        }
+        else if arg == "--use-theme" {
+            let theme = next ?? "-"
+            if theme.starts_with("-") { error(mut a, "--use-theme requires a theme name") } else { a.use_theme = theme; i += 1 }
+        }
+        else if arg == "--list-models" {
+            let search = next ?? "-"
+            if search.starts_with("-") || search.starts_with("@") { a.list_models = .Some("") } else { a.list_models = .Some(search); i += 1 }
+        }
+        else if arg == "--tui-mode" {
+            let mode = next ?? "-"
+            if mode == "regular" || mode == "fullscreen" { a.tui_mode = mode; i += 1 }
+            else if mode.starts_with("-") { error(mut a, "--tui-mode requires regular or fullscreen") }
+            else { i += 1; error(mut a, "Invalid TUI mode \"$mode\". Valid values: regular, fullscreen") }
+        }
+        else if arg.starts_with("@") { a.files.push(arg[1..].clone()) }
+        else if arg.starts_with("--") {
+            if (try arg.find("=")) is .Ok(at) { a.unknown.push((arg[2..at].clone(), .Some(arg[at + 1..].clone()))) }
+            else {
+                let value = next ?? "-"
+                if value.starts_with("-") || value.starts_with("@") { a.unknown.push((arg[2..].clone(), .None)) }
+                else { a.unknown.push((arg[2..].clone(), .Some(value))); i += 1 }
+            }
+        }
+        else if arg.starts_with("-") { error(mut a, "Unknown option: $arg") }
+        else { a.messages.push(arg.clone()) }
+        if RESUME_FLAGS.split(" ").contains(arg) { for k in start..i { a.resume_flags.push(argv[k].clone()) } }
+    }
+    a
+}
+
+/// Takes `--agent-dir <dir>` out wherever it stands before `--`; the last one wins.
+pub fn take_agent_dir(argv: Vec<str>) -> Result<(Vec<str>, Option<str>), str> {
+    let rest: Vec<str> = []
+    let dir: Option<str> = .None
+    let i: u64 = 0
+    while i < argv.len() {
+        if argv[i] == "--" {
+            while i < argv.len() { rest.push(argv[i].clone()); i += 1 }
+            break
+        }
+        if argv[i] != "--agent-dir" { rest.push(argv[i].clone()); i += 1; continue }
+        if i + 1 >= argv.len() || argv[i + 1].is_empty() { return .Err("--agent-dir requires a directory") }
+        dir = .Some(argv[i + 1].clone())
+        i += 2
+    }
+    .Ok((rest, dir))
+}
+
+/// Piped input, the text of the `@files` and the first message make the first prompt.
+pub fn initial_message(stdin: Option<str>, file_text: str, mut messages: Vec<str>) -> Option<str> {
+    let out = ""
+    let any = false
+    if stdin is .Some(s) { out.push(s.clone()); any = true }
+    if !file_text.is_empty() { out.push(file_text); any = true }
+    if messages.len() > 0 {
+        let first = messages.remove(0) ?? ""
+        out.push(first)
+        any = true
+    }
+    if any { .Some(out) } else { .None }
+}

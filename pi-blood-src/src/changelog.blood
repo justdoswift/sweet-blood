@@ -1,0 +1,174 @@
+namespace pi.changelog
+
+// `## [x.y.z]` sections of a CHANGELOG.md. As upstream's utils/changelog.ts (MIT).
+
+pub struct Entry { major: u64 = 0, minor: u64 = 0, patch: u64 = 0, content: str = "" }
+
+const REPO: str = "https://github.com/earendil-works/pi";
+
+fn digits(s: str, mut i: u64) -> Option<u64> {
+    let n: u64 = 0
+    let from = i
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' && i < from + 12 { n = n * 10 + (s.byte(i) - '0').to_u64(); i += 1 }
+    if i == from { .None } else { .Some(n) }
+}
+
+/// The `major.minor.patch` that starts at `i`.
+fn triple(s: str, mut i: u64) -> Option<Entry> {
+    let major = digits(s, mut i) ?? return .None
+    if i >= s.len() || s.byte(i) != '.' { return .None }
+    i += 1
+    let minor = digits(s, mut i) ?? return .None
+    if i >= s.len() || s.byte(i) != '.' { return .None }
+    i += 1
+    let patch = digits(s, mut i) ?? return .None
+    .Some(Entry { major, minor, patch })
+}
+
+fn heading(line: str) -> Option<Entry> {
+    let i: u64 = 2
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i == 2 { return .None }
+    if i < line.len() && line.byte(i) == '[' { i += 1 }
+    let at = i
+    triple(line, mut at)
+}
+
+pub fn entries(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let lines: Vec<str> = []
+    let open: Option<Entry> = .None
+    for line in text.split("\n") {
+        if line.starts_with("## ") {
+            if move open is .Some(e) { out.push(Entry { major: e.major, minor: e.minor, patch: e.patch, content: std.text.join(lines, "\n").trim() }) }
+            open = heading(line)
+            lines.clear()
+            if open.is_some() { lines.push(line.clone()) }
+        } else if open.is_some() {
+            lines.push(line.clone())
+        }
+    }
+    if move open is .Some(e) { out.push(Entry { major: e.major, minor: e.minor, patch: e.patch, content: std.text.join(lines, "\n").trim() }) }
+    out
+}
+
+/// An unreadable changelog has no entries; nothing is printed, as this runs under the terminal UI.
+pub fn read(path: str) -> Vec<Entry> needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(path) ?? return []
+    entries(text)
+}
+
+pub fn compare(a: Entry, b: Entry) -> i64 {
+    for (x, y) in [(a.major, b.major), (a.minor, b.minor), (a.patch, b.patch)] { if x != y { return if x < y { -1 } else { 1 } } }
+    0
+}
+
+/// The entries newer than the version last seen, or `.None` when that is no `major.minor.patch`. Only the
+/// leading numbers count, so a prerelease does not show the notes of its release again on every start.
+pub fn newer_than(all: Vec<Entry>, last: str) -> Option<Vec<Entry>> {
+    let t = last.trim()
+    let start: u64 = if t.starts_with("v") { 1 } else { 0 }
+    let seen = triple(t, mut start) ?? return .None
+    let out: Vec<Entry> = []
+    for e in all { if compare(e, seen) > 0 { out.push(Entry { major: e.major, minor: e.minor, patch: e.patch, content: e.content.clone() }) } }
+    .Some(out)
+}
+
+pub fn version(e: Entry) -> str { "${e.major}.${e.minor}.${e.patch}" }
+
+/// Pins the relative and floating links of a section to the release's tag.
+pub fn normalize_links(markdown: str, version: str) -> str {
+    let tag = if version.starts_with("v") { version.clone() } else { "v$version" }
+    let out = ""
+    let done: u64 = 0
+    let from: u64 = 0
+    while from < markdown.len() && pi.pkg.pos(markdown[from..].clone(), "](") is .Some(rel) {
+        let at = from + rel
+        from = at + 2
+        // Only `[text](target)` on one line is a link.
+        let open = markdown[0..at].rfind("[") ?? continue
+        let text = markdown[open + 1..at].clone()
+        if text.is_empty() || text.contains("\n") || text.contains("]") { continue }
+        let end = at + 2
+        while end < markdown.len() && markdown.byte(end) != ')' && markdown.byte(end) != ' ' && markdown.byte(end) != '\n' && markdown.byte(end) != '\t' { end += 1 }
+        if end == at + 2 || end == markdown.len() || !closes(markdown, end) { continue }
+        out.push(markdown[done..at + 2].clone())
+        out.push(target(markdown[at + 2..end].clone(), tag))
+        done = end
+        from = end
+    }
+    out.push(markdown[done..].clone())
+    out
+}
+
+/// Whether the link ends at `at`: `)`, or white space and a title before it.
+fn closes(s: str, at: u64) -> bool {
+    if s.byte(at) == ')' { return true }
+    let close = s.find_from(")", at) ?? return false
+    true
+}
+
+/// `a/./b/../c` without the dot segments; `..` that leaves the root stays.
+fn normalize(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && out.len() > 0 && out[out.len() - 1] != ".." { let _ = try out.pop(); continue }
+        out.push(part.clone())
+    }
+    let joined = std.text.join(out, "/")
+    if joined.is_empty() { "." } else if path.ends_with("/") { "$joined/" } else { joined }
+}
+
+fn scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ':' { return i > 0 }
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !letter && !(i > 0 && ((b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-')) { return false }
+    }
+    false
+}
+
+fn encode(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || "-_.!~*'();/?:@&=+$$,#".contains(std.text.from_scalar(b.to_u32()))
+        if keep { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte("0123456789ABCDEF".byte((b / 16).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((b % 16).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn target(raw: str, tag: str) -> str {
+    let t = raw.clone()
+    for owner in ["badlogic", "earendil-works"] {
+        let legacy = "https://github.com/$owner/pi-mono"
+        if t == legacy || t.starts_with("$legacy/") { t = "$REPO${t[legacy.len()..]}" }
+    }
+    for route in ["blob", "tree"] {
+        for branch in ["main", "master"] {
+            let floating = "$REPO/$route/$branch/"
+            if t.starts_with(floating) { t = "$REPO/$route/$tag/${t[floating.len()..]}" }
+        }
+    }
+    if t.starts_with("#") || t.starts_with("//") || scheme(t) { return t }
+    let fragment = ""
+    let query = ""
+    let path = t.clone()
+    if pi.pkg.pos(path, "#") is .Some(i) { fragment = path[i..].clone(); path = path[0..i].clone() }
+    if pi.pkg.pos(path, "?") is .Some(i) { query = path[i..].clone(); path = path[0..i].clone() }
+    if path.is_empty() { return t }
+    let clean = std.text.replace(path, "\\", "/")
+    let joined = if clean.starts_with("/") { normalize(clean) } else { normalize("packages/coding-agent/$clean") }
+    if joined == "." || joined == ".." || joined.starts_with("../") { return t }
+    let parts = joined.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() && parts.len() > 1 { last = parts[parts.len() - 2].clone() }
+    let route = if clean.ends_with("/") || !last.contains(".") { "tree" } else { "blob" }
+    "$REPO/$route/$tag/${encode(joined)}$query$fragment"
+}

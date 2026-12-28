@@ -1,0 +1,188 @@
+namespace pi.prompts
+
+/// A prompt template: `/name args` becomes its text.
+pub struct Template { name: str, about: str, hint: str = "", text: str, path: str = "" }
+
+pub struct Loaded { templates: Vec<Template> = [], diagnostics: Vec<pi.skills.Diagnostic> = [] }
+
+fn file(path: str, mut out: Loaded) needs { pi.World, std.tasks.Tasks } {
+    let base = pi.context.leaf(path)
+    let name = base[0..base.len() - 3].clone()
+    let text = std.sys.Fs.read_text(path) ?? { out.diagnostics.push(pi.skills.Diagnostic { kind: "warning", message: "failed to read prompt template file", path: path.clone() }); return }
+    let parsed = pi.frontmatter.parse(text)
+    let front = match parsed {
+        .Ok(f) => f,
+        .Err(e) => { out.diagnostics.push(pi.skills.Diagnostic { kind: "warning", message: e.clone(), path: path.clone() }); return },
+    }
+    if out.templates.find_index({ t => t.name == name }).is_some() { return }
+    let about = front.get("description") ?? ""
+    if about.is_empty() {
+        for line in front.body.split("\n") {
+            if line.trim().is_empty() { continue }
+            let n: u64 = 0
+            for c in line.chars() {
+                n += 1
+                if n <= 60 { std.text.push_char(mut about, c) }
+            }
+            if n > 60 { about.push("...") }
+            break
+        }
+    }
+    out.templates.push(Template { name, about, hint: front.get("argument-hint") ?? "", text: front.body.clone(), path: path.clone() })
+}
+
+/// Adds a `.md` file, or the ones directly in a directory. A name already loaded stays.
+pub fn add(at: str, mut out: Loaded) needs { pi.World, std.tasks.Tasks } {
+    let st = std.sys.Fs.stat(at) ?? return
+    if !(st.kind is .Dir) {
+        if at.ends_with(".md") { file(at, mut out) }
+        return
+    }
+    let entries = std.sys.Fs.list(at) ?? return
+    let names: Vec<str> = []
+    for e in entries { if e.name.ends_with(".md") { names.push(e.name.clone()) } }
+    names.sort()
+    for n in names {
+        let path = "$at/$n"
+        let s = std.sys.Fs.stat(path) ?? continue
+        if !(s.kind is .Dir) { file(path, mut out) }
+    }
+}
+
+fn space(c: std.text.Char) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Splits arguments at white space. A quote that starts an argument groups up to its partner, where
+/// a backslash keeps a quote as text; a quote without a partner is text.
+pub fn split_args(s: str) -> Vec<str> {
+    let all: Vec<std.text.Char> = []
+    for c in s.chars() { all.push(c) }
+    let out: Vec<str> = []
+    let cur = ""
+    let some = false
+    let quote: std.text.Char = 0
+    let quoted = false
+    let opened: u64 = 0
+    let literal: u64 = all.len()
+    let i: u64 = 0
+    while i < all.len() {
+        let c = all[i]
+        if quoted {
+            if c == 92 && i + 1 < all.len() && all[i + 1] == quote { std.text.push_char(mut cur, quote); i += 1 }
+            else if c == quote { quoted = false }
+            else { std.text.push_char(mut cur, c) }
+        } else if (c == 34 || c == 39) && !some && i != literal {
+            quote = c
+            quoted = true
+            opened = i
+            some = true
+        } else if space(c) {
+            if some { out.push(cur.clone()); cur = ""; some = false }
+        } else {
+            std.text.push_char(mut cur, c)
+            some = true
+        }
+        if quoted && i + 1 >= all.len() {
+            // Unclosed: read the quote character again as text.
+            quoted = false
+            literal = opened
+            cur = ""
+            some = false
+            i = opened
+            continue
+        }
+        i += 1
+    }
+    if some { out.push(cur) }
+    out
+}
+
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The number at `at` and where it ends; large ones stop growing, which is past every argument list.
+fn number(t: str, at: u64) -> (u64, u64) {
+    let i = at
+    let n: u64 = 0
+    while i < t.len() && digit(t.byte(i)) {
+        if n < 1000000000 { n = n * 10 + (t.byte(i) - '0').to_u64() }
+        i += 1
+    }
+    (n, i)
+}
+
+fn nth(args: Vec<str>, n: u64) -> str { if n >= 1 && n <= args.len() { args[n - 1].clone() } else { "" } }
+
+fn run(args: Vec<str>, from: u64, count: u64) -> str {
+    let out: Vec<str> = []
+    let i = if from == 0 { 0 } else { from - 1 }
+    while i < args.len() && out.len() < count { out.push(args[i].clone()); i += 1 }
+    std.text.join(out, " ")
+}
+
+/// The placeholder at `at` (just past a `$$`): its value and where it ends.
+fn placeholder(t: str, at: u64, args: Vec<str>, all: str) -> Option<(str, u64)> {
+    let rest = t[at..].clone()
+    if rest.starts_with("ARGUMENTS") { return .Some((all.clone(), at + 9)) }
+    if rest.starts_with("@") { return .Some((all.clone(), at + 1)) }
+    let (n, end) = number(t, at)
+    if end > at { return .Some((nth(args, n), end)) }
+    if !rest.starts_with("{") { return .None }
+    // `${@:N}` and `${@:N:L}`
+    if rest.starts_with("{@:") && !rest.starts_with("{@:-") {
+        let (from, a) = number(t, at + 3)
+        if a == at + 3 || a >= t.len() { return .None }
+        if t.byte(a) == '}' { return .Some((run(args, from, args.len()), a + 1)) }
+        if t.byte(a) != ':' { return .None }
+        let (count, b) = number(t, a + 1)
+        if b == a + 1 || b >= t.len() || t.byte(b) != '}' { return .None }
+        return .Some((run(args, from, count), b + 1))
+    }
+    // `${N:-default}`, also for `@` and `ARGUMENTS`
+    let first = at + 1
+    let (want, after) = number(t, first)
+    let named = t[first..].clone()
+    let target = if after > first { after }
+        else if named.starts_with("ARGUMENTS") { first + 9 }
+        else if named.starts_with("@") { first + 1 }
+        else { return .None }
+    let tail = t[target..].clone()
+    if !tail.starts_with(":-") { return .None }
+    let close = t.find_from("}", target + 2) ?? return .None
+    let value = if after > first { nth(args, want) } else { all.clone() }
+    let chosen = if value.is_empty() { t[target + 2..close].clone() } else { value }
+    .Some((chosen, close + 1))
+}
+
+/// Fills `$$1`, `$$@`, `$$ARGUMENTS`, `${N:-default}` and `${@:N:L}`. What goes in is not read again.
+pub fn substitute(t: str, args: Vec<str>) -> str {
+    let all = std.text.join(args, " ")
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '$' {
+            if placeholder(t, i + 1, args, all) is .Some(found) {
+                out.push(t[done..i])
+                out.push(found.0)
+                i = found.1
+                done = found.1
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(t[done..])
+    out
+}
+
+/// The text of the template that `/name args` calls, else `text` itself.
+pub fn expand(text: str, templates: Vec<Template>) -> str {
+    if !text.starts_with("/") { return text.clone() }
+    let end: u64 = 1
+    while end < text.len() && !blank(text.byte(end)) { end += 1 }
+    let name = text[1..end].clone()
+    let rest = text[end..].trim()
+    for t in templates { if t.name == name { return substitute(t.text, split_args(rest)) } }
+    text.clone()
+}

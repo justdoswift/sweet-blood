@@ -1,0 +1,241 @@
+namespace pi.chatgpt
+
+// The two sign-ins with a ChatGPT account, after upstream's `auth/oauth/openai-chatgpt.ts` (`openai`: every
+// sign-in registers a client of its own) and `openai-codex.ts` (`openai-codex`). Storage, the callback
+// server, PKCE and refresh are `pi.login`'s.
+
+const RESOURCE: str = "https://api.openai.com/v1";
+const DIRECT: str = "chatgpt.tokens.use.direct";
+const DEVICE_MS: u64 = 900000;
+
+pub fn provider(id: str) -> pi.login.Provider needs { std.sys.Env } {
+    let port = std.num.parse_u64(pi.login.url_of("PI_OAUTH_CALLBACK_PORT", "1455")) ?? 1455
+    let at = std.num.min<u64>(port, 65535).to_u16()
+    if id == "openai" {
+        let base = pi.login.url_of("PI_CHATGPT_AUTH_URL", "https://auth.openai.com")
+        return pi.login.Provider {
+            id: "openai", name: "OpenAI (ChatGPT subscription)", client_id: "dynamic_agent_client",
+            authorize: "$base/api/accounts/authorize", token: "$base/api/accounts/oauth/token",
+            scope: "openid profile email offline_access resource.invoke $DIRECT",
+            port: at, path: "/auth/callback", redirect_host: "127.0.0.1", skew_ms: 180000,
+        }
+    }
+    let base = pi.login.url_of("PI_CODEX_AUTH_URL", "https://auth.openai.com")
+    pi.login.Provider {
+        id: "openai-codex", name: "OpenAI (ChatGPT Plus/Pro)", client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        authorize: "$base/oauth/authorize", token: "$base/oauth/token", device: "$base/api/accounts/deviceauth/usercode",
+        scope: "openid profile email offline_access", port: at, path: "/auth/callback", skew_ms: 0,
+        extra: [("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"), ("originator", "pi")],
+    }
+}
+
+pub fn methods(id: str) -> Vec<(str, str)> {
+    if id == "openai" { return [("browser", "Sign in with ChatGPT")] }
+    [("browser", "Browser login (default)"), ("device_code", "Device code login (headless)")]
+}
+
+/// The credential a new sign-in makes, as `auth.json` text.
+pub fn sign_in(dir: str, p: pi.login.Provider, method: str, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    if p.id == "openai" { registered(dir, p, stop, tell, pasted) }
+    else if method == "device_code" { device(p, stop, tell) }
+    else { codex(p, stop, tell, pasted) }
+}
+
+fn local_listener(port: u16) -> Result<std.os.Fd, str> needs { pi.World, std.tasks.Tasks } {
+    let got = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})
+    match move got {
+        .Ok(fd) => { let _ = try std.sys.Net.set_nonblocking(fd, true); .Ok(move fd) }
+        .Err(_) => .Err("could not listen on port $port")
+    }
+}
+
+fn codex(p: pi.login.Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let secret = match pi.login.pkce() { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let state = pi.random_hex(16)
+    // OpenAI only redirects to the registered port. When another program holds it, the pasted address still works.
+    let listener = match local_listener(p.port) {
+        .Ok(fd) => move fd
+        .Err(_) => match local_listener(0) { .Ok(fd) => move fd, .Err(_) => return pi.login.unheard(p, secret, state, stop, tell, pasted) }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    defer pi.oauth.turn_away(listener)
+    let port = if p.port == 0 { std.sys.Net.local_port(listener) ?? return .Err("could not listen for the browser") } else { p.port }
+    let redirect = "http://localhost:$port${p.path}"
+    let url = pi.login.address(p.authorize, p, redirect, secret.challenge, state)
+    tell("Open this URL to sign in:\n  $url")
+    if p.open { pi.oauth.browse(url) }
+    pi.login.caught(listener, p, redirect, secret.verifier, state, stop, pasted)
+}
+
+// ---- Sign in with ChatGPT ----
+
+fn hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// The name OpenAI knows this installation by.
+pub fn host_id(device: str) -> Result<str, str> {
+    let fine = device.len() == 36
+    if fine {
+        for i in 0..36 {
+            let dash = i == 8 || i == 13 || i == 18 || i == 23
+            if (dash && device.byte(i) != '-') || (!dash && !hex(device.byte(i))) { fine = false }
+        }
+    }
+    if fine { .Ok("urn:uuid:${std.text.lower(device)}") } else { .Err("Sign in with ChatGPT requires a device ID (UUID) for this installation") }
+}
+
+/// The installation's `deviceId` in `settings.json`, made on first use.
+fn device_of(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let file = "$dir/settings.json"
+    let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "{}") ?? std.json.Value.Null
+    let have = pi.tool.text_at(v, "deviceId")
+    if !have.is_empty() { return have }
+    let raw = pi.random_hex(16)
+    let made = "${raw[0..8]}-${raw[8..12]}-4${raw[13..16]}-a${raw[17..20]}-${raw[20..32]}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let problem = pi.settings.put(file, ["deviceId"], pi.tool.quoted(made))
+    if problem.is_empty() { made } else { "" }
+}
+
+/// The code and the issued client ID out of the address the browser came back to.
+fn issued(address: str, state: str) -> Result<(str, str), str> {
+    let code = pi.oauth.query(address, "code")
+    if code.is_empty() { return .Err("Missing authorization code") }
+    let said = pi.oauth.query(address, "state")
+    if said.is_empty() { return .Err("Missing OAuth state") }
+    if said != state { return .Err("OAuth state mismatch") }
+    let client = pi.oauth.query(address, "client_id").trim()
+    if client.is_empty() { return .Err("OpenAI OAuth registration callback did not contain an issued client ID") }
+    .Ok((code, client))
+}
+
+fn pasted_address(line: str, redirect: str, state: str) -> Result<(str, str), str> {
+    let value = line.trim()
+    if !value.contains("://") { return .Err("Paste the full callback URL from the browser") }
+    if value != redirect && !value.starts_with("$redirect?") { return .Err("The pasted callback URL must start with $redirect") }
+    let error = pi.oauth.query(value, "error")
+    if !error.is_empty() { return .Err("ChatGPT authorization failed: $error") }
+    issued(value, state)
+}
+
+fn came_back(listener: std.os.Fd, p: pi.login.Provider, redirect: str, verifier: str, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 300000000000
+    while std.sys.Clock.now() < deadline && !stop.is_cancelled() {
+        let got = try pi.oauth.arrived(listener, p.path, state, 1, stop)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target, fd } = move came
+            let out = if !pi.oauth.query(target, "error").is_empty() {
+                Result<str, str>.Err("ChatGPT authorization failed: ${pi.oauth.query(target, "error")}")
+            } else { match issued(target, state) { .Ok(x) => exchanged(p, x.0, x.1, verifier, redirect), .Err(why) => Result<str, str>.Err(why.clone()) } }
+            pi.oauth.answer_page(move fd, "OpenAI", target, match out { .Ok(_) => "", .Err(why) => why.clone() })
+            return out
+        }
+        let .Some(line) = pasted() else { return .Err("Login cancelled") }
+        if !line.is_empty() {
+            return match pasted_address(line, redirect, state) { .Ok(x) => exchanged(p, x.0, x.1, verifier, redirect), .Err(why) => .Err(why.clone()) }
+        }
+    }
+    .Err(if stop.is_cancelled() { "Login cancelled" } else { "nobody signed in within 5 minutes" })
+}
+
+fn registered(dir: str, p: pi.login.Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let host = match host_id(device_of(dir)) { .Ok(h) => h.clone(), .Err(why) => return .Err(why.clone()) }
+    let secret = match pi.login.pkce() { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let state = pi.random_hex(32)
+    let listener = match local_listener(p.port) {
+        .Ok(fd) => move fd
+        .Err(_) => return .Err("Port ${p.port} is in use, probably by an unfinished login in another pi-blood session or by the Codex CLI. Cancel that login and try again.")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    defer pi.oauth.turn_away(listener)
+    let port = if p.port == 0 { std.sys.Net.local_port(listener) ?? return .Err("could not listen for the browser") } else { p.port }
+    let redirect = "http://127.0.0.1:$port${p.path}"
+    let asked = p.clone()
+    asked.extra = [("agent_name_hint", "Pi"), ("ext_agent_host_id", host), ("resource", RESOURCE), ("nonce", pi.random_hex(32))]
+    let url = pi.login.address(p.authorize, asked, redirect, secret.challenge, state)
+    tell("Open this URL to sign in:\n  $url")
+    if p.open { pi.oauth.browse(url) }
+    came_back(listener, p, redirect, secret.verifier, state, stop, pasted)
+}
+
+fn exchanged(p: pi.login.Provider, code: str, client: str, verifier: str, redirect: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let own = p.clone()
+    own.client_id = client.clone()
+    let pairs: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", redirect.clone()), ("resource", RESOURCE)]
+    let answer = match pi.login.grant(own, pairs) { .Ok(a) => a, .Err(why) => return .Err(why.clone()) }
+    if answer.status >= 300 { return .Err("OpenAI OAuth token request failed (${answer.status}): ${pi.login.refusal(answer)}") }
+    if pi.tool.text_at(answer.v, "id_token").trim().is_empty() { return .Err("OpenAI OAuth token response did not contain an ID token") }
+    credential(own, answer.v)
+}
+
+/// A token answer as the credential of the client `p.client_id`.
+pub fn credential(p: pi.login.Provider, v: std.json.Value) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    for name in ["access_token", "refresh_token", "scope"] {
+        if pi.tool.text_at(v, name).trim().is_empty() { return .Err("OpenAI OAuth token response has invalid $name") }
+    }
+    let life = pi.tool.count_at(v, "expires_in", 0)
+    if life == 0 { return .Err("OpenAI OAuth token response has invalid expires_in") }
+    let scopes: Vec<str> = []
+    let granted = false
+    for s in pi.tool.text_at(v, "scope").split(" ") {
+        if s.is_empty() { continue }
+        if s == DIRECT { granted = true }
+        scopes.push(pi.tool.quoted(s))
+    }
+    if !granted { return .Err("OpenAI OAuth grant did not include $DIRECT") }
+    .Ok("{\"type\":\"oauth\",\"access\":${pi.tool.quoted(pi.tool.text_at(v, "access_token"))},\"refresh\":${pi.tool.quoted(pi.tool.text_at(v, "refresh_token"))},\"expires\":${pi.now_ms() + life * 1000 - p.skew_ms},\"clientId\":${pi.tool.quoted(p.client_id)},\"scopes\":[${std.text.join(scopes, ",")}]}")
+}
+
+/// What a refresh of the stored credential `c` sends: `openai` uses the client issued to it at sign-in.
+pub fn refreshing(p: pi.login.Provider, c: std.json.Value) -> Result<(pi.login.Provider, Vec<(str, str)>), str> {
+    let used = p.clone()
+    let pairs: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", pi.tool.text_at(c, "refresh"))]
+    if p.id == "openai" {
+        let client = pi.tool.text_at(c, "clientId")
+        if client.trim().is_empty() { return .Err("Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT") }
+        used.client_id = client
+        pairs.push(("resource", RESOURCE))
+    }
+    .Ok((used, pairs))
+}
+
+// ---- Codex device code ----
+
+fn said(v: std.json.Value) -> str { if v.is_null() { "" } else { ": ${v.encode()}" } }
+
+/// Codex's own device flow: a user code, then an authorization code and its verifier to exchange.
+fn device(p: pi.login.Provider, stop: std.tasks.CancelSource, tell: str -> ()) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let base = p.authorize[0..p.authorize.len() - "/oauth/authorize".len()].clone()
+    let start = match pi.login.send(p.device, "{\"client_id\":${pi.tool.quoted(p.client_id)}}", true) { .Ok(a) => a, .Err(why) => return .Err(why.clone()) }
+    if start.status == 404 { return .Err("OpenAI Codex device code login is not enabled for this server. Use browser login or verify the server URL.") }
+    if start.status >= 300 { return .Err("OpenAI Codex device code request failed with status ${start.status}${said(start.v)}") }
+    let id = pi.tool.text_at(start.v, "device_auth_id")
+    let user = pi.tool.text_at(start.v, "user_code")
+    let interval: Option<u64> = .None
+    if start.v.get_view("interval") is .Some(x) {
+        interval = if x.as_str() is .Some(s) { Option.Some(std.num.parse_u64(s.trim()) ?? return .Err("Invalid OpenAI Codex device code response")) } else { x.as_u64() }
+    }
+    let .Some(seconds) = interval else { return .Err("Invalid OpenAI Codex device code response") }
+    if id.is_empty() || user.is_empty() { return .Err("Invalid OpenAI Codex device code response") }
+    tell(pi.login.device_prompt("$base/codex/device", user))
+    if p.open { pi.oauth.browse("$base/codex/device") }
+    let wait = std.num.max<u64>(1000, seconds * 1000)
+    let deadline = std.sys.Clock.now() + DEVICE_MS * 1000000
+    while std.sys.Clock.now() < deadline {
+        if stop.is_cancelled() { return .Err("Login cancelled") }
+        let got = match pi.login.send("$base/api/accounts/deviceauth/token", "{\"device_auth_id\":${pi.tool.quoted(id)},\"user_code\":${pi.tool.quoted(user)}}", true) { .Ok(a) => a, .Err(why) => return .Err(why.clone()) }
+        if got.status < 300 {
+            let code = pi.tool.text_at(got.v, "authorization_code")
+            let verifier = pi.tool.text_at(got.v, "code_verifier")
+            if code.is_empty() || verifier.is_empty() { return .Err("Invalid OpenAI Codex device auth token response") }
+            return pi.login.exchange(p, code, "$base/deviceauth/callback", verifier, "")
+        }
+        if got.status != 403 && got.status != 404 {
+            let why = ""
+            if got.v.get_view("error") is .Some(e) { why = if e.as_str() is .Some(s) { s } else { pi.tool.text_at(e, "code") } }
+            if why == "slow_down" { wait += 5000 }
+            else if why != "deviceauth_authorization_pending" { return .Err("OpenAI Codex device auth failed with status ${got.status}${said(got.v)}") }
+        }
+        if !pi.login.pause(wait, stop) { return .Err("Login cancelled") }
+    }
+    .Err("Device flow timed out")
+}

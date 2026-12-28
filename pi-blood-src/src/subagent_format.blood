@@ -1,0 +1,205 @@
+/// What the leader and the user read about subagents: status lines, summaries, results and notices.
+namespace pi.subagent
+
+pub fn icon(status: str) -> str {
+    if status == "completed" { "✓" } else if status == "failed" { "✗" } else if status == "aborted" { "⏹" }
+    else if status == "awaiting_parent" { "❓" } else if status == "queued" { "○" } else { "•" }
+}
+
+fn tokens(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tenths = (n + 50) / 100
+    if tenths % 10 == 0 { "${tenths / 10}k" } else { "${tenths / 10}.${tenths % 10}k" }
+}
+
+/// `cost` is in billionths of a dollar.
+fn dollars(cost: u64) -> str {
+    if cost == 0 { return "" }
+    if cost < 100000 { return "$$<0.0001" }
+    let units = (cost + 50000) / 100000
+    "$$${units / 10000}.${"${10000 + units % 10000}"[1..]}"
+}
+
+pub fn usage_line(u: pi.message.Usage, turns: u64) -> str {
+    let parts: Vec<str> = []
+    if turns > 0 { parts.push("$turns turn${if turns > 1 { "s" } else { "" }}") }
+    if u.input > 0 { parts.push("↑ ${tokens(u.input)}") }
+    if u.output > 0 { parts.push("↓ ${tokens(u.output)}") }
+    let cost = dollars(u.cost())
+    if !cost.is_empty() { parts.push(cost) }
+    std.text.join(parts, " · ")
+}
+
+fn duration(ms: u64) -> str {
+    let s = (ms + 500) / 1000
+    if s >= 60 { "${s / 60}m${s % 60}s" } else { "${s}s" }
+}
+
+fn timer(t: Task, now: u64) -> str {
+    if t.started_ms == 0 { return "–" }
+    let end = if t.ended_ms > 0 { t.ended_ms } else { now }
+    "${if t.done() { "" } else { "running " }}${duration(if end > t.started_ms { end - t.started_ms } else { 0 })}"
+}
+
+pub fn stats_line(t: Task, now: u64) -> str {
+    let usage = usage_line(t.usage, t.turns)
+    "${t.tool_calls} tools${if usage.is_empty() { "" } else { " · $usage" }} · ${timer(t, now)}"
+}
+
+pub fn model_tag(t: Task) -> str {
+    let parts: Vec<str> = []
+    for p in [t.provider.clone(), t.model.clone(), t.thinking.clone()] { if !p.is_empty() { parts.push(p.clone()) } }
+    if parts.is_empty() { "" } else { " [${std.text.join(parts, "/")}]" }
+}
+
+pub fn task_line(t: Task, now: u64) -> str { "${icon(t.status)} ${t.agent}${model_tag(t)} · ${stats_line(t, now)}" }
+
+fn noted(note: str) -> str { if pi.schema.code_points(note) > 240 { "${pi.discovery.take(note, 240)}…" } else { note.clone() } }
+
+pub fn compact_lines(run: Run, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in run.tasks {
+        out.push(task_line(t, now))
+        if !t.model_note.is_empty() { out.push("   ↳ Model: ${noted(t.model_note)}") }
+        if !t.tools_note.is_empty() { out.push("   ↳ Tools: ${noted(t.tools_note)}") }
+    }
+    out
+}
+
+/// The branch of a write task, what else touched its files, or why there is no branch.
+pub fn worktree_lines(t: Task, siblings: Vec<Task>) -> str {
+    let parts: Vec<str> = []
+    if !t.branch.is_empty() {
+        let files = if t.changed.is_empty() { "" } else { " (${t.changed.len()} file(s): ${cap(std.text.join(t.changed, ", "), 160)})" }
+        parts.push("Branch: ${t.branch}$files — merge with `git merge --no-ff ${t.branch}` after review.")
+        if !t.stacked_on.is_empty() { parts.push("Stacked on ${t.stacked_on} — contains that branch's commits, so merging this one brings both.") }
+        let overlap: Vec<str> = []
+        for s in siblings {
+            if s.id == t.id || s.branch.is_empty() || !s.stacked_on.is_empty() || !t.stacked_on.is_empty() { continue }
+            for f in s.changed { if t.changed.contains(f) { overlap.push("${s.id}:$f") } }
+        }
+        if !overlap.is_empty() { parts.push("CONFLICT RISK — sibling branches touched the same file(s): ${cap(std.text.join(overlap, ", "), 200)}") }
+    } else if t.isolation == "in-place" {
+        let why: str = if t.isolation_reason.is_empty() { "worktree unavailable" } else { t.isolation_reason.clone() }
+        parts.push("Applied IN PLACE (no branch) — $why. Review the working tree directly.")
+    }
+    if !t.worktree_error.is_empty() { parts.push("Worktree: ${t.worktree_error}") }
+    if parts.is_empty() { "" } else { "\n${std.text.join(parts, "\n")}" }
+}
+
+fn total(run: Run) -> (pi.message.Usage, u64) {
+    let u = pi.message.Usage {}
+    let turns: u64 = 0
+    for t in run.tasks { u.add(t.usage); turns += t.turns }
+    (u, turns)
+}
+
+fn count(run: Run, status: str) -> u64 {
+    let n: u64 = 0
+    for t in run.tasks { if t.status == status { n += 1 } }
+    n
+}
+
+/// A text cut to the output cap, and the finished tasks whose whole part it still shows.
+pub struct Shown { text: str, covered: Vec<str> }
+
+fn shown(full: str, ends: Vec<(str, u64)>) -> Shown {
+    let text = cap(full)
+    let kept: u64 = if text == full { full.len() } else { OUTPUT_CAP - 3 }
+    let covered: Vec<str> = []
+    for (id, end) in ends { if end <= kept { covered.push(id.clone()) } }
+    Shown { text, covered }
+}
+
+/// What `await_subagent` returns about a run.
+pub fn summary(run: Run) -> Shown {
+    let failed = count(run, "failed")
+    let aborted = count(run, "aborted")
+    let lines: Vec<str> = []
+    lines.push("Run ${run.id}: Subagents ${run.mode} ${if run.done() { "finished" } else { "running" }}: ${count(run, "completed")}/${run.tasks.len()} succeeded${if failed > 0 { ", $failed failed" } else { "" }}${if aborted > 0 { ", $aborted aborted" } else { "" }}.")
+    let (u, turns) = total(run)
+    let used = usage_line(u, turns)
+    if !used.is_empty() { lines.push("Usage: $used") }
+    let ends: Vec<(str, u64)> = []
+    for t in run.tasks {
+        let edge = if t.needs.is_empty() { " (${t.id})" } else { " (${t.id}, needs ${std.text.join(t.needs, ", ")})" }
+        let file = if t.agent_file.is_empty() { "" } else { " [${t.agent_file}]" }
+        let swap = if t.model_note.is_empty() { "" } else { "\nModel: ${t.model_note}" }
+        let tools = if t.tools_note.is_empty() { "" } else { "\nTools: ${t.tools_note}" }
+        let said = if !t.error.is_empty() { "\nError: ${t.error}" } else { "\n${cap(if t.final_text.is_empty() { "(no output)" } else { t.final_text })}" }
+        lines.push("\n## ${t.agent}$edge$file ${icon(t.status)}$swap$tools$said${worktree_lines(t, run.tasks)}")
+        ends.push((t.id.clone(), std.text.join(lines, "\n").len()))
+    }
+    shown(std.text.join(lines, "\n"), ends)
+}
+
+/// What `subagent_result` returns: every task, or the one with id `only`.
+pub fn result(run: Run, only: str) -> Shown {
+    let parts: Vec<str> = []
+    parts.push("Run ${run.id} — ${run.status}")
+    let ends: Vec<(str, u64)> = []
+    for t in run.tasks {
+        if !only.is_empty() && t.id != only { continue }
+        let branch = if !t.branch.is_empty() {
+            "\nBranch: ${t.branch}\n${if t.diff_stat.is_empty() { "(no diff available)" } else { t.diff_stat }}\nMerge after review: `git merge --no-ff ${t.branch}`"
+        } else if t.isolation == "in-place" {
+            "\nApplied IN PLACE (no branch) — ${if t.isolation_reason.is_empty() { "worktree unavailable" } else { t.isolation_reason }}. The changes are already in your working tree."
+        } else { "" }
+        let wrong = if t.worktree_error.is_empty() { "" } else { "\nWorktree: ${t.worktree_error}" }
+        let note = if t.model_note.is_empty() { "" } else { "\nModel: ${t.model_note}" }
+        let said = if !t.error.is_empty() { "Error: ${t.error}" } else if t.final_text.is_empty() { "(no output yet)" } else { t.final_text.clone() }
+        parts.push("\n## ${t.agent} ${icon(t.status)}\nGoal: ${cap(t.task, 300)}\n$said$branch$wrong$note\n${usage_line(t.usage, t.turns)}")
+        if t.done() { ends.push((t.id.clone(), std.text.join(parts, "\n").len())) }
+    }
+    shown(std.text.join(parts, "\n"), ends)
+}
+
+/// The wait ended, the run did not.
+pub fn interrupt_notice(run: Run) -> str {
+    let live: u64 = 0
+    for t in run.tasks { if !t.done() { live += 1 } }
+    if live == 0 { return "" }
+    "\n\nWAIT INTERRUPTED — run ${run.id} did NOT stop: $live task(s) still running and may keep acting. Stop them with subagent_cancel({ runId: \"${run.id}\" }) once this turn resumes, or /subagents peek then x on a task."
+}
+
+pub fn task_notice(run: Run, t: Task) -> str {
+    let detail = if t.error.is_empty() { cap(if t.final_text.is_empty() { "(no output)" } else { t.final_text }, 200) } else { t.error.clone() }
+    let branch = if t.branch.is_empty() { "" } else { " · branch ${t.branch}${if t.changed.is_empty() { "" } else { ", ${t.changed.len()} file(s)" }}" }
+    let file = if t.agent_file.is_empty() { "" } else { "\nAgent file: ${t.agent_file}${if t.model.is_empty() { "" } else { " (model ${t.model})" }}" }
+    let swap = if t.model_note.is_empty() { "" } else { "\nModel: ${t.model_note}" }
+    let tools = if t.tools_note.is_empty() { "" } else { "\nTools: ${t.tools_note}" }
+    let wrong = if t.worktree_error.is_empty() { "" } else { "\nWorktree: ${t.worktree_error}" }
+    let next = if t.status == "failed" && t.final_text.trim().is_empty() {
+        "Never started — stop and diagnose before spawning anything else: a config-level error (model, plan, auth, agent file) fails identically on every respawn."
+    } else if t.status == "completed" {
+        "Use subagent_result({ runId: \"${run.id}\", taskId: \"${t.id}\" }) for full output."
+    } else {
+        "Session file kept — resume_subagent({ runId: \"${run.id}\", taskId: \"${t.id}\", model?: ... }) revives it with full context. subagent_result for what it produced so far."
+    }
+    "Task ${t.agent} (${t.id}) ${t.status} in run ${run.id}: $detail$branch\nGoal: ${cap(t.task, 120)}$file$swap$tools$wrong\n$next"
+}
+
+/// For a completed task whose report was delivered and whose branch changed since.
+pub fn artifact_notice(run: Run, t: Task) -> str {
+    "Task ${t.agent} (${t.id}) completed in run ${run.id}; result already delivered.${worktree_lines(t, run.tasks)}\nUse subagent_result({ runId: \"${run.id}\", taskId: \"${t.id}\" }) for artifacts."
+}
+
+pub fn run_notice(run: Run, tasks: Vec<Task>) -> str {
+    let lines: Vec<str> = []
+    lines.push("Background subagent run ${run.id} ${run.status}: ${count(run, "completed")}/${run.tasks.len()} succeeded.")
+    for t in tasks { lines.push("- ${t.agent}: ${t.status}${if t.error.is_empty() { "" } else { " — ${cap(t.error, 200)}" }}${worktree_lines(t, run.tasks)}") }
+    lines.push("Use subagent_result({ runId: \"${run.id}\" }) for full output.")
+    std.text.join(lines, "\n")
+}
+
+pub fn ask_notice(run: str, task: str, agent: str, question: str, urgent: bool) -> str {
+    let reply = "reply_subagent({ runId: \"$run\", taskId: \"$task\", message: ... })"
+    if urgent { "[URGENT] Subagent $agent ($task) is blocked and cannot continue until you answer: $question\nAnswer now, before your next step, with $reply." }
+    else { "[not urgent] Subagent $agent ($task) asks: $question\nIt waits while you keep working — finish your current step first if you want, then answer with $reply." }
+}
+
+/// Several notices released together, as one message.
+pub fn batch(bodies: Vec<str>) -> str {
+    if bodies.len() == 1 { return bodies[0].clone() }
+    "${bodies.len()} subagent notices since your last turn:\n\n${std.text.join(bodies, "\n\n")}"
+}

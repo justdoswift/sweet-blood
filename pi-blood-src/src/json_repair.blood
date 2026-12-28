@@ -1,0 +1,67 @@
+namespace pi.json_repair
+
+fn hex_at(b: std.bytes.Bytes, c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Escapes raw control characters in strings and doubles backslashes before invalid escapes.
+pub fn repair(json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let i: u64 = 0
+    while i < json.len() {
+        let c = json.byte(i)
+        i += 1
+        if !inside || c == '"' {
+            if c == '"' { inside = !inside }
+            out.push_byte(c)
+            continue
+        }
+        if c == '\\' {
+            let next = if i < json.len() { json.byte(i) } else { 0 }
+            if next == 'u' && i + 5 <= json.len() {
+                let good = true
+                for k in i + 1..i + 5 { if !hex_at(out, json.byte(k)) { good = false } }
+                if good { out.push_byte(c); continue }
+            }
+            if next == '"' || next == '\\' || next == '/' || next == 'b' || next == 'f' || next == 'n' || next == 'r' || next == 't' {
+                out.push_byte(c); out.push_byte(next); i += 1
+                continue
+            }
+            out.push_str("\\\\")
+            continue
+        }
+        if c >= 0x20 { out.push_byte(c); continue }
+        out.push_str(if c == '\n' { "\\n" } else if c == '\r' { "\\r" } else if c == '\t' { "\\t" } else if c == 8 { "\\b" } else if c == 12 { "\\f" } else if c < 16 { "\\u000" } else { "\\u001" })
+        if c < 32 && c != '\n' && c != '\r' && c != '\t' && c != 8 && c != 12 { out.push_byte("0123456789abcdef".byte((c % 16).to_u64())) }
+    }
+    out.to_str() ?? json.clone()
+}
+
+/// Parses `json`, repairing it when it does not parse.
+pub fn parse(json: str) -> std.json.Value fails { std.json.Bad } {
+    let strict = try std.json.Value.parse(json)
+    match move strict {
+        .Ok(v) => v
+        .Err(e) => std.json.Value.parse(repair(json)) ?? fail e
+    }
+}
+
+/// The arguments of a finished tool call as a JSON object, and what is wrong with them: upstream's
+/// `parseToolCallArguments`. Cut-off JSON is never completed.
+pub fn tool_arguments(json: str) -> (str, str) {
+    if json.trim().is_empty() { return ("{}", "") }
+    let problem = ""
+    let strict = try std.json.Value.parse(json)
+    match move strict {
+        .Ok(v) => { if v.is_object() { return (json.clone(), "") } }
+        .Err(_) => {
+            let fixed = repair(json)
+            let again = try std.json.Value.parse(fixed)
+            match move again {
+                .Ok(v) => { if v.is_object() { return (fixed, "") } }
+                .Err(e) => problem = "Invalid JSON at byte ${e.at}"
+            }
+        }
+    }
+    if problem.is_empty() { problem = "Tool arguments must be a JSON object" }
+    ("{}", "$problem\n\nReceived arguments:\n$json")
+}

@@ -1,0 +1,274 @@
+/// Upstream's `cache-warmer.ts` and `cache-warming.ts`: one prompt cache entry is kept alive by sending its
+/// request again, capped at one output token, before it expires. Times are milliseconds the caller gives.
+///
+/// pi-blood refreshes while it waits for the user. It does not refresh while a run is busy with a tool.
+namespace pi.cache_warmer
+
+pub const MAX_AGE_MS: u64 = 3600000;
+pub const MAX_IDLE_MS: u64 = 1800000;
+/// Dollars a refresh must be expected to save.
+pub const MINIMUM: f64 = 0.05;
+const IDLE_PROBABILITY: f64 = 0.15;
+
+/// When to refresh: at 90% of the lifetime, with at least ten seconds left.
+pub fn delay_ms(ttl: u64) -> Option<u64> {
+    if ttl <= 10000 { return .None }
+    .Some(std.num.min<u64>(ttl * 9 / 10, ttl - 10000))
+}
+
+/// How long the entry a request writes lives, from the model's `promptCache` tier for its retention.
+/// `long` is what `PI_CACHE_RETENTION` asks when the request names none.
+pub fn ttl_ms(m: pi.model.Model, retention: str, long: bool) -> Option<u64> {
+    let tier = if retention.is_empty() { if long { "long" } else { "short" } } else { retention.clone() }
+    if tier == "none" { return .None }
+    let v = std.json.Value.parse(m.prompt_cache) ?? return .None
+    let seconds = v.get_view(tier) ?? return .None
+    seconds.as_u64().map({ move s => s * 1000 })
+}
+
+/// Anthropic's budget thinking takes its budget from the output limit, so a capped replay is another request.
+pub fn replayable(m: pi.model.Model, thinking: str) -> bool {
+    thinking == "off" || m.api != "anthropic-messages" || m.has("a")
+}
+
+/// Costs in dollars.
+@derive(Copy)
+pub struct Decision { idle: bool, warm_cost: f64 = 0.0, miss_cost: f64 = 0.0, probability: f64 = 1.0, savings: f64 = 0.0, available: bool = false, warm: bool = false }
+
+fn price(m: pi.model.Model, u: pi.message.Usage) -> f64 {
+    let priced = u
+    m.price(mut priced)
+    priced.cost().to_f64() / 1000000000.0
+}
+
+pub fn evaluate(m: pi.model.Model, prompt: u64, idle: bool) -> Decision {
+    let hit = price(m, pi.message.Usage { cache_read: prompt })
+    let miss = price(m, if m.cache_write > 0 { pi.message.Usage { cache_write: prompt } } else { pi.message.Usage { input: prompt } })
+    let warm_cost = price(m, pi.message.Usage { cache_read: prompt, output: 1 })
+    let miss_cost = if miss > hit { miss - hit } else { 0.0 }
+    let probability = if idle { IDLE_PROBABILITY } else { 1.0 }
+    let savings = probability * miss_cost - warm_cost
+    Decision { idle, warm_cost, miss_cost, probability, savings, available: prompt > 0 && (hit > 0.0 || miss > 0.0), warm: savings >= MINIMUM }
+}
+
+pub struct Run { model: pi.model.Model, request: pi.provider.Ask, mark: str = "", ttl: u64, delay: u64, started: u64, next: u64 = 0, deadline: u64 = 0, idle: bool = false, forced: bool = false }
+
+/// `state` is "inactive", "scheduled" or "refreshing"; `reason` says why nothing is scheduled.
+pub struct Status { state: str = "inactive", reason: str = "", next: u64 = 0, decision: Option<Decision> = .None, overridden: bool = false }
+
+pub struct Warmer { run: Option<Run> = .None, stopped: Status = Status { reason: "waiting for first request" } }
+
+pub fn Warmer.cancel(mut w: Warmer) { w.stop("inactive") }
+
+fn Warmer.stop(mut w: Warmer, reason: str) { w.halt(Status { reason: reason.clone() }) }
+
+fn Warmer.halt(mut w: Warmer, why: Status) { w.run = .None; w.stopped = why.clone() }
+
+/// Takes up the request just sent. `mark` names the conversation it was made from.
+pub fn Warmer.start(mut w: Warmer, mode: str, m: pi.model.Model, q: pi.provider.Ask, mark: str, long: bool, now: u64) {
+    w.run = .None
+    if mode == "off" { w.stop("cache warming disabled"); return }
+    if !replayable(m, q.thinking) { w.stop("request cannot be replayed safely"); return }
+    let .Some(ttl) = ttl_ms(m, q.cache, long) else { w.stop(if q.cache == "none" { "request disabled prompt caching" } else { "cache lifetime unavailable" }); return }
+    let .Some(delay) = delay_ms(ttl) else { w.stop("cache lifetime unavailable"); return }
+    w.run = .Some(Run { model: m.clone(), request: q.clone(), mark: mark.clone(), ttl, delay, started: now })
+    w.schedule(now)
+}
+
+fn Warmer.schedule(mut w: Warmer, now: u64) {
+    let .Some(run) = w.run else { return }
+    let r = run.clone()
+    r.forced = false
+    r.next = now + r.delay
+    // A late timer would pay the full price of a cache write, so half of the margin is all the slack.
+    r.deadline = r.next + (r.ttl - r.delay) / 2
+    let limit = r.started + if r.idle { MAX_IDLE_MS } else { MAX_AGE_MS }
+    if r.next > limit || now >= limit { w.stop(if r.idle { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" }); return }
+    w.run = .Some(move r)
+}
+
+/// The run that sent the request is over.
+pub fn Warmer.settled(mut w: Warmer, mode: str, now: u64) {
+    let .Some(run) = w.run else { return }
+    if mode == "streaming" { w.stop("agent run settled"); return }
+    let r = run.clone()
+    r.idle = true
+    let limit = r.started + MAX_IDLE_MS
+    let late = r.next > limit || now >= limit
+    w.run = .Some(move r)
+    if late { w.stop("30-minute idle safety limit reached") }
+}
+
+fn mode_reason(mode: str, idle: bool) -> str {
+    if mode == "off" { "cache warming disabled" } else if mode == "streaming" && idle { "agent run settled" } else { "" }
+}
+
+/// False, and the run ends, when the mode or the conversation changed under it. `current` is the
+/// conversation's mark now.
+fn Warmer.holds(mut w: Warmer, mode: str, current: str) -> bool {
+    let .Some(r) = w.run else { return false }
+    let why = mode_reason(mode, r.idle)
+    let same = r.mark == current
+    if !why.is_empty() { w.stop(why); return false }
+    if !same { w.stop("conversation context changed"); return false }
+    true
+}
+
+pub fn Warmer.status(w: Warmer, mode: str, current: str, prompt: u64) -> Status {
+    if mode == "off" { return Status { reason: "cache warming disabled" } }
+    let .Some(r) = w.run else { return w.stopped.clone() }
+    if r.mark != current { return Status { reason: "conversation context changed" } }
+    let decision = evaluate(r.model, prompt, r.idle)
+    if !decision.available { return Status { reason: "cache economics unavailable" } }
+    Status { state: "scheduled", next: r.next, decision: .Some(decision), overridden: r.forced }
+}
+
+pub fn Warmer.due(w: Warmer, now: u64) -> bool {
+    let .Some(r) = w.run else { return false }
+    now >= r.next
+}
+
+fn Warmer.in_time(mut w: Warmer, now: u64) -> bool {
+    let .Some(r) = w.run else { return false }
+    if now <= r.deadline { return true }
+    w.stop("cache refresh deadline missed")
+    false
+}
+
+/// The decision of a refresh that is due, `.None` when there is none to make.
+pub fn Warmer.consider(mut w: Warmer, mode: str, current: str, prompt: u64, now: u64) -> Option<Decision> {
+    if !w.due(now) || !w.holds(mode, current) || !w.in_time(now) { return .None }
+    let .Some(r) = w.run else { return .None }
+    .Some(evaluate(r.model, prompt, r.idle))
+}
+
+/// The model and request to send once `warm` was decided, by pi or by a handler. `.None` ends the run.
+pub fn Warmer.proceed(mut w: Warmer, mode: str, current: str, decision: Decision, warm: bool, now: u64) -> Option<(pi.model.Model, pi.provider.Ask)> {
+    if !w.holds(mode, current) || !w.in_time(now) { return .None }
+    let overridden = warm != decision.warm
+    if !warm {
+        let reason = if overridden { "stopped by extension" } else if decision.available { "expected savings below threshold" } else { "cache economics unavailable" }
+        w.halt(Status { reason, decision: .Some(decision.clone()), overridden })
+        return .None
+    }
+    let .Some(run) = w.run else { return .None }
+    let r = run.clone()
+    r.forced = overridden
+    let q = r.request.clone()
+    q.max_tokens = 1
+    q.max_retries = 0
+    // A refresh is the whole request again, and must not move the conversation's thread.
+    q.thread = "none"
+    let m = r.model.clone()
+    w.run = .Some(move r)
+    .Some((m, move q))
+}
+
+/// The note of the usage entry for the refresh under way.
+pub fn Warmer.note(w: Warmer) -> str {
+    let .Some(r) = w.run else { return "" }
+    if r.forced { "extension override" } else { "" }
+}
+
+pub fn Warmer.finished(mut w: Warmer, now: u64) { w.schedule(now) }
+
+fn dollars(v: f64) -> str {
+    let mills = ((if v < 0.0 { 0.0 - v } else { v }) * 1000.0 + 0.5).to_u64()
+    "${if v < 0.0 { "-" } else { "" }}$$${mills / 1000}.${"${1000 + mills % 1000}"[1..4]}"
+}
+
+fn economics(d: Decision) -> str {
+    if !d.available { return "cache economics unavailable" }
+    let percent = (d.probability * 100.0 + 0.5).to_u64()
+    "$percent% continuation probability${if d.idle { "" } else { " while agent is running" }}, expected savings ${dollars(d.savings)} ${if d.warm { ">=" } else { "<" }} ${dollars(MINIMUM)}"
+}
+
+fn when(next: u64, now: u64) -> str {
+    if next <= now { return "Decision now" }
+    let left = (next - now + 999) / 1000
+    let parts: Vec<str> = []
+    if left >= 3600 { parts.push("${left / 3600}h") }
+    if left % 3600 >= 60 { parts.push("${left % 3600 / 60}m") }
+    if left % 60 > 0 || parts.len() == 0 { parts.push("${left % 60}s") }
+    "Decision in ${std.text.join(parts, " ")}"
+}
+
+/// One line for `/session`.
+pub fn status_line(s: Status, now: u64) -> str {
+    let .Some(d) = s.decision else { return "Inactive (${s.reason})" }
+    if s.state == "inactive" && !d.available && !s.overridden { return "Inactive (${s.reason})" }
+    let details = if s.overridden { "extension override, ${economics(d)}" } else { "${economics(d)} -> ${if d.warm { "warm" } else { "stop" }}" }
+    if s.state == "inactive" { return "Stopped ($details)" }
+    if s.state == "refreshing" { return "Warming cache ($details)" }
+    "${when(s.next, now)} ($details)"
+}
+
+/// The transcript line of a refresh: its cost in billionths of a dollar, with at least three decimals.
+pub fn usage_line(cost: u64, note: str) -> str {
+    let micros = (cost + 500) / 1000
+    let part = "${1000000 + micros % 1000000}"[1..7]
+    let end = part.len()
+    while end > 3 && part.byte(end - 1) == '0' { end -= 1 }
+    "Cache warmed${if note.is_empty() { "" } else { " ($note)" }}: $$${micros / 1000000}.${part[0..end]}"
+}
+
+/// The conversation a request belongs to: its model, and the last compaction or context edit of the branch.
+pub fn mark(a: pi.agent.Agent) -> str {
+    let changed = ""
+    for i in a.session.path_to(a.session.leaf) {
+        let kind = a.session.entries[i].kind.clone()
+        if kind == "compaction" || kind == "context_edit" || kind == "branch_summary" { changed = a.session.entries[i].id.clone() }
+    }
+    let m = a.limits_model()
+    "${a.session.id} ${m.provider}/${m.id} $changed"
+}
+
+/// Prompt size of the latest real request of the branch, as the provider counted it.
+pub fn prompt_tokens(a: pi.agent.Agent) -> u64 {
+    let i = a.messages.len()
+    while i > 0 {
+        i -= 1
+        if a.messages[i] is .Assistant { reply } { return reply.usage.input + reply.usage.cache_read + reply.usage.cache_write }
+    }
+    0
+}
+
+pub fn now_ms() -> u64 needs { pi.Crew } { std.sys.Clock.now() / 1000000 }
+
+pub fn began(mut a: pi.agent.Agent, q: pi.provider.Ask) needs { pi.World, std.tasks.Tasks } {
+    let mode = pi.settings.Settings.load(a.host.dir).cache_warming()
+    let long = std.sys.Env.var("PI_CACHE_RETENTION") is .Some("long")
+    a.warmer.start(mode, a.model, q, mark(a), long, now_ms())
+}
+
+pub fn settled(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    a.warmer.settled(pi.settings.Settings.load(a.host.dir).cache_warming(), now_ms())
+}
+
+/// Sends the refresh that is due, if any. A `cache_warming_decision` handler can overrule pi. Returns the
+/// transcript line when the setting asks for it.
+/// Cancelling `stop` drops the request.
+pub fn tick(mut a: pi.agent.Agent, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } {
+    if !a.warmer.due(now_ms()) { return "" }
+    let set = pi.settings.Settings.load(a.host.dir)
+    let mode = set.cache_warming()
+    let d = a.warmer.consider(mode, mark(a), prompt_tokens(a), now_ms()) ?? return ""
+    let asked = a.ask_extensions("cache_warming_decision", "{\"type\":\"cache_warming_decision\",\"warmCost\":${d.warm_cost},\"missCost\":${d.miss_cost},\"continuationProbability\":${d.probability},\"action\":\"${if d.warm { "warm" } else { "stop" }}\"}")
+    let action = pi.tool.text_at(asked, "action")
+    let warm = if action.is_empty() { d.warm } else { action == "warm" }
+    let (m, q) = a.warmer.proceed(mode, mark(a), d, warm, now_ms()) ?? return ""
+    let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
+    // What the handler asked for while it decided.
+    a.flush(quiet)
+    let (got, _) = pi.login.stream(a.models, m, q, quiet)
+    quiet.close()
+    let note = a.warmer.note()
+    a.warmer.finished(now_ms())
+    if got.stop == pi.message.Stop.Error || got.stop == pi.message.Stop.Aborted { return "" }
+    let used = std.bytes.Bytes.new()
+    got.usage.put(mut used)
+    let served = if got.response_model.is_empty() { got.model.clone() } else { got.response_model.clone() }
+    let _ = a.session.add_usage("cache_warm", got.provider, served, used.to_str() ?? "{}", note)
+    a.usage.add(got.usage)
+    if set.notices().cache_warming { usage_line(got.usage.cost(), note) } else { "" }
+}

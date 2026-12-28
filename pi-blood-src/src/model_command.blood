@@ -1,0 +1,21 @@
+namespace pi.model_command
+
+// `/model <name>`: a name the saved lists do not have may be a newer model, so the lists are renewed once.
+
+const DEADLINE_NS: u64 = 15000000000
+
+/// The model `pattern` names. `tell` gets the status line and what went wrong with the refresh.
+pub fn find(mut a: pi.agent.Agent, pattern: str, tell: str -> ()) -> Option<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if pi.commands.find_model(a, pattern) is .Some(m) { return .Some(m.clone()) }
+    if a.scope.len() > 0 || std.sys.Env.var("PI_OFFLINE").is_some() { return .None }
+    tell("Refreshing model catalogs…")
+    let failed = pi.remote_catalog.refresh_all(a.models.dir, false, std.sys.Clock.now() + DEADLINE_NS)
+    if failed.any({ f => f.1 == pi.remote_catalog.LATE }) { tell("Model refresh timed out; searching cached models.") }
+    else if failed.len() > 0 {
+        let names: Vec<str> = []
+        for (name, _) in failed { names.push(name.clone()) }
+        tell("Could not refresh ${std.text.join(names, ", ")}; searching cached models.")
+    }
+    pi.commands.refresh(mut a)
+    pi.commands.find_model(a, pattern)
+}

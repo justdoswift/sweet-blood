@@ -1,0 +1,114 @@
+/// The sidecar beside the session file, `<session>.subagents.json`, that keeps runs across sessions.
+namespace pi.subagent
+
+pub fn sidecar(session_file: str) -> str {
+    if session_file.is_empty() { return "" }
+    "${if session_file.ends_with(".jsonl") { session_file[..session_file.len() - 6].clone() } else { session_file.clone() }}.subagents.json"
+}
+
+fn list(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in items { out.push(pi.tool.quoted(s)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn text(mut out: Vec<str>, name: str, value: str) { if !value.is_empty() { out.push("\"$name\":${pi.tool.quoted(value)}") } }
+
+fn encode_task(t: Task) -> str {
+    let f: Vec<str> = []
+    for (name, value) in [("id", t.id.clone()), ("agent", t.agent.clone()), ("task", t.task.clone()), ("cwd", t.cwd.clone()), ("status", t.status.clone()), ("prompt", t.prompt.clone()), ("agentFile", t.agent_file.clone()), ("model", t.model.clone()), ("provider", t.provider.clone()), ("thinking", t.thinking.clone()), ("modelNote", t.model_note.clone()), ("toolsNote", t.tools_note.clone()), ("finalText", t.final_text.clone()), ("error", t.error.clone()), ("sessionFile", t.session_file.clone()), ("branch", t.branch.clone()), ("stackedOn", t.stacked_on.clone()), ("diffStat", t.diff_stat.clone()), ("worktreeError", t.worktree_error.clone()), ("isolation", t.isolation.clone()), ("isolationReason", t.isolation_reason.clone()), ("lastActivity", t.activity.clone())] { text(mut f, name, value) }
+    for (name, value) in [("startedAt", t.started_ms), ("endedAt", t.ended_ms), ("toolCalls", t.tool_calls), ("turns", t.turns), ("wave", t.wave), ("maxRuntimeMs", t.max_runtime_ms)] { f.push("\"$name\":$value") }
+    f.push("\"needs\":${list(t.needs)}")
+    f.push("\"tools\":${list(t.tools)}")
+    f.push("\"changedFiles\":${list(t.changed)}")
+    let usage = std.bytes.Bytes.new()
+    t.usage.put(mut usage)
+    f.push("\"usage\":${usage.to_str() ?? "{}"}")
+    "{${std.text.join(f, ",")}}"
+}
+
+pub fn encode(runs: Vec<Run>) -> str {
+    let out: Vec<str> = []
+    for r in runs {
+        let tasks: Vec<str> = []
+        for t in r.tasks { tasks.push(encode_task(t)) }
+        out.push("{\"id\":${pi.tool.quoted(r.id)},\"mode\":${pi.tool.quoted(r.mode)},\"status\":${pi.tool.quoted(r.status)},\"notifyPerTask\":${r.notify_per_task},\"concurrency\":${r.concurrency},\"createdAt\":${r.created_ms},\"tasks\":[${std.text.join(tasks, ",")}]}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn decode_task(v: std.json.Value) -> Task {
+    Task {
+        id: pi.tool.text_at(v, "id"), agent: pi.tool.text_at(v, "agent"), task: pi.tool.text_at(v, "task"), cwd: pi.tool.text_at(v, "cwd"), status: pi.tool.text_at(v, "status"), prompt: pi.tool.text_at(v, "prompt"),
+        agent_file: pi.tool.text_at(v, "agentFile"), model: pi.tool.text_at(v, "model"), provider: pi.tool.text_at(v, "provider"), thinking: pi.tool.text_at(v, "thinking"), model_note: pi.tool.text_at(v, "modelNote"),
+        tools_note: pi.tool.text_at(v, "toolsNote"), final_text: pi.tool.text_at(v, "finalText"), error: pi.tool.text_at(v, "error"), session_file: pi.tool.text_at(v, "sessionFile"), branch: pi.tool.text_at(v, "branch"),
+        stacked_on: pi.tool.text_at(v, "stackedOn"), diff_stat: pi.tool.text_at(v, "diffStat"), worktree_error: pi.tool.text_at(v, "worktreeError"), isolation: pi.tool.text_at(v, "isolation"),
+        isolation_reason: pi.tool.text_at(v, "isolationReason"), activity: pi.tool.text_at(v, "lastActivity"), started_ms: pi.tool.count_at(v, "startedAt", 0), ended_ms: pi.tool.count_at(v, "endedAt", 0),
+        tool_calls: pi.tool.count_at(v, "toolCalls", 0), turns: pi.tool.count_at(v, "turns", 0), wave: pi.tool.count_at(v, "wave", 1), max_runtime_ms: pi.tool.count_at(v, "maxRuntimeMs", 0),
+        needs: pi.tool.strings_at(v, "needs"), tools: pi.tool.strings_at(v, "tools"), changed: pi.tool.strings_at(v, "changedFiles"),
+        usage: pi.message.Usage.read(v.get_view("usage").map({ move x => x.to_owned() }) ?? std.json.Value.Null),
+    }
+}
+
+/// The saved runs. What had not ended then is aborted now: its child is gone. A file that is not such a list gives
+/// no runs.
+pub fn decode(text: str, now: u64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let v = std.json.Value.parse(text) ?? return out
+    for i in 0..v.len() {
+        let .Some(r) = v.at_view(i).map({ move x => x.to_owned() }) else { continue }
+        let id = pi.tool.text_at(r, "id")
+        if id.is_empty() { continue }
+        let tasks: Vec<Task> = []
+        let interrupted = false
+        if r.get_view("tasks") is .Some(list_) {
+            for j in 0..list_.len() {
+                let .Some(x) = list_.at_view(j).map({ move y => y.to_owned() }) else { continue }
+                let t = decode_task(x)
+                if !t.done() {
+                    interrupted = true
+                    t.status = "aborted"
+                    if t.error.is_empty() { t.error = "Interrupted by session reload" }
+                    t.ended_ms = now
+                }
+                t.settled = true
+                tasks.push(t)
+            }
+        }
+        let status = pi.tool.text_at(r, "status")
+        if interrupted { status = "aborted" }
+        else if !over(status) { status = if tasks.any({ t => t.status == "failed" }) { "failed" } else if tasks.any({ t => t.status == "aborted" }) { "aborted" } else { "completed" } }
+        out.push(Run {
+            id, mode: pi.tool.text_at(r, "mode"), status, notify_per_task: pi.tool.flag_at(r, "notifyPerTask", true),
+            concurrency: pi.tool.count_at(r, "concurrency", DEFAULT_CONCURRENCY), created_ms: pi.tool.count_at(r, "createdAt", 0), tasks, ended: true,
+        })
+    }
+    out
+}
+
+/// Removes what a crash left of a half-written sidecar.
+pub fn sweep_temporary(file: str) needs { pi.Crew } {
+    let dir = file[..file.rfind("/") ?? 0].clone()
+    let name = file[dir.len() + 1..].clone()
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries { if e.name.starts_with("$name.") && e.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove("$dir/${e.name}") } }
+}
+
+/// Saves the runs if they changed. The newest 50 are kept.
+pub fn save_dirty(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { pi.Crew } {
+    let found: Option<(str, str)> = std.sync.Shared.with_mutex(board, { mut b =>
+        if !b.dirty { return .None }
+        b.dirty = false
+        let path = sidecar(b.env.session_file)
+        if path.is_empty() || b.runs.is_empty() { return .None }
+        let first = if b.runs.len() > 50 { b.runs.len() - 50 } else { 0 }
+        let kept: Vec<Run> = []
+        for i in first..b.runs.len() { kept.push(b.runs[i].clone()) }
+        .Some((path, encode(kept)))
+    })
+    let .Some((path, data)) = found else { return }
+    // Before the first answer the session has no file and no directory yet.
+    let parent = path[..path.rfind("/") ?? 0].clone()
+    if !parent.is_empty() { let _ = try std.sys.Fs.make_dir_all(parent) }
+    let _ = try pi.replace_private(path, std.bytes.of_str(data).view_of())
+}

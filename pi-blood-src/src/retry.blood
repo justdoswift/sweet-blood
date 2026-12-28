@@ -1,0 +1,86 @@
+/// Which failed replies are worth sending again, and which mean the context is too long.
+/// The patterns are upstream's `utils/retry.ts` and `utils/overflow.ts`. `^api_error:` is added because
+/// the Anthropic adapter here writes a stream error as `type: message`, not as the raw JSON upstream keeps.
+namespace pi.retry
+
+const LIMITS: str = r#"(?i)GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|"code"\s*:\s*"?1308($|[^0-9])|reached (your monthly|today's) .*?(allowance|limit)|Monthly Google AI Ultra allowance reached|is not available on the Google AI Ultra plan"#;
+
+const PASSING: str = r#"(?i)overloaded|server_busy|servers are currently busy|currently experiencing high demand|model is at capacity|admission ceiling|rate.?limit|too many requests|^throttling error:|rate increased too quickly|(^|[^a-z0-9])(429|500|502|503|504|520|524|525)($|[^a-z0-9])|service.?(is.?)?(temporarily.?)?unavailable|provider.?(is.?)?temporarily.?unavailable|server.?error|internal.?error|provider.?returned.?(an.?)?error|"type"\s*:\s*"api_error"|exceeded request buffer limit while retrying upstream|unable to forward upstream|upstream.?request.?failed|upstream_stream_read_error|stream was interrupted|http/?2 stream failed|upstream.?sse.?stream.?failed|network.?error|connection.?error|connection.?refused|connection.?lost|connection.?closed|other side closed|fetch failed|request to \S+ failed, reason:|getaddrinfo|(^|[^a-z0-9_])(ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)($|[^a-z0-9_])|connection reset by peer|ENOTFOUND|EAI_AGAIN|upstream.?connect|reset before headers|socket hang up|socket connection was closed|timed? out|timeout|terminated|schema_enforcement_failed|websocket.?closed|websocket.?error|websocket.?connection.?limit.?reached|ended without|stream ended before message_stop|stream ended before a terminal response event|http2 request did not get a response|provider finish_reason: error|provider stopped with: error|provider stopped with: malformed_response|returned an empty response|stopped before completing the response|stream disconnected before completion|cut short after the reply had begun|ended the response before it was complete|connection to the provider was reset|reported a failure while generating the response|pending stream has been canceled|retry delay|you can retry your request|try your request again|please retry your request|repeat the request later|ResourceExhausted|subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable|^api_error:"#;
+
+const TOO_LONG: str = r#"(?i)prompt (is )?too long|prompt exceeds max length|(^|[^a-z0-9_])request_too_large($|[^a-z0-9_])|decoded body exceeds \d+ bytes|input is too long for requested model|exceeds the context window|exceeds (the )?(model'?s )?maximum context length( of [\d,]+ tokens?|\s*\([\d,]+\))|context window exceeded|input token count.*exceeds the maximum|maximum prompt length is \d+|reduce the length of the messages|maximum context length is \d+ tokens|exceeds (the )?maximum allowed input length of [\d,]+ tokens?|input \(\d+ tokens\) is longer than the model'?s context length \(\d+ tokens\)|exceeds the limit of \d+|exceeds the available context size|greater than the context length|context window exceeds limit|exceeded model token limit|too large for model with \d+ maximum context length|prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?|model_context_window_exceeded|prompt too long; exceeded (max )?context length|range of input length should be|context[_ ]length[_ ]exceeded|too many tokens|token limit exceeded|^([\w -]+ API error \(413\):|(HTTP )?413(\s|:|$))"#;
+
+const NOT_TOO_LONG: str = r#"(?i)^(Throttling error|Service unavailable):|rate limit|too many requests"#;
+
+/// Cerebras answers a too long request without a body.
+const NO_BODY: str = r#"(?i)^(HTTP )?4(00|13)\s*:?\s*(status code)?\s*(\(no body\))?$"#;
+
+fn found(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? return false
+    m.is_match_bytes_at(text, 0)
+}
+
+pub fn retryable(error: str) -> bool { !error.is_empty() && !found(LIMITS, error) && found(PASSING, error) }
+
+/// Whether `r` failed, or silently lost input, because the request did not fit in `context` tokens.
+/// A `context` of 0 means unknown.
+pub fn overflowed(r: pi.message.Reply, context: u64) -> bool {
+    if r.stop == pi.message.Stop.Error && !r.error.is_empty() && !found(NOT_TOO_LONG, r.error) {
+        if found(TOO_LONG, r.error) || (r.provider == "cerebras" && found(NO_BODY, r.error)) { return true }
+    }
+    if context == 0 { return false }
+    let input = r.usage.input + r.usage.cache_read
+    if r.stop == pi.message.Stop.Stop { return input > context }
+    r.stop == pi.message.Stop.Length && r.usage.output == 0 && input * 100 >= context * 99
+}
+
+/// A length stop below the intended output limit may come from context pressure.
+pub fn recoverable_length(r: pi.message.Reply, desired: u64) -> bool {
+    r.stop == pi.message.Stop.Length && desired > 0 && r.usage.output < desired
+}
+
+/// `enabled`, `max_retries` and the delays are `settings.retry`.
+@derive(Copy)
+pub struct Policy { enabled: bool = true, max_retries: u64 = 3, base_ms: u64 = 2000, max_ms: u64 = 60000 }
+
+/// `base_ms * 2^(attempt-1)`, capped at `max_ms`.
+pub fn delay_ms(p: Policy, attempt: u64) -> u64 {
+    let d = p.base_ms
+    for _ in 1..attempt { if d >= p.max_ms { break }; d *= 2 }
+    std.num.min<u64>(d, p.max_ms)
+}
+
+pub enum Step {
+    /// Make the call and put its reply in the second argument. The other steps only report.
+    Call,
+    Scheduled { attempt: u64, max: u64, delay_ms: u64 },
+    Started,
+    Finished { success: bool, attempt: u64 },
+}
+
+/// Calls until a reply succeeds, is aborted, cannot pass with another try, or the retries are used up.
+/// `cancelled` waits the given milliseconds; true there gives an aborted reply.
+pub fn run(p: Policy, context: u64, blank: pi.message.Reply, on: (Step, mut pi.message.Reply) -> (), cancelled: u64 -> bool) -> pi.message.Reply {
+    let most = if p.enabled { p.max_retries } else { 0 }
+    let reply = blank.clone()
+    let attempt: u64 = 0
+    loop {
+        reply = blank.clone()
+        on(Step.Call, mut reply)
+        let failed = reply.stop == pi.message.Stop.Error
+        let aborted = reply.stop == pi.message.Stop.Aborted
+        if aborted || !failed || attempt >= most || !retryable(reply.error) || overflowed(reply, context) {
+            if attempt > 0 { on(Step.Finished { success: !failed && !aborted, attempt }, mut reply) }
+            return reply.clone()
+        }
+        attempt += 1
+        let wait = delay_ms(p, attempt)
+        on(Step.Scheduled { attempt, max: most, delay_ms: wait }, mut reply)
+        if cancelled(wait) {
+            on(Step.Finished { success: false, attempt }, mut reply)
+            reply.stop = pi.message.Stop.Aborted
+            reply.error = ""
+            return reply.clone()
+        }
+        on(Step.Started, mut reply)
+    }
+}

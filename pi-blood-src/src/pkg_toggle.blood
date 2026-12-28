@@ -1,0 +1,176 @@
+namespace pi.pkg
+
+// What `pi-blood config` writes when a resource is switched. As upstream's config-selector.ts (MIT): the
+// global mode flips a resource with `+` and `-` entries; the project mode cycles between what the user
+// settings say (inherit), load and unload.
+
+pub struct Row { kind: u64, resource: Resource }
+
+pub fn rows(r: Resolved) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for k in 0..TYPES.len() { for x in r.kinds[k] { out.push(Row { kind: k, resource: x.clone() }) } }
+    out
+}
+
+fn scope_of(x: Resource) -> str { if x.meta.scope == "project" { "project" } else { "user" } }
+
+/// What a settings entry calls the resource when it is written in `scope`.
+fn Manager.pattern(m: Manager, x: Resource, scope: str) -> str {
+    let own = scope_of(x)
+    if x.meta.origin == "package" { return relative(if x.meta.base_dir.is_empty() { parent(x.path) } else { x.meta.base_dir.clone() }, x.path) }
+    if scope != own || x.meta.source == "builtin" { return x.path.clone() }
+    relative(if x.meta.base_dir.is_empty() { m.base_dir(own) } else { x.meta.base_dir.clone() }, x.path)
+}
+
+fn target_of(entry: str) -> str { if is_override(entry) { entry[1..].clone() } else { entry.clone() } }
+
+/// Whether the user settings alone switch the resource on.
+fn Manager.inherited(m: Manager, kind: u64, x: Resource) -> bool needs { pi.World, std.tasks.Tasks } {
+    let plain = Manager.new(m.cwd, m.dir, m.home, false)
+    plain.builtins = m.builtins.clone()
+    for other in plain.resolve("skip").kinds[kind] { if other.path == x.path { return other.enabled } }
+    scope_of(x) != "user" || x.enabled
+}
+
+/// Switches `x`. `local` writes the project settings. Returns "" or what went wrong.
+pub fn Manager.toggle(mut m: Manager, kind: u64, x: Resource, local: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let package = x.meta.origin == "package"
+    if !local {
+        let scope = scope_of(x)
+        let pattern = m.pattern(x, scope)
+        let mark = "${if x.enabled { "-" } else { "+" }}$pattern"
+        if package { return m.set_package_entry(x, kind, scope, pattern, .Some(mark)) }
+        let next: Vec<str> = []
+        for e in m.entries_of(scope, kind) { if target_of(e) != pattern { next.push(e.clone()) } }
+        next.push(mark)
+        return m.set_entries(scope, kind, next)
+    }
+    let base = m.inherited(kind, x)
+    let pattern = m.pattern(x, if package { scope_of(x) } else { "project" })
+    let names: Vec<str> = [pattern.clone()]
+    if !package {
+        names.push(x.path.clone())
+        names.push(relative(m.base_dir("project"), x.path))
+        if !x.meta.base_dir.is_empty() { names.push(relative(x.meta.base_dir, x.path)) }
+    }
+    let state = m.override_state(x, kind, names)
+    let next = if state == "inherit" { if base { "unload" } else { "load" } }
+        else if state == "unload" { if base { "load" } else { "inherit" } }
+        else { if base { "inherit" } else { "unload" } }
+    let mark: Option<str> = if next == "inherit" { .None } else { .Some("${if next == "load" { "+" } else { "-" }}$pattern") }
+    if package { return m.set_package_entry(x, kind, "project", pattern, mark) }
+    let global = scope_of(x) == "user"
+    let out: Vec<str> = []
+    for e in m.entries_of("project", kind) {
+        if is_override(e) && names.contains(target_of(e)) { continue }
+        if next == "inherit" && global && target_of(e) == pattern { continue }
+        out.push(e.clone())
+    }
+    if mark is .Some(added) {
+        // Project entries name inherited files to override them. Built-in paths need no entry.
+        if global && x.meta.source != "builtin" && !out.contains(pattern) { out.push(pattern.clone()) }
+        out.push(added.clone())
+    }
+    m.set_entries("project", kind, out)
+}
+
+fn Manager.override_state(m: Manager, x: Resource, kind: u64, names: Vec<str>) -> str {
+    let entries: Vec<str> = []
+    let empty_unloads = false
+    if x.meta.origin == "package" {
+        let found = m.package_at(x, "project") ?? return "inherit"
+        if !found.object { return "inherit" }
+        entries = found.filters[kind].clone() ?? return "inherit"
+        empty_unloads = found.autoload
+    } else {
+        entries = m.entries_of("project", kind).clone()
+    }
+    if entries.len() == 0 && empty_unloads { return "unload" }
+    let state = "inherit"
+    for e in entries.clone() {
+        if !names.contains(target_of(e)) { continue }
+        state = if e.starts_with("!") || e.starts_with("-") { "unload" } else { "load" }
+    }
+    state
+}
+
+fn Manager.entries_of(m: Manager, scope: str, kind: u64) -> Vec<str> {
+    let set = if scope == "project" { m.project.entries.clone() } else { m.global.entries.clone() }
+    set[kind].clone()
+}
+
+fn array(list: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for e in list { out.push(pi.tool.quoted(e)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn Manager.set_entries(mut m: Manager, scope: str, kind: u64, list: Vec<str>) -> str needs { pi.World, std.tasks.Tasks } {
+    let problem = pi.settings.put(m.settings_path(scope), [TYPES[kind]], array(list))
+    m.reload()
+    problem
+}
+
+/// Whether the settings entry `source` of `scope` is the package the resource came from.
+fn Manager.same_source(m: Manager, x: Resource, source: str, scope: str) -> bool {
+    if x.meta.source == source { return true }
+    let a = parse_source(x.meta.source)
+    let b = parse_source(source)
+    a.kind is .Local && b.kind is .Local && m.resolve_from(a.path, m.base_dir(scope_of(x))) == m.resolve_from(b.path, m.base_dir(scope))
+}
+
+fn Manager.package_at(m: Manager, x: Resource, scope: str) -> Option<Package> {
+    for p in if scope == "project" { m.project.packages.clone() } else { m.global.packages.clone() } {
+        if m.same_source(x, p.source, scope) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Puts `mark` in place of the entries about `pattern` in the package's filter for `kind`; an entry left
+/// without filters becomes a plain source again, or goes when it only changed a user package.
+fn Manager.set_package_entry(mut m: Manager, x: Resource, kind: u64, scope: str, pattern: str, mark: Option<str>) -> str needs { pi.World, std.tasks.Tasks } {
+    let list = if scope == "project" { m.project.packages.clone() } else { m.global.packages.clone() }
+    let at: Option<u64> = .None
+    for i in 0..list.len() { if at.is_none() && m.same_source(x, list[i].source, scope) { at = .Some(i) } }
+    if at.is_none() {
+        if scope != "project" || mark.is_none() { return "" }
+        let source = x.meta.source.clone()
+        let s = parse_source(source)
+        if s.kind is .Local {
+            let rel = relative(m.base_dir("project"), m.resolve_from(s.path, m.base_dir(scope_of(x))))
+            source = if rel.is_empty() { "." } else { rel }
+        }
+        let raw = "{\"source\":${pi.tool.quoted(source)},\"autoload\":false}"
+        list.push(package_of(std.json.Value.parse(raw) ?? std.json.Value.Null) ?? return "cannot write $source")
+        at = .Some(list.len() - 1)
+    }
+    let index = at ?? 0
+    let found = list[index].clone()
+    let entries: Vec<str> = []
+    if found.object { for e in found.filters[kind].clone() ?? Vec.new<str>() { if target_of(e) != pattern { entries.push(e.clone()) } } }
+    if mark is .Some(added) { entries.push(added.clone()) }
+
+    let members: Vec<str> = []
+    let filtered = !entries.is_empty()
+    if found.object {
+        let v = std.json.Value.parse(found.raw) ?? std.json.Value.Null
+        if v is .Object { keys, values } {
+            for i in 0..values.len() {
+                if keys[i] == TYPES[kind] { continue }
+                if keys[i] == TYPES[0] || keys[i] == TYPES[1] || keys[i] == TYPES[2] || keys[i] == TYPES[3] { filtered = true }
+                members.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}")
+            }
+        }
+    } else {
+        members.push("\"source\":${pi.tool.quoted(found.source)}")
+    }
+    if !entries.is_empty() { members.push("${pi.tool.quoted(TYPES[kind])}:${array(entries)}") }
+
+    let next: Vec<str> = []
+    for i in 0..list.len() {
+        if i != index { next.push(list[i].raw.clone()) }
+        else if filtered { next.push("{${std.text.join(members, ",")}}") }
+        else if found.autoload { next.push(pi.tool.quoted(found.source)) }
+    }
+    m.save(scope, next)
+}

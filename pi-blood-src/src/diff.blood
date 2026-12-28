@@ -1,0 +1,210 @@
+/// Line diffs as jsdiff 8 makes them, so the edit tool's `diff` and `patch` match upstream byte for byte.
+namespace pi.diff
+
+/// A run of lines that were added, removed or kept. Every line keeps its line break.
+pub struct Part { added: bool, removed: bool, lines: Vec<str> }
+
+pub fn lines_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let d: [u8] = s
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        out.push(s[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// `count` lines of one kind; `before` is the run ahead of it, or -1.
+@derive(Copy)
+struct Run { count: u64, added: bool, removed: bool, before: i64 }
+
+/// The furthest point reached on one diagonal; `live` is false where there is none.
+@derive(Copy)
+struct Path { live: bool, old: i64, last: i64 }
+
+fn step(mut runs: Vec<Run>, p: Path, added: bool, removed: bool, ahead: i64) -> Path {
+    if p.last >= 0 {
+        let r = runs[p.last.to_u64()]
+        if r.added == added && r.removed == removed {
+            runs.push(Run { count: r.count + 1, added, removed, before: r.before })
+            return Path { live: true, old: p.old + ahead, last: runs.len().to_i64() - 1 }
+        }
+    }
+    runs.push(Run { count: 1, added, removed, before: p.last })
+    Path { live: true, old: p.old + ahead, last: runs.len().to_i64() - 1 }
+}
+
+/// Follows equal lines from `p`; returns the path and the last new line it reached.
+fn common(mut runs: Vec<Run>, p: Path, old: Vec<u64>, new: Vec<u64>, k: i64) -> (Path, i64) {
+    let x = p.old
+    let y = x - k
+    let n: u64 = 0
+    while y + 1 < new.len().to_i64() && x + 1 < old.len().to_i64() && old[(x + 1).to_u64()] == new[(y + 1).to_u64()] {
+        x += 1
+        y += 1
+        n += 1
+    }
+    let last = p.last
+    if n > 0 {
+        runs.push(Run { count: n, added: false, removed: false, before: last })
+        last = runs.len().to_i64() - 1
+    }
+    (Path { live: true, old: x, last }, y)
+}
+
+/// The shortest edit script between two lists of line numbers, as the runs ending it.
+fn walk_graph(mut runs: Vec<Run>, old: Vec<u64>, new: Vec<u64>) -> i64 {
+    let olds = old.len().to_i64()
+    let news = new.len().to_i64()
+    let most = olds + news
+    let best: Vec<Path> = []
+    for _ in 0..(2 * most + 3).to_u64() { best.push(Path { live: false, old: 0, last: -1 }) }
+    let mid = most + 1
+    let (first, y) = common(mut runs, Path { live: true, old: -1, last: -1 }, old, new, 0)
+    if first.old + 1 >= olds && y + 1 >= news { return first.last }
+    best[mid.to_u64()] = first
+    let low = 0 - most - 1
+    let high = most + 1
+    for length in 1..most + 1 {
+        let k = std.num.max<i64>(low, 0 - length)
+        while k <= std.num.min<i64>(high, length) {
+            let at = (mid + k).to_u64()
+            let removing = best[at - 1]
+            let adding = best[at + 1]
+            let can_add = adding.live && adding.old - k >= 0 && adding.old - k < news
+            let can_remove = removing.live && removing.old + 1 < olds
+            if !can_add && !can_remove {
+                best[at] = Path { live: false, old: 0, last: -1 }
+                k += 2
+                continue
+            }
+            let base = if !can_remove || (can_add && removing.old < adding.old) {
+                step(mut runs, adding, true, false, 0)
+            } else {
+                step(mut runs, removing, false, true, 1)
+            }
+            let (p, reached) = common(mut runs, base, old, new, k)
+            if p.old + 1 >= olds && reached + 1 >= news { return p.last }
+            best[at] = p
+            if p.old + 1 >= olds { high = std.num.min<i64>(high, k - 1) }
+            if reached + 1 >= news { low = std.num.max<i64>(low, k + 1) }
+            k += 2
+        }
+    }
+    -1
+}
+
+fn number(mut ids: Map<str, u64>, s: str) -> u64 {
+    if ids.lookup_str(s) is .Some(n) { return n }
+    let n = ids.len()
+    ids.insert(s.clone(), n)
+    n
+}
+
+pub fn lines(old: str, new: str) -> Vec<Part> {
+    let a = lines_of(old)
+    let b = lines_of(new)
+    let ids: Map<str, u64> = Map.new()
+    let x: Vec<u64> = []
+    for s in a { x.push(number(mut ids, s)) }
+    let y: Vec<u64> = []
+    for s in b { y.push(number(mut ids, s)) }
+    let runs: Vec<Run> = []
+    let at = walk_graph(mut runs, x, y)
+    let chain: Vec<Run> = []
+    while at >= 0 {
+        chain.push(runs[at.to_u64()])
+        at = runs[at.to_u64()].before
+    }
+    let out: Vec<Part> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let r = chain[k]
+        let part: Vec<str> = []
+        for n in 0..r.count { part.push(if r.removed { a[i + n].clone() } else { b[j + n].clone() }) }
+        if !r.added { i += r.count }
+        if !r.removed { j += r.count }
+        out.push(Part { added: r.added, removed: r.removed, lines: part })
+    }
+    out
+}
+
+pub struct Hunk { old_start: u64, old_count: u64, new_start: u64, new_count: u64, lines: Vec<str> }
+
+fn marked(mut out: Vec<str>, mark: str, lines: Vec<str>, from: u64, to: u64) {
+    for i in from..to { out.push("$mark${lines[i]}") }
+}
+
+/// Hunks with `context` unchanged lines around each change.
+pub fn hunks(parts: Vec<Part>, context: u64) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let open = false
+    let old_start: u64 = 0
+    let new_start: u64 = 0
+    let range: Vec<str> = []
+    let old_line: u64 = 1
+    let new_line: u64 = 1
+    let total = parts.len() + 1
+    for i in 0..parts.len() {
+        let n = parts[i].lines.len()
+        if parts[i].added || parts[i].removed {
+            if !open {
+                open = true
+                old_start = old_line
+                new_start = new_line
+                if i > 0 {
+                    let have = parts[i - 1].lines.len()
+                    let take = std.num.min<u64>(context, have)
+                    marked(mut range, " ", parts[i - 1].lines, have - take, have)
+                    old_start -= take
+                    new_start -= take
+                }
+            }
+            marked(mut range, if parts[i].added { "+" } else { "-" }, parts[i].lines, 0, n)
+            if parts[i].added { new_line += n } else { old_line += n }
+        } else {
+            if open {
+                if n <= context * 2 && i + 2 < total {
+                    marked(mut range, " ", parts[i].lines, 0, n)
+                } else {
+                    let size = std.num.min<u64>(n, context)
+                    marked(mut range, " ", parts[i].lines, 0, size)
+                    out.push(Hunk { old_start, old_count: old_line - old_start + size, new_start, new_count: new_line - new_start + size, lines: range })
+                    open = false
+                    range = []
+                }
+            }
+            old_line += n
+            new_line += n
+        }
+    }
+    if open { out.push(Hunk { old_start, old_count: old_line - old_start, new_start, new_count: new_line - new_start, lines: range }) }
+    for h in 0..out.len() {
+        let tidy: Vec<str> = []
+        for l in out[h].lines {
+            if l.ends_with("\n") { tidy.push(l[..l.len() - 1].clone()) } else {
+                tidy.push(l.clone())
+                tidy.push("\\ No newline at end of file")
+            }
+        }
+        out[h].lines = tidy
+    }
+    out
+}
+
+/// A unified patch with file headers only.
+pub fn format(path: str, list: Vec<Hunk>) -> str {
+    let out = "--- $path\n+++ $path\n"
+    for h in list {
+        let a = if h.old_count == 0 { h.old_start - 1 } else { h.old_start }
+        let b = if h.new_count == 0 { h.new_start - 1 } else { h.new_start }
+        out.push("@@ -$a,${h.old_count} +$b,${h.new_count} @@\n")
+        for l in h.lines { out.push(l); out.push("\n") }
+    }
+    out
+}

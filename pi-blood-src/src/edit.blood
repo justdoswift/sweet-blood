@@ -1,0 +1,471 @@
+namespace pi.edit
+
+pub struct Edit { old: str, new: str }
+
+/// `edit` is the index of the edit at fault, `total` how many there are: messages name the index only among several.
+@derive(Eq, Show)
+pub enum Refusal {
+    Empty { edit: u64, total: u64 },
+    Missing { edit: u64, total: u64 },
+    Repeated { edit: u64, total: u64, count: u64 },
+    Overlap { first: u64, second: u64 },
+    Unchanged { total: u64 },
+    Lines,
+}
+
+pub fn Refusal.explain(r: Refusal, path: str) -> str {
+    match r {
+        .Empty { edit, total } => if total == 1 { "oldText must not be empty in $path." } else { "edits[$edit].oldText must not be empty in $path." },
+        .Missing { edit, total } => if total == 1 {
+            "Could not find the exact text in $path. The old text must match exactly including all whitespace and newlines."
+        } else {
+            "Could not find edits[$edit] in $path. The oldText must match exactly including all whitespace and newlines."
+        },
+        .Repeated { edit, total, count } => if total == 1 {
+            "Found $count occurrences of the text in $path. The text must be unique. Please provide more context to make it unique."
+        } else {
+            "Found $count occurrences of edits[$edit] in $path. Each oldText must be unique. Please provide more context to make it unique."
+        },
+        .Overlap { first, second } => "edits[$first] and edits[$second] overlap in $path. Merge them into one edit or target disjoint regions.",
+        .Unchanged { total } => if total == 1 {
+            "No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        } else {
+            "No changes made to $path. The replacements produced identical content."
+        },
+        .Lines => "Cannot preserve unchanged lines because the base content has a different line count.",
+    }
+}
+
+pub fn to_lf(s: str) -> str {
+    if !s.contains("\r") { return s.clone() }
+    std.text.replace(std.text.replace(s, "\r\n", "\n"), "\r", "\n")
+}
+
+/// What JavaScript's `trimEnd` removes.
+pub fn js_space(c: std.text.Char) -> bool {
+    (c >= 0x9 && c <= 0xd) || c == 0x20 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+fn trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = s.floor_char_boundary(end - 1)
+        if !js_space(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[..end].clone()
+}
+
+fn plain(c: std.text.Char) -> str {
+    if c >= 0x2018 && c <= 0x201b { return "'" }
+    if c >= 0x201c && c <= 0x201f { return "\"" }
+    if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { return "-" }
+    if c == 0xa0 || (c >= 0x2002 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 { return " " }
+    std.text.from_scalar(c)
+}
+
+/// Text as models tend to retype it: compatibility forms folded, no trailing spaces on lines, plain quotes,
+/// dashes and spaces.
+pub fn fuzzy(text: str) -> str {
+    let folded = pi.unicode.nfkc(text)
+    let out = std.bytes.Bytes.with_capacity(folded.len())
+    let first = true
+    for line in folded.split("\n") {
+        if !first { out.push_byte('\n') }
+        first = false
+        let t = trim_end(line)
+        if pi.unicode.ascii(t) { out.push_str(t) } else { for c in t.chars() { out.push_str(plain(c)) } }
+    }
+    out.to_str() ?? ""
+}
+
+/// `len` bytes at `at` of the text it was matched in become `new`.
+pub struct Change { edit: u64 = 0, at: u64, len: u64, new: str }
+
+/// `changes` are sorted and do not overlap; applied to `base` they give `new`.
+pub struct Applied { base: str, new: str, changes: Vec<Change> }
+
+fn index_of(text: str, needle: str) -> Option<u64> {
+    let at = std.bytes.find(text, 0, text.len(), needle)
+    if needle.is_empty() { return .Some(0) }
+    if at < text.len() { .Some(at) } else { .None }
+}
+
+/// UTF-16 code units, as JavaScript counts a string.
+fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+fn occurrences(text: str, needle: str) -> u64 {
+    if needle.is_empty() { return std.num.max<u64>(units(text), 1) - 1 }
+    let n: u64 = 0
+    let at = std.bytes.find(text, 0, text.len(), needle)
+    while at < text.len() {
+        n += 1
+        at = std.bytes.find(text, at + needle.len(), text.len(), needle)
+    }
+    n
+}
+
+fn splice(text: str, changes: Vec<Change>, offset: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for c in changes {
+        let at = c.at - offset
+        out.push_bytes(bytes[from..at])
+        out.push_str(c.new)
+        from = at + c.len
+    }
+    out.push_bytes(bytes[from..])
+    out.to_str() ?? ""
+}
+
+/// Where each line of `text` starts, and the length of `text` at the end.
+fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    for line in pi.diff.lines_of(text) {
+        at += line.len()
+        out.push(at)
+    }
+    out
+}
+
+/// Replacements matched against the folded `base` become replacements of whole lines of `original`, so every line
+/// that no edit touches keeps its bytes.
+fn widen(original: str, base: str, changes: Vec<Change>) -> Vec<Change> fails { Refusal } {
+    let was = line_starts(original)
+    let now = line_starts(base)
+    if was.len() != now.len() { fail Refusal.Lines }
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    while i < changes.len() {
+        let first = line_of(now, changes[i].at)
+        let end = last_line(now, first, changes[i].at + changes[i].len)
+        let group: Vec<Change> = [changes[i].clone()]
+        i += 1
+        while i < changes.len() && line_of(now, changes[i].at) < end {
+            end = std.num.max<u64>(end, last_line(now, line_of(now, changes[i].at), changes[i].at + changes[i].len))
+            group.push(changes[i].clone())
+            i += 1
+        }
+        out.push(Change { edit: group[0].edit, at: was[first], len: was[end] - was[first], new: splice(base[now[first]..now[end]], group, now[first]) })
+    }
+    out
+}
+
+fn line_of(starts: Vec<u64>, at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 2 < starts.len() && starts[i + 1] <= at { i += 1 }
+    i
+}
+
+/// One past the last line a range ending at `end` touches.
+fn last_line(starts: Vec<u64>, first: u64, end: u64) -> u64 {
+    let i = first
+    while i + 2 < starts.len() && starts[i + 1] < end { i += 1 }
+    i + 1
+}
+
+/// Applies edits to text whose line breaks are all `\n`. Every edit is matched against that text, never against
+/// another edit's result. When some text is not there exactly, the whole run matches in the folded form.
+pub fn apply_normalized(content: str, edits: Vec<Edit>) -> Applied fails { Refusal } {
+    let total = edits.len()
+    let olds: Vec<str> = []
+    let news: Vec<str> = []
+    for e in edits {
+        olds.push(to_lf(e.old))
+        news.push(to_lf(e.new))
+    }
+    for i in 0..total { if olds[i].is_empty() { fail Refusal.Empty { edit: i, total } } }
+    let loose = false
+    // An edit found only in the folded form moves the whole run there; one found nowhere does not.
+    let near = ""
+    for old in olds {
+        if index_of(content, old) is .Some(_) { continue }
+        if near.is_empty() { near = fuzzy(content) }
+        if index_of(near, fuzzy(old)) is .Some(_) { loose = true }
+    }
+    let base = if loose { fuzzy(content) } else { content.clone() }
+    let folded = fuzzy(base)
+    let changes: Vec<Change> = []
+    for i in 0..total {
+        let want = fuzzy(olds[i])
+        let at: u64 = 0
+        let len = olds[i].len()
+        if index_of(base, olds[i]) is .Some(found) { at = found } else {
+            let .Some(found) = index_of(folded, want) else { fail Refusal.Missing { edit: i, total } }
+            at = found
+            len = want.len()
+        }
+        let count = occurrences(folded, want)
+        if count > 1 { fail Refusal.Repeated { edit: i, total, count } }
+        changes.push(Change { edit: i, at, len, new: news[i].clone() })
+    }
+    changes.sort_by({ (a: Change, b: Change) -> Ordering => a.at.cmp(b.at).then(a.edit.cmp(b.edit)) })
+    for i in 1..changes.len() {
+        if changes[i - 1].at + changes[i - 1].len > changes[i].at {
+            fail Refusal.Overlap { first: changes[i - 1].edit, second: changes[i].edit }
+        }
+    }
+    let done = if loose { widen(content, base, changes)? } else { changes }
+    let new = splice(content, done, 0)
+    if new == content { fail Refusal.Unchanged { total } }
+    Applied { base: content.clone(), new, changes: done }
+}
+
+/// The line break of the line holding `at`: its own, or the one before for an unterminated last line. A lone CR
+/// counts only in files without any LF.
+fn ending_at(text: str, at: u64) -> str {
+    let d: [u8] = text
+    let feed = std.bytes.find_byte(d, at, d.len(), '\n')
+    if feed >= d.len() {
+        feed = std.num.min<u64>(at, d.len())
+        while feed > 0 && d[feed - 1] != '\n' { feed -= 1 }
+        if feed == 0 { return if text.contains("\r") { "\r" } else { "\n" } }
+        feed -= 1
+    }
+    if feed > 0 && d[feed - 1] == '\r' { "\r\n" } else { "\n" }
+}
+
+/// Appends `part`, keeping a CR at the seam from merging with a LF into one line break.
+fn join(mut out: std.bytes.Bytes, part: [u8]) {
+    if part.len() == 0 { return }
+    if out.len() > 0 && out.view_of()[out.len() - 1] == '\r' && part[0] == '\n' { out.push_byte('\n') }
+    out.push_bytes(part)
+}
+
+/// The original offset of offset `at` in the LF text: a CRLF before it counts for one more byte.
+fn shift(d: [u8], mut next: u64, mut before: u64, at: u64) -> u64 {
+    while next < d.len() && next - before < at {
+        before += 1
+        next = std.bytes.find(d, next + 2, d.len(), "\r\n")
+    }
+    at + before
+}
+
+/// Applies changes matched in `to_lf(original)` to `original` itself. Text outside them keeps its bytes; line
+/// breaks in new text get the ending of the line where the change starts.
+pub fn apply_to_original(original: str, changes: Vec<Change>) -> str {
+    let d: [u8] = original
+    let before: u64 = 0
+    let next = std.bytes.find(d, 0, d.len(), "\r\n")
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let from: u64 = 0
+    for c in changes {
+        let start = shift(d, mut next, mut before, c.at)
+        join(mut out, d[from..start])
+        let ending = ending_at(original, start)
+        join(mut out, if ending == "\n" { c.new.clone() } else { std.text.replace(c.new, "\n", ending) })
+        from = shift(d, mut next, mut before, c.at + c.len)
+    }
+    join(mut out, d[from..])
+    out.to_str() ?? ""
+}
+
+/// The edited file, its byte order mark and line endings kept, with what changed for the diff.
+pub fn apply_file(raw: str, edits: Vec<Edit>) -> (str, Applied) fails { Refusal } {
+    let bom = if raw.starts_with("\u{feff}") { "\u{feff}" } else { "" }
+    let content = raw[bom.len()..].clone()
+    let normal = to_lf(content)
+    let done = apply_normalized(normal, edits)?
+    let body = if content == normal { done.new.clone() } else { apply_to_original(content, done.changes) }
+    ("$bom$body", done)
+}
+
+pub fn apply(src: str, edits: Vec<Edit>) -> str fails { Refusal } { apply_file(src, edits)?.0 }
+
+/// Lines as `split("\n")` counts them.
+fn line_count(s: str) -> u64 { newlines(s) + 1 }
+
+fn newlines(s: str) -> u64 {
+    let n: u64 = 0
+    let d: [u8] = s
+    for b in d { if b == '\n' { n += 1 } }
+    n
+}
+
+fn row(mut out: Vec<str>, mark: str, number: u64, width: u64, line: str) {
+    let n = "$number"
+    while n.len() < width { n = " $n" }
+    out.push("$mark$n ${if line.ends_with("\n") { line[..line.len() - 1].clone() } else { line.clone() }}")
+}
+
+fn skipped(width: u64) -> str {
+    let pad = ""
+    while pad.len() < width { pad.push(" ") }
+    " $pad ..."
+}
+
+/// Appends the display diff of `parts`: numbered lines, `context` of them around changes, `...` for the rest.
+fn show(mut out: Vec<str>, mut first: u64, parts: Vec<pi.diff.Part>, old_at: u64, new_at: u64, width: u64, context: u64) {
+    let old = old_at
+    let new = new_at
+    let changed = false
+    for i in 0..parts.len() {
+        let n = parts[i].lines.len()
+        if parts[i].added || parts[i].removed {
+            if first == 0 { first = new }
+            for line in parts[i].lines {
+                if parts[i].added { row(mut out, "+", new, width, line); new += 1 }
+                else { row(mut out, "-", old, width, line); old += 1 }
+            }
+            changed = true
+            continue
+        }
+        let leads = changed
+        let trails = i + 1 < parts.len() && (parts[i + 1].added || parts[i + 1].removed)
+        changed = false
+        let head: u64 = 0
+        let tail: u64 = 0
+        if leads && trails && n <= context * 2 { head = n }
+        else {
+            if leads { head = std.num.min<u64>(n, context) }
+            if trails { tail = std.num.min<u64>(n - head, context) }
+        }
+        for k in 0..head { row(mut out, " ", old + k, width, parts[i].lines[k]) }
+        if (leads || trails) && head + tail < n { out.push(skipped(width)) }
+        for k in n - tail..n { row(mut out, " ", old + k, width, parts[i].lines[k]) }
+        old += n
+        new += n
+    }
+}
+
+/// The display diff of two whole texts, with the first changed line of the new one (0 when nothing changed).
+pub fn display(old: str, new: str, context: u64 = 4) -> (str, u64) {
+    let out: Vec<str> = []
+    let first: u64 = 0
+    let width = "${std.num.max<u64>(line_count(old), line_count(new))}".len()
+    show(mut out, mut first, pi.diff.lines(old, new), 1, 1, width, context)
+    (std.text.join(out, "\n"), first)
+}
+
+pub fn patch(path: str, old: str, new: str, context: u64 = 4) -> str {
+    pi.diff.format(path, pi.diff.hunks(pi.diff.lines(old, new), context))
+}
+
+/// Unchanged lines diffed on each side of a change.
+const MARGIN: u64 = 32;
+
+/// Byte ranges of the old and new text around one or more changes, with their first lines counted from 0.
+struct Window { old_start: u64, old_end: u64, old_line: u64, new_start: u64, new_end: u64, new_line: u64 }
+
+fn line_start(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && d[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+/// Diffs only around the changes, so the cost follows the size of the change and not of the file.
+fn windows(base: str, changes: Vec<Change>) -> Vec<Window> {
+    let d: [u8] = base
+    let out: Vec<Window> = []
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    let more_lines: u64 = 0
+    let less_lines: u64 = 0
+    let cursor: u64 = 0
+    let line: u64 = 0
+    for c in changes {
+        let match_end = c.at + c.len
+        let start = line_start(d, c.at)
+        for _ in 0..MARGIN {
+            if start == 0 { break }
+            start = line_start(d, start - 1)
+        }
+        let end = match_end
+        for i in 0..=MARGIN {
+            if end >= d.len() { break }
+            let from = if i == 0 { std.num.max<u64>(if match_end > 0 { match_end - 1 } else { 0 }, c.at) } else { end }
+            end = std.num.min<u64>(std.bytes.find_byte(d, from, d.len(), '\n') + 1, d.len())
+        }
+        let add = c.new.len()
+        let add_lines = newlines(c.new)
+        let drop_lines = newlines(base[c.at..match_end])
+        let last = out.len()
+        if last > 0 && start <= out[last - 1].old_end {
+            out[last - 1].old_end = std.num.max<u64>(out[last - 1].old_end, end)
+            out[last - 1].new_end = out[last - 1].old_end + grown + add - shrunk - c.len
+        } else {
+            line += newlines(base[cursor..start])
+            cursor = start
+            out.push(Window {
+                old_start: start, old_end: end, old_line: line,
+                new_start: start + grown - shrunk, new_end: end + grown + add - shrunk - c.len,
+                new_line: line + more_lines - less_lines,
+            })
+        }
+        grown += add
+        shrunk += c.len
+        more_lines += add_lines
+        less_lines += drop_lines
+    }
+    out
+}
+
+/// The `diff`, `patch` and `firstChangedLine` of an edit.
+pub struct Diff { diff: str, patch: str, first: u64 }
+
+pub fn diff(path: str, done: Applied, context: u64 = 4) -> Diff {
+    let width = "${std.num.max<u64>(line_count(done.base), line_count(done.new))}".len()
+    let marker = skipped(width)
+    let out: Vec<str> = []
+    let hunks: Vec<pi.diff.Hunk> = []
+    let first: u64 = 0
+    for w in windows(done.base, done.changes) {
+        let parts = pi.diff.lines(done.base[w.old_start..w.old_end], done.new[w.new_start..w.new_end])
+        let shown: Vec<str> = []
+        show(mut shown, mut first, parts, w.old_line + 1, w.new_line + 1, width, context)
+        let skip: u64 = if out.len() > 0 && out[out.len() - 1] == marker && shown.len() > 0 && shown[0] == marker { 1 } else { 0 }
+        for i in skip..shown.len() { out.push(shown[i].clone()) }
+        for h in move pi.diff.hunks(parts, context) {
+            let moved = h.clone()
+            moved.old_start += w.old_line
+            moved.new_start += w.new_line
+            hunks.push(moved)
+        }
+    }
+    Diff { diff: std.text.join(out, "\n"), patch: pi.diff.format(path, hunks), first }
+}
+
+/// A single edit given where the list is expected, or a list given as JSON text.
+fn single(v: std.json.Value) -> bool {
+    v.get_view("oldText") is .Some(a) && a.as_str() is .Some(_) && v.get_view("newText") is .Some(b) && b.as_str() is .Some(_)
+}
+
+/// Repairs the argument shapes some models send: `edits` as JSON text or as one object, and the old top-level
+/// `oldText`/`newText` pair.
+pub fn prepare(args: str) -> str {
+    let v = std.json.Value.parse(args) ?? return args.clone()
+    if v.get_view("path") is .None && v.get_view("edits") is .None && v.get_view("oldText") is .None { return args.clone() }
+    let list = ""
+    let fixed = false
+    if v.get_view("edits") is .Some(e) {
+        list = e.encode()
+        if e.as_str() is .Some(text) {
+            if (try std.json.Value.parse(text)) is .Ok(inner) {
+                if text.trim().starts_with("[") { list = inner.encode(); fixed = true }
+                else if single(inner) { list = "[${inner.encode()}]"; fixed = true }
+            }
+        } else if single(e) { list = "[${e.encode()}]"; fixed = true }
+    }
+    let legacy = single(v)
+    if !fixed && !legacy { return args.clone() }
+    if legacy {
+        let one = "{\"oldText\":${pi.tool.quoted(pi.tool.text_at(v, "oldText"))},\"newText\":${pi.tool.quoted(pi.tool.text_at(v, "newText"))}}"
+        let t = list.trim()
+        list = if !t.starts_with("[") { "[$one]" } else if t == "[]" { "[$one]" } else { "${t[..t.len() - 1]},$one]" }
+    }
+    let out = "{\"edits\":$list"
+    let names: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys[i].clone()) } }
+    for key in names {
+        if key == "edits" || (legacy && (key == "oldText" || key == "newText")) { continue }
+        out.push(",${pi.tool.quoted(key)}:${pi.tool.raw_at(v, key)}")
+    }
+    out.push("}")
+    out
+}

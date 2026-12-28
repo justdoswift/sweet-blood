@@ -1,0 +1,112 @@
+namespace pi.agent
+
+// Putting another session in front: `/new`, `/resume`, `/fork`, `/clone`, `/import` and their RPC and extension
+// forms. Extensions hear the old one end and the new one start.
+
+/// Why a fork did not happen, or the text of the message it forked before.
+@derive(Eq, Show)
+pub enum Forked {
+    Done { text: str },
+    Cancelled,
+    Refused { why: str },
+}
+
+/// Names the session and tells whoever listens. A name is one line.
+pub fn Agent.rename(mut a: Agent, name: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let _ = a.session.set_name(name)
+    a.name = a.session.name()
+    a.tell(io, "{\"type\":\"session_info_changed\",\"name\":${pi.tool.quoted(a.name)}}")
+}
+
+/// Ends the session in front and starts `next`. A session of another directory moves the work there.
+pub fn Agent.replace_session(mut a: Agent, move next: pi.session.Session, reason: str) needs { pi.World, std.tasks.Tasks } {
+    let previous = a.session.path.clone()
+    let next = move next
+    let _ = a.ask_extensions("session_shutdown", "{\"type\":\"session_shutdown\",\"reason\":\"$reason\",\"targetSessionFile\":${pi.tool.quoted(next.path)}}")
+    let there = !next.cwd.is_empty() && (std.sys.Fs.exists(next.cwd) ?? false)
+    let moved = there && next.cwd != a.host.cwd
+    if moved { a.sessions = pi.session.follow(a.sessions, a.host.cwd, next.cwd); a.host.cwd = next.cwd.clone() } else if !there { next.cwd = a.host.cwd.clone() }
+    let mode = a.detach_mode()
+    a.session = next
+    if moved {
+        a.load_resources()
+        a.trust()
+        a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.composed)
+    }
+    a.replay()
+    a.tps.clear()
+    a.goal_restore()
+    a.attach_mode(mode)
+    a.read_settings()
+    a.host.renew_extensions()
+    let _ = a.ask_extensions("session_start", "{\"type\":\"session_start\",\"reason\":\"$reason\",\"sessionId\":\"${a.session.id}\"${if previous.is_empty() { "" } else { ",\"previousSessionFile\":${pi.tool.quoted(previous)}" }}}")
+}
+
+/// Reads the settings again for the session that took over: the saved model scope, and what is wrong with them.
+/// A warning is told once.
+fn Agent.read_settings(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let set = pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted)
+    let found = set.drain_warnings()
+    if a.scope_saved {
+        a.scope = set.enabled_models()
+        for w in pi.resolve.scope(a.scope.clone(), a.models.available()).warnings { found.push(w.message.clone()) }
+    }
+    for w in found {
+        if a.scope_told.contains(w) { continue }
+        a.scope_told.push(w.clone())
+        // The terminal session draws the screen, where a line on stderr would be lost in it.
+        if a.ui_mode == "tui" { a.host.ext.notices.push("Warning: $w") }
+        else { std.sys.Stdio.eprintln("Warning: $w") }
+    }
+}
+
+/// Starts an empty session, a child of `parent` when one is named. False when a handler cancels.
+pub fn Agent.new_session(mut a: Agent, parent: str = "") -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.allowed("session_before_switch", ",\"reason\":\"new\"") { return false }
+    let next = pi.session.Session.new(if a.session.path.is_empty() { "" } else { a.sessions }, a.host.cwd, "", "")
+    next.set_parent(parent)
+    a.replace_session(move next, "new")
+    let _ = a.session.add_model(a.model.provider, a.model.id)
+    let _ = a.session.add_thinking(a.thinking)
+    true
+}
+
+/// Switches to a stored session and takes its model and thinking level. False when a handler cancels.
+pub fn Agent.resume_session(mut a: Agent, move next: pi.session.Session) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.allowed("session_before_switch", ",\"reason\":\"resume\",\"targetSessionFile\":${pi.tool.quoted(next.path)}") { return false }
+    a.replace_session(move next, "resume")
+    true
+}
+
+/// `resume_session` of a session from a missing directory: a fork made for it goes when a handler cancels.
+pub fn Agent.resume_moved(mut a: Agent, move next: pi.session.Session, forked: bool) -> bool needs { pi.World, std.tasks.Tasks } {
+    let path = next.path.clone()
+    let done = a.resume_session(move next)
+    if !done && forked { let _ = try std.sys.Fs.remove(path) }
+    done
+}
+
+/// Copies the branch that ends at `entry` into a session of its own, or with `at` false the branch before that
+/// user message, and switches to it.
+pub fn Agent.fork_session(mut a: Agent, entry: str, at: bool) -> Forked needs { pi.World, std.tasks.Tasks } {
+    if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(entry)},\"position\":\"${if at { "at" } else { "before" }}\"") { return .Cancelled }
+    let found = a.session.at(entry) ?? return .Refused { why: "Invalid entry ID for forking" }
+    let e = a.session.entries[found].clone()
+    let text = ""
+    let leaf = entry.clone()
+    if !at {
+        let raw = std.json.Value.parse(e.raw) ?? std.json.Value.Null
+        let said = pi.message.Message.read(raw.get_view("message") ?? std.json.Value.Null)
+        let .Some(.User { text: asked, .. }) = said else { return .Refused { why: "Invalid entry ID for forking" } }
+        text = asked.clone()
+        leaf = e.parent.clone()
+    }
+    let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
+    if !dir.is_empty() && !(std.sys.Fs.exists(a.session.path) ?? false) {
+        return .Refused { why: "This session has not been saved yet. Send a message before cloning or forking it." }
+    }
+    let next = if leaf.is_empty() { pi.session.Session.new(dir, a.host.cwd, "", a.session.path) }
+        else { a.session.branched(leaf, dir) ?? return .Refused { why: "Invalid entry ID for forking" } }
+    a.replace_session(move next, "fork")
+    .Done { text }
+}

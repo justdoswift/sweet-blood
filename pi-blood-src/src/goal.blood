@@ -1,0 +1,703 @@
+/// One long-running objective per session, as the user's `pi-core-goal` extension has it: the state, its commands,
+/// tools and timers. It does nothing itself: the caller sets `now`, takes `out` and sends what `fire` returns, so
+/// tests need no clock and no model.
+namespace pi.goal
+
+pub const STATE: str = "goal";
+pub const UI_MESSAGE: str = "goal-ui";
+pub const CONTINUATION: str = "goal-continuation";
+const MAX_CHARS: u64 = 4000;
+const DELIVERY_RETRY_MS: i64 = 60000;
+const DEFER_MS: i64 = 30000;
+
+pub struct Goal {
+    id: str,
+    objective: str,
+    status: str = "active",
+    budget: Option<i64> = Option.None,
+    tokens: i64 = 0,
+    seconds: i64 = 0,
+    created: i64 = 0,
+    updated: i64 = 0,
+    retry: Option<pi.goal.retry.Retry> = Option.None,
+}
+
+/// A continuation that no run has taken up yet.
+pub struct Pending { id: str, goal: str, session: str, sent: bool = false, due: i64, from_retry: bool = false }
+
+/// What the user has to decide: "pause", "replace" or "edit".
+pub struct Question { id: u64, kind: str, title: str, message: str = "", value: str = "", goal: str = "", error: Option<(str, str)> = Option.None }
+
+pub enum Effect {
+    /// Data of a `goal` session entry.
+    Entry { data: str },
+    /// Text the user sees and the model does not.
+    Message { content: str },
+    /// The status line; "" removes it.
+    Status { text: str },
+    Notify { text: str, level: str },
+}
+
+pub struct Runtime {
+    goal: Option<Goal> = Option.None,
+    /// Milliseconds since 1970.
+    now: i64 = 0,
+    /// Added to the wall clock, so that a test need not wait.
+    skew: i64 = 0,
+    /// Somebody can be asked and shown a status.
+    ui: bool = false,
+    session: str = "",
+    /// When the time of the active goal was last counted; 0 while it is not active.
+    since: i64 = 0,
+    at_start: str = "",
+    pending: Option<Pending> = Option.None,
+    /// When a usage limit is tried again; 0 for never.
+    wake: i64 = 0,
+    /// The session `wake` was set for.
+    wake_session: str = "",
+    aborted: bool = false,
+    error: Option<(str, str)> = Option.None,
+    asking: Option<Question> = Option.None,
+    asked: u64 = 0,
+    out: Vec<Effect> = [],
+    /// The prompt section of the run under way.
+    section: str = "",
+    /// The status line shows the goal.
+    shown: bool = false,
+}
+
+pub fn validate_objective(input: str) -> Result<str, str> {
+    let objective = input.trim()
+    if objective.is_empty() { return .Err("goal objective must not be empty") }
+    let count = pi.schema.code_points(objective)
+    if count > MAX_CHARS { return .Err("Goal objective is too long: ${grouped(count)} characters. Limit: ${grouped(MAX_CHARS)} characters. Put longer instructions in a file and refer to that file in the goal, for example: /goal follow the instructions in docs/goal.md.") }
+    .Ok(objective.clone())
+}
+
+fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let low = "${1000 + n % 1000}"
+    "${grouped(n / 1000)},${low[1..]}"
+}
+
+pub fn normalize_status(s: str) -> str {
+    if s == "paused" || s == "blocked" || s == "complete" { return s.clone() }
+    if s == "usageLimited" || s == "usage_limited" { return "usageLimited" }
+    if s == "budgetLimited" || s == "budget_limited" { return "budgetLimited" }
+    "active"
+}
+
+pub fn status_after_edit(s: str) -> str { if s == "complete" || s == "budgetLimited" { "active" } else { s.clone() } }
+
+/// What one reply costs a goal: input that was not read from the cache, and output.
+pub fn reply_tokens(u: pi.message.Usage) -> u64 {
+    let input = if u.input > u.cache_read { u.input - u.cache_read } else { 0 }
+    if input + u.output > 0 { input + u.output } else { u.total() }
+}
+
+fn label(status: str) -> str { if status == "usageLimited" { "usage limited" } else if status == "budgetLimited" { "limited by budget" } else { status.clone() } }
+
+fn compact(value: i64) -> str {
+    for unit in ["M", "K"] {
+        let size: i64 = if unit == "M" { 1000000 } else { 1000 }
+        if value < size { continue }
+        let tenths = (value * 10 + size / 2) / size
+        return if value % size == 0 { "${value / size}$unit" } else { "${tenths / 10}.${tenths % 10}$unit" }
+    }
+    "$value"
+}
+
+fn elapsed(total: i64) -> str {
+    let s = std.num.max<i64>(0, total)
+    let days = s / 86400
+    let hours = s % 86400 / 3600
+    let minutes = s % 3600 / 60
+    if days > 0 { return "${days}d ${hours}h ${minutes}m" }
+    if hours > 0 { return "${hours}h ${minutes}m" }
+    if minutes > 0 { return "${minutes}m ${s % 60}s" }
+    "${s}s"
+}
+
+fn padded(n: u64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+fn iso(ms: i64) -> str {
+    let d = std.time.at_offset(std.time.Timestamp { ns: ms * 1000000 }, 0)
+    "${d.date.year}-${padded(d.date.month.to_u64(), 2)}-${padded(d.date.day.to_u64(), 2)}T${padded(d.time.hour.to_u64(), 2)}:${padded(d.time.minute.to_u64(), 2)}:${padded(d.time.second.to_u64(), 2)}.${padded((ms % 1000).to_u64(), 3)}Z"
+}
+
+/// The local time as `toLocaleString` writes it in the US.
+fn local(ms: i64) -> str needs { pi.Crew } {
+    let offset = pi.goal.zone.offset("", ms / 1000) ?? 0
+    let d = std.time.at_offset(std.time.Timestamp { ns: ms * 1000000 }, offset)
+    let h = d.time.hour.to_u64()
+    "${d.date.month.to_u64()}/${d.date.day.to_u64()}/${d.date.year}, ${(h + 11) % 12 + 1}:${padded(d.time.minute.to_u64(), 2)}:${padded(d.time.second.to_u64(), 2)} ${if h < 12 { "AM" } else { "PM" }}"
+}
+
+fn json(g: Goal) -> str {
+    let budget = if g.budget is .Some(b) { ",\"tokenBudget\":$b" } else { "" }
+    let retry = if g.retry is .Some(r) { ",\"usageRetry\":{\"attempt\":${r.attempt},\"retryAt\":${r.at}}" } else { "" }
+    "{\"id\":${pi.tool.quoted(g.id)},\"objective\":${pi.tool.quoted(g.objective)},\"status\":\"${g.status}\"$budget,\"tokensUsed\":${g.tokens},\"timeUsedSeconds\":${g.seconds},\"createdAt\":${g.created},\"updatedAt\":${g.updated}$retry}"
+}
+
+pub fn summary(g: Goal) -> str {
+    let lines: Vec<str> = ["Goal", "Status: ${label(g.status)}", "Objective: ${g.objective}", "Time used: ${elapsed(g.seconds)}", "Tokens used: ${compact(g.tokens)}"]
+    if g.budget is .Some(b) { lines.push("Token budget: ${compact(b)}") }
+    if g.status == "usageLimited" { if g.retry is .Some(r) { lines.push("Automatic retry #${r.attempt}: ${iso(r.at)}") } }
+    let hint = if g.status == "active" { "edit, /goal pause, /goal clear" }
+        else if g.status == "paused" || g.status == "blocked" { "edit, /goal resume, /goal clear" }
+        else if g.status == "usageLimited" { "pause, /goal resume (retry now), /goal edit, /goal clear" }
+        else { "edit, /goal clear" }
+    lines.push("")
+    lines.push("Commands: /goal $hint")
+    std.text.join(lines, "\n")
+}
+
+fn escaped(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+pub fn continuation_prompt(g: Goal) -> str {
+    let budget = if g.budget is .Some(b) { "$b" } else { "none" }
+    let remaining = if g.budget is .Some(b) { "${std.num.max<i64>(0, b - g.tokens)}" } else { "unbounded" }
+    let text = std.text.replace(pi.goal.text.CONTINUE, "{SECONDS}", "${g.seconds}")
+    text = std.text.replace(std.text.replace(std.text.replace(text, "{USED}", "${g.tokens}"), "{BUDGET}", budget), "{REMAINING}", remaining)
+    std.text.replace(text, "{OBJECTIVE}", escaped(g.objective))
+}
+
+pub fn system_prompt(g: Goal) -> str { std.text.replace(pi.goal.text.SYSTEM, "{OBJECTIVE}", escaped(g.objective)) }
+
+fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let raw = v.get_view(key) ?? return .None
+    raw.as_f64()
+}
+
+fn count(v: std.json.Value, key: str, other: i64) -> i64 {
+    if number(v, key) is .Some(f) { std.num.max<i64>(0, f.to_i64()) } else { other }
+}
+
+fn read_goal(v: std.json.Value, now: i64) -> Option<Goal> needs { pi.Crew } {
+    let objective = pi.tool.text_at(v, "objective")
+    if objective.trim().is_empty() { return .None }
+    let id = pi.tool.text_at(v, "id")
+    let budget: Option<i64> = .None
+    if number(v, "tokenBudget") is .Some(f) { if f > 0.0 { budget = .Some(f.to_i64()) } }
+    let retry: Option<pi.goal.retry.Retry> = .None
+    if v.get_view("usageRetry") is .Some(r) { retry = pi.goal.retry.read(r.to_owned()) }
+    .Some(Goal {
+        id: if id.is_empty() { pi.random_hex(16) } else { id }, objective, status: normalize_status(pi.tool.text_at(v, "status")), budget,
+        tokens: count(v, "tokensUsed", 0), seconds: count(v, "timeUsedSeconds", 0), created: count(v, "createdAt", now / 1000), updated: count(v, "updatedAt", now / 1000), retry,
+    })
+}
+
+fn Runtime.state(r: Runtime) -> str { if r.goal is .Some(g) { g.status.clone() } else { "" } }
+
+fn Runtime.id(r: Runtime) -> str { if r.goal is .Some(g) { g.id.clone() } else { "" } }
+
+/// The goal with the time of this stretch counted.
+pub fn Runtime.snapshot(r: Runtime) -> Option<Goal> {
+    let .Some(g) = r.goal else { return .None }
+    let s = g.clone()
+    if s.status == "active" && r.since != 0 { s.seconds += std.num.max<i64>(0, (r.now - r.since) / 1000) }
+    .Some(s)
+}
+
+fn Runtime.account(mut r: Runtime) -> bool {
+    if r.state() != "active" || r.since == 0 { return false }
+    let seconds = (r.now - r.since) / 1000
+    if seconds <= 0 { return false }
+    r.since += seconds * 1000
+    let now = r.now
+    let .Some(g) = r.goal.take() else { return false }
+    g.seconds += seconds
+    g.updated = now / 1000
+    r.goal = .Some(g)
+    true
+}
+
+fn Runtime.persist(mut r: Runtime, action: str) {
+    let goal = if r.goal is .Some(g) { json(g) } else { "null" }
+    r.out.push(Effect.Entry { data: "{\"version\":2,\"action\":\"$action\",\"goal\":$goal}" })
+}
+
+fn Runtime.say(mut r: Runtime, content: str) { r.out.push(Effect.Message { content: content.clone() }) }
+
+fn Runtime.say_goal(mut r: Runtime, head: str) {
+    if r.snapshot() is .Some(g) { r.say("$head\n\n${summary(g)}") }
+}
+
+fn Runtime.show(mut r: Runtime) needs { pi.Crew } {
+    if !r.ui { return }
+    let text = ""
+    if r.snapshot() is .Some(g) {
+        text = if g.status == "active" {
+            let usage = if g.budget is .Some(b) { "${compact(g.tokens)} / ${compact(b)}" } else { elapsed(g.seconds) }
+            "Pursuing goal ($usage)"
+        } else if g.status == "paused" { "Goal paused (/goal resume)" }
+        else if g.status == "blocked" { "Goal blocked (/goal resume)" }
+        else if g.status == "usageLimited" { "Goal hit usage limits${if g.retry is .Some(x) { " (auto-retry at ${local(x.at)})" } else { " (auto-retry pending)" }}" }
+        else if g.status == "budgetLimited" { "Goal budget reached" }
+        else { "Goal complete" }
+    }
+    if text.is_empty() && !r.shown { return }
+    r.shown = !text.is_empty()
+    r.out.push(Effect.Status { text })
+}
+
+fn Runtime.schedule(mut r: Runtime, defer: i64) {
+    r.wake = 0
+    let .Some(g) = r.goal else { return }
+    if g.status != "usageLimited" { return }
+    let .Some(x) = g.retry else { return }
+    r.wake = std.num.max<i64>(r.now + std.num.max<i64>(1, defer), x.at)
+    r.wake_session = r.session.clone()
+}
+
+fn Runtime.set_status(mut r: Runtime, status: str, keep_retry: bool = false) -> Result<(), str> {
+    if r.goal.is_none() { return .Err("cannot update goal because no goal exists") }
+    r.wake = 0
+    r.pending = .None
+    let was = r.state()
+    if was == "active" && status != "active" { let _ = r.account(); r.since = 0 }
+    if status == "active" && was != "active" { r.since = r.now }
+    let now = r.now
+    let .Some(g) = r.goal.take() else { return .Ok(()) }
+    if status != "usageLimited" && !keep_retry { g.retry = .None }
+    g.status = status.clone()
+    g.updated = now / 1000
+    r.goal = .Some(g)
+    .Ok(())
+}
+
+fn Runtime.create(mut r: Runtime, objective: str, budget: Option<i64>) needs { pi.Crew } {
+    r.wake = 0
+    r.pending = .None
+    let at = r.now / 1000
+    r.goal = .Some(Goal { id: pi.random_hex(16), objective: objective.clone(), budget, created: at, updated: at })
+    r.since = r.now
+}
+
+fn Runtime.clear(mut r: Runtime) -> bool {
+    r.wake = 0
+    r.pending = .None
+    if r.goal.is_none() { return false }
+    let _ = r.account()
+    r.goal = .None
+    r.since = 0
+    r.at_start = ""
+    r.aborted = false
+    r.error = .None
+    true
+}
+
+fn Runtime.over_budget(mut r: Runtime) -> bool {
+    let .Some(g) = r.goal else { return false }
+    let .Some(budget) = g.budget else { return false }
+    if g.status != "active" || g.tokens < budget { return false }
+    let _ = r.set_status("budgetLimited")
+    true
+}
+
+fn Runtime.budget_message(mut r: Runtime) {
+    let .Some(g) = r.goal else { return }
+    r.say("Goal limited by budget\n\n${summary(g)}\n\nThe active thread goal has reached its token budget. No new automatic continuation will be queued. Summarize progress or use /goal edit, /goal clear, or /goal resume when you want to continue.")
+}
+
+/// Asks for one more turn, sent once the caller is free.
+pub fn Runtime.queue(mut r: Runtime) needs { pi.Crew } {
+    if r.state() != "active" || r.pending.is_some() { return }
+    r.pending = .Some(Pending { id: pi.random_hex(16), goal: r.id(), session: r.session.clone(), due: r.now })
+}
+
+/// Rebuilds the state from the `goal` entries of the branch, oldest first.
+pub fn Runtime.restore(mut r: Runtime, session: str, entries: Vec<str>) needs { pi.Crew } {
+    r.stop()
+    r.session = session.clone()
+    r.goal = .None
+    r.since = 0
+    r.at_start = ""
+    r.aborted = false
+    r.error = .None
+    r.asking = .None
+    r.section = ""
+    for data in entries {
+        let v = std.json.Value.parse(data) ?? continue
+        r.goal = .None
+        if v.get_view("goal") is .Some(g) { r.goal = read_goal(g.to_owned(), r.now) }
+    }
+    if r.state() == "active" {
+        r.since = r.now
+        if r.goal is .Some(g) { if g.retry.is_some() { let _ = r.set_status("usageLimited") } }
+    }
+    if r.state() == "usageLimited" {
+        let .Some(g) = r.goal.take() else { return }
+        let bare = g.retry.is_none()
+        if bare { g.retry = .Some(pi.goal.retry.next("", 0, r.now)) }
+        r.goal = .Some(g)
+        if bare { r.persist("status") }
+        r.schedule(0)
+    }
+    r.show()
+}
+
+/// Drops the timers when the session goes away.
+pub fn Runtime.stop(mut r: Runtime) {
+    r.wake = 0
+    r.pending = .None
+}
+
+/// A prompt is about to run: a waiting goal resumes, and the run carries the goal's section.
+pub fn Runtime.before_start(mut r: Runtime) needs { pi.Crew } {
+    if r.state() == "usageLimited" {
+        let _ = r.set_status("active", true)
+        r.persist("status")
+        r.show()
+    }
+    r.section = if r.goal is .Some(g) { if g.status == "active" { system_prompt(g) } else { "" } } else { "" }
+}
+
+pub fn Runtime.agent_start(mut r: Runtime) {
+    r.error = .None
+    r.at_start = if r.state() == "active" { r.id() } else { "" }
+}
+
+/// The run that took up continuation `id` started.
+pub fn Runtime.delivered(mut r: Runtime, id: str) {
+    if r.pending is .Some(p) { if p.id == id { r.pending = .None } }
+}
+
+/// The end of one pass of the agent: `stop` is how its last reply ended, "" without one.
+pub fn Runtime.agent_end(mut r: Runtime, tokens: u64, stop: str, error: str) needs { pi.Crew } {
+    r.aborted = false
+    if r.goal.is_none() { return }
+    let changed = false
+    let now = r.now
+    let counted = r.at_start == r.id() && tokens > 0
+    if counted {
+        let .Some(g) = r.goal.take() else { return }
+        g.tokens += tokens.to_i64()
+        g.updated = now / 1000
+        r.goal = .Some(g)
+        changed = true
+    }
+    if r.account() { changed = true }
+    if r.over_budget() { changed = true; r.budget_message() }
+    if changed { r.persist("account") }
+    r.show()
+    r.at_start = ""
+    if r.state() != "active" { return }
+    if stop == "error" { r.error = .Some((r.id(), error.clone())); return }
+    if !stop.is_empty() && stop != "aborted" {
+        if r.goal is .Some(g) {
+            if g.retry.is_some() {
+                let .Some(x) = r.goal.take() else { return }
+                x.retry = .None
+                r.goal = .Some(x)
+                r.persist("status")
+            }
+        }
+    }
+    if stop == "aborted" {
+        if !r.ui {
+            let _ = r.set_status("paused")
+            r.persist("status")
+            r.show()
+            return
+        }
+        r.aborted = true
+    }
+}
+
+fn Runtime.ask(mut r: Runtime, kind: str, title: str, message: str, value: str) {
+    r.asked += 1
+    r.asking = .Some(Question { id: r.asked, kind: kind.clone(), title: title.clone(), message: message.clone(), value: value.clone(), goal: r.id() })
+}
+
+pub fn Runtime.pause(mut r: Runtime) needs { pi.Crew } {
+    let _ = r.set_status("paused")
+    r.persist("status")
+    r.say_goal("Goal paused")
+    r.show()
+}
+
+/// The run is over, with no retry, compaction or queued message left. `aborted`: the user stopped it.
+pub fn Runtime.settled(mut r: Runtime, aborted: bool) needs { pi.Crew } {
+    let error = r.error.take()
+    if r.state() == "active" && (r.aborted || aborted) {
+        r.aborted = false
+        if !r.ui { r.pause(); return }
+        r.ask("pause", "Pause active goal?", "Operation aborted. Pause this goal instead of automatically continuing?", "")
+        if r.asking.take() is .Some(q) { q.error = error.clone(); r.asking = .Some(q) }
+        return
+    }
+    r.after(error)
+}
+
+fn Runtime.after(mut r: Runtime, error: Option<(str, str)>) needs { pi.Crew } {
+    if error is .Some(e) {
+        if r.state() == "active" && e.0 == r.id() {
+            let status = if pi.goal.retry.is_usage_limit(e.1) { "usageLimited" } else { "blocked" }
+            let attempt = if r.goal is .Some(g) { if g.retry is .Some(x) { x.attempt } else { 0 } } else { 0 }
+            let _ = r.set_status(status)
+            if status == "usageLimited" {
+                let next = pi.goal.retry.next(e.1, attempt, r.now)
+                if r.goal.take() is .Some(g) { g.retry = .Some(next); r.goal = .Some(g) }
+            }
+            r.persist("status")
+            let why = if status == "usageLimited" { "Provider usage limits reached. A background retry is queued; repeated limits will be requeued automatically. Use /goal pause to stop retries." }
+                else { "The last goal turn ended with an error, so automatic continuation was stopped." }
+            if r.goal is .Some(g) { r.say("Goal ${label(status)}\n\n$why\n\n${summary(g)}") }
+            r.show()
+        }
+    }
+    if r.state() == "usageLimited" { r.schedule(0) }
+    if r.state() != "active" { r.aborted = false; return }
+    r.queue()
+}
+
+fn Runtime.resume_after_limit(mut r: Runtime, busy: bool) needs { pi.Crew } {
+    let .Some(g) = r.goal else { r.wake = 0; return }
+    let .Some(x) = g.retry else { r.wake = 0; return }
+    if g.status != "usageLimited" || r.wake_session != r.session { r.wake = 0; return }
+    if busy || x.at > r.now { r.schedule(DEFER_MS); return }
+    let _ = r.set_status("active", true)
+    if r.over_budget() {
+        r.persist("status")
+        r.budget_message()
+        r.show()
+        return
+    }
+    r.persist("status")
+    r.show()
+    r.queue()
+    if r.pending.take() is .Some(p) { p.from_retry = true; r.pending = .Some(p) }
+}
+
+/// Runs the timers that are due. Returns the message that starts the next turn, as `pi.sendMessage` takes one.
+/// `busy`: a run or a waiting message comes first.
+pub fn Runtime.fire(mut r: Runtime, busy: bool) -> Option<str> needs { pi.Crew } {
+    if r.asking.is_some() { return .None }
+    if r.wake != 0 && r.now >= r.wake { r.resume_after_limit(busy) }
+    let .Some(p) = r.pending.take() else { return .None }
+    if r.now < p.due { r.pending = .Some(p); return .None }
+    if p.goal != r.id() || r.state() != "active" || p.session != r.session { return .None }
+    if busy {
+        p.due = r.now + DELIVERY_RETRY_MS
+        r.pending = .Some(p)
+        return .None
+    }
+    // The last one was lost on the way: a new id, so that its late arrival counts for nothing.
+    if p.sent { p.id = pi.random_hex(16) }
+    p.sent = true
+    p.due = r.now + DELIVERY_RETRY_MS
+    let g = r.snapshot() ?? return .None
+    let message = "{\"customType\":\"$CONTINUATION\",\"content\":${pi.tool.quoted(continuation_prompt(g))},\"display\":false,\"details\":{\"goalId\":${pi.tool.quoted(p.goal)},\"continuationId\":\"${p.id}\"}}"
+    r.pending = .Some(p)
+    .Some(message)
+}
+
+/// The message `fire` returned could not be sent.
+pub fn Runtime.failed(mut r: Runtime, why: str) needs { pi.Crew } {
+    r.out.push(Effect.Notify { text: "Failed to queue goal continuation: $why", level: "error" })
+    let .Some(p) = r.pending else { return }
+    if !p.from_retry { return }
+    let _ = r.set_status("usageLimited")
+    let at = r.now + DELIVERY_RETRY_MS
+    if r.goal.take() is .Some(g) {
+        if g.retry is .Some(x) { g.retry = .Some(pi.goal.retry.Retry { attempt: x.attempt, at }) }
+        r.goal = .Some(g)
+    }
+    r.persist("status")
+    r.show()
+    r.schedule(0)
+}
+
+/// Milliseconds until `fire` has something to do.
+pub fn Runtime.due(r: Runtime) -> Option<u64> {
+    if r.asking.is_some() { return .None }
+    let at: i64 = r.wake
+    if r.pending is .Some(p) { if at == 0 || p.due < at { at = p.due } }
+    if at == 0 { return .None }
+    .Some(std.num.max<i64>(0, at - r.now).to_u64())
+}
+
+fn Runtime.begin(mut r: Runtime, objective: str) needs { pi.Crew } {
+    r.create(objective, .None)
+    r.persist("set")
+    r.say_goal("Goal active")
+    r.show()
+    r.queue()
+}
+
+/// `/goal`, with what follows it.
+pub fn Runtime.command(mut r: Runtime, args: str) needs { pi.Crew } {
+    let trimmed = args.trim()
+    r.asking = .None
+    if trimmed.is_empty() {
+        r.say(if r.snapshot() is .Some(g) { summary(g) } else { "Usage: /goal <objective>\n\nNo goal is currently set." })
+        r.show()
+        return
+    }
+    let word = std.text.lower(trimmed)
+    if word == "clear" {
+        let cleared = r.clear()
+        r.persist("clear")
+        r.say(if cleared { "Goal cleared" } else { "No goal to clear\n\nThis thread does not currently have a goal." })
+        r.show()
+        return
+    }
+    if word == "pause" || word == "resume" {
+        match r.set_status(if word == "pause" { "paused" } else { "active" }) {
+            .Err(why) => r.say("Failed to update thread goal: $why"),
+            .Ok(_) => {
+                r.persist("status")
+                r.say_goal(if word == "pause" { "Goal paused" } else { "Goal active" })
+                r.show()
+                r.queue()
+            }
+        }
+        return
+    }
+    if word == "edit" {
+        let .Some(g) = r.goal else { r.say("No goal is currently set.\n\nUsage: /goal <objective>"); return }
+        if !r.ui { r.say("/goal edit requires interactive mode. Use /goal <objective> to replace the current goal."); return }
+        r.ask("edit", "Edit goal objective:", "", g.objective)
+        return
+    }
+    let objective = match validate_objective(args) { .Ok(o) => o.clone(), .Err(why) => { r.say(why); return } }
+    let unfinished = if r.goal is .Some(g) { g.status != "complete" } else { false }
+    if !unfinished { r.begin(objective); return }
+    if !r.ui { r.say("An unfinished goal already exists. Run /goal clear first, or use interactive mode to confirm replacement."); return }
+    r.ask("replace", "Replace goal?", "New objective: $objective", objective)
+}
+
+fn Runtime.edit(mut r: Runtime, text: str) needs { pi.Crew } {
+    if r.goal.is_none() { r.say("Failed to edit thread goal: cannot edit goal because no goal exists"); return }
+    let objective = match validate_objective(text) { .Ok(o) => o.clone(), .Err(why) => { r.say("Failed to edit thread goal: $why"); return } }
+    let _ = r.account()
+    let was = r.state()
+    let status = status_after_edit(was)
+    if status == "active" && was != "active" { r.since = r.now }
+    let now = r.now
+    let .Some(g) = r.goal.take() else { return }
+    g.objective = objective
+    g.status = status
+    g.updated = now / 1000
+    r.goal = .Some(g)
+    r.persist("edit")
+    r.say_goal("Goal ${label(r.state())}")
+    r.show()
+    r.queue()
+}
+
+/// The user's answer to `asking`: "yes" or "no" to a confirmation, the text of an edit, `.None` when dismissed.
+pub fn Runtime.answer(mut r: Runtime, value: Option<str>) needs { pi.Crew } {
+    let .Some(q) = r.asking.take() else { return }
+    if q.kind == "pause" {
+        if q.goal != r.id() || r.state() != "active" { return }
+        if value == .Some("yes") { r.pause() } else { r.after(q.error.clone()) }
+    } else if q.kind == "replace" {
+        if value == .Some("yes") { r.begin(q.value) }
+    } else if value is .Some(text) { r.edit(text) }
+    else { r.out.push(Effect.Notify { text: "Goal edit cancelled", level: "info" }) }
+}
+
+fn Runtime.response(r: Runtime, report: bool) -> str {
+    let found = r.snapshot()
+    let goal = "null"
+    let remaining = "null"
+    let note = "null"
+    if found is .Some(g) {
+        let budget = if g.budget is .Some(b) { "$b" } else { "null" }
+        if g.budget is .Some(b) { remaining = "${std.num.max<i64>(0, b - g.tokens)}" }
+        let retry = "null"
+        if g.status == "usageLimited" { if g.retry is .Some(x) { retry = "{\"attempt\":${x.attempt},\"retryAt\":${x.at}}" } }
+        goal = "{\"threadId\":${pi.tool.quoted(r.session)},\"objective\":${pi.tool.quoted(g.objective)},\"status\":\"${g.status}\",\"tokenBudget\":$budget,\"tokensUsed\":${g.tokens},\"timeUsedSeconds\":${g.seconds},\"createdAt\":${g.created},\"updatedAt\":${g.updated},\"usageRetry\":$retry}"
+        if report && g.status == "complete" {
+            let parts: Vec<str> = []
+            if g.budget is .Some(b) { parts.push("tokens used: ${g.tokens} of $b") }
+            if g.seconds > 0 { parts.push("time used: ${elapsed(g.seconds)}") }
+            if parts.len() > 0 { note = pi.tool.quoted("Goal achieved. Report final budget usage to the user: ${std.text.join(parts, "; ")}.") }
+        }
+    }
+    "{\"goal\":$goal,\"remainingTokens\":$remaining,\"completionBudgetReport\":$note}"
+}
+
+fn Runtime.answered(r: Runtime, report: bool) -> pi.tool.Outcome {
+    let raw = r.response(report)
+    let out = pi.tool.ok(std.json.format_pretty(raw) ?? raw.clone())
+    out.details = raw
+    out
+}
+
+/// `create_goal`, `get_goal` and `update_goal`.
+pub fn Runtime.tool(mut r: Runtime, name: str, args: str) -> pi.tool.Outcome needs { pi.Crew } {
+    let v = std.json.Value.parse(args) ?? std.json.Value.Null
+    if name == "get_goal" { return r.answered(false) }
+    if name == "create_goal" {
+        if r.goal is .Some(g) { if g.status != "complete" { return pi.tool.bad("cannot create a new goal because this thread already has an unfinished goal; complete it with update_goal or ask the user to clear or replace it") } }
+        let objective = match validate_objective(pi.tool.text_at(v, "objective")) { .Ok(o) => o.clone(), .Err(why) => return pi.tool.bad(why) }
+        let budget: Option<i64> = .None
+        if v.get_view("token_budget") is .Some(x) {
+            if !x.is_null() {
+                let n = x.as_f64() ?? 0.0
+                if n <= 0.0 || n != n.to_i64().to_f64() { return pi.tool.bad("goal budgets must be positive integers when provided") }
+                budget = .Some(n.to_i64())
+            }
+        }
+        r.create(objective, budget)
+        r.persist("set")
+        r.show()
+        r.say_goal("Goal active")
+        r.queue()
+        return r.answered(false)
+    }
+    let status = pi.tool.text_at(v, "status")
+    if status != "complete" && status != "blocked" { return pi.tool.bad("update_goal can only mark the existing goal complete or blocked; pause, resume, budget-limited, and usage-limited status changes are controlled by the user or system") }
+    if r.set_status(status) is .Err(why) { return pi.tool.bad(why) }
+    r.persist("status")
+    r.show()
+    r.answered(status == "complete")
+}
+
+fn def(name: str, about: str, schema: str, snippet: str, rules: Vec<str>) -> pi.tool.Def {
+    let d = pi.tool.Def { name: name.clone(), about: about.clone(), schema: schema.clone(), reach: pi.tool.Reach.Direct }
+    d.runner = pi.tool.Runner.Meta
+    d.snippet = snippet.clone()
+    d.guidelines = rules.clone()
+    d
+}
+
+pub fn defs() -> Vec<pi.tool.Def> {
+    [
+        def("get_goal", "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.", r#"{"type":"object","properties":{}}"#, "Get the current long-running thread goal and its usage/budget state", []),
+        def("create_goal", "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; if the previous goal is complete, it is replaced.",
+            r#"{"type":"object","required":["objective"],"properties":{"objective":{"type":"string","description":"Required. The concrete objective to start pursuing. This starts a new active goal when no unfinished goal exists. If the previous goal is complete, it is replaced."},"token_budget":{"type":"number","description":"Optional positive integer token budget for the new goal. Omit unless explicitly requested."}}}"#,
+            "Create a new active long-running thread goal when explicitly requested",
+            []),
+        def("update_goal", "Update the existing goal. Use this tool only to mark the goal achieved or genuinely blocked. Set status to complete only when the objective has actually been achieved and no required work remains. Set status to blocked only when the same blocking condition has repeated for at least three consecutive goal turns and the agent is at an impasse. Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.",
+            r#"{"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["complete","blocked"]}}}"#,
+            "Mark the current goal complete or blocked after verifying the required conditions",
+            []),
+    ]
+}
+
+/// The theme color of a status line of the goal.
+pub fn status_token(status: str) -> str {
+    if status.starts_with("Pursuing goal") { "accent" } else if status == "Goal complete" { "success" } else { "warning" }
+}
+
+/// What a run's messages say for the goal: the tokens of its replies, and how the last one ended and why.
+pub fn run_outcome(messages: Vec<pi.message.Message>) -> (u64, str, str) {
+    let tokens: u64 = 0
+    let stop = ""
+    let error = ""
+    for m in messages {
+        let .Assistant { reply } = m else { continue }
+        tokens += reply_tokens(reply.usage)
+        stop = if reply.stop == pi.message.Stop.Error { "error" } else if reply.stop == pi.message.Stop.Aborted { "aborted" } else { "stop" }
+        error = reply.error.clone()
+    }
+    (tokens, stop, error)
+}

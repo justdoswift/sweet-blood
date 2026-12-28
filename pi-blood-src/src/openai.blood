@@ -1,0 +1,882 @@
+namespace pi.openai
+
+// ---- the request ----
+
+/// One `messages` entry. `parts` wins over `text`; `extra` holds further `,"key":value` pairs.
+struct Msg { role: str, null: bool = false, text: str = "", parts: Vec<str> = [], extra: str = "" }
+
+fn text_part(text: str) -> str { "{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}" }
+
+fn image_part(i: pi.tool.Image) -> str { "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:${i.mime};base64,${i.data}\"}}" }
+
+fn field(key: str, value: str) -> str { ",\"$key\":${pi.tool.quoted(value)}" }
+
+pub fn clamp_cache_key(key: str) -> str {
+    let chars: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) >= 128 && key.byte(i) < 192 { continue }
+        if chars == 64 { return key[0..i].clone() }
+        chars += 1
+    }
+    key.clone()
+}
+
+@overflow(wrap)
+fn mix(a: u32, b: u32) -> u32 { a * b }
+
+fn base36(n: u32) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let left = n.to_u64()
+    loop {
+        let d = left % 36
+        out = "${digits[d..d + 1]}$out"
+        left /= 36
+        if left == 0 { break out }
+    }
+}
+
+/// Upstream's `shortHash`, for ASCII input.
+pub fn short_hash(s: str) -> str {
+    let h1: u32 = 0xdeadbeef
+    let h2: u32 = 0x41c6ce57
+    for i in 0..s.len() {
+        let ch = s.byte(i).to_u32()
+        h1 = mix(h1 ^ ch, 2654435761)
+        h2 = mix(h2 ^ ch, 1597334677)
+    }
+    h1 = mix(h1 ^ (h1 >> 16), 2246822507) ^ mix(h2 ^ (h2 >> 13), 3266489909)
+    h2 = mix(h2 ^ (h2 >> 16), 2246822507) ^ mix(h1 ^ (h1 >> 13), 3266489909)
+    "${base36(h2)}${base36(h1)}"
+}
+
+/// `id` with every byte a provider may refuse turned into `_`.
+pub fn safe_id(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        out.push_byte(if fine { c } else { '_' })
+    }
+    out.to_str() ?? ""
+}
+
+/// A tool call id from another model, in the shape Chat Completions takes (40 characters for OpenAI).
+pub fn normal_id(m: pi.model.Model, id: str) -> str {
+    let at = id.find("|") ?? return if m.provider == "openai" && id.len() > 40 { id[0..40].clone() } else { id.clone() }
+    let call = safe_id(id[0..at].clone())
+    let item = safe_id(id[at + 1..].clone())
+    let both = if item.is_empty() { call.clone() } else { "${call}_$item" }
+    if both.len() <= 40 { return both }
+    let hash = short_hash(id)
+    let short: view str = hash[0..std.num.min<u64>(8, hash.len())]
+    let keep = std.num.max<u64>(1, 39 - short.len())
+    "${call[0..std.num.min<u64>(keep, call.len())]}_$short"
+}
+
+fn blank(s: str) -> bool { std.text.trim(s).is_empty() }
+
+// ---- reasoning replay ----
+
+/// What a thinking block's signature holds: a reasoning field name, OpenRouter's `reasoning_details` array,
+/// or Copilot's opaque state (`field` is "" when it came without text).
+pub enum Signature {
+    Field { name: str },
+    Details { json: str },
+    Opaque { name: str, opaque: str },
+}
+
+const REASONING_FIELDS: str = "reasoning_content reasoning reasoning_text";
+
+fn reasoning_field(name: str) -> bool { REASONING_FIELDS.split(" ").contains(name) }
+
+fn optional_str(d: std.json.Value, key: str) -> bool {
+    let .Some(x) = d.get_view(key) else { return true }
+    x.is_str()
+}
+
+/// Whether `d` is a well-formed `reasoning_details` entry.
+fn detail(d: std.json.Value) -> bool {
+    if !d.is_object() { return false }
+    if d.get_view("id") is .Some(x) { if !x.is_str() && !x.is_null() { return false } }
+    if !optional_str(d, "format") { return false }
+    if d.get_view("index") is .Some(x) { if !x.is_number() { return false } }
+    let kind = pi.tool.text_at(d, "type")
+    if kind == "reasoning.summary" { return d.get_view("summary").is_some() && optional_str(d, "summary") }
+    if kind == "reasoning.encrypted" { return d.get_view("data").is_some() && optional_str(d, "data") }
+    if kind != "reasoning.text" || d.get_view("text").is_none() || !optional_str(d, "text") { return false }
+    let .Some(s) = d.get_view("signature") else { return true }
+    s.is_str() || s.is_null()
+}
+
+pub fn decode_signature(s: str) -> Option<Signature> {
+    if reasoning_field(s) { return .Some(Signature.Field { name: s.clone() }) }
+    if s.starts_with("[") {
+        let v = std.json.Value.parse(s) ?? return .None
+        if !v.is_array() || v.len() == 0 { return .None }
+        for i in 0..v.len() {
+            let .Some(d) = v.at_view(i) else { return .None }
+            if !detail(d.clone()) { return .None }
+        }
+        return .Some(Signature.Details { json: s.clone() })
+    }
+    if !s.starts_with("{") { return .None }
+    let v = std.json.Value.parse(s) ?? return .None
+    let opaque = pi.tool.text_at(v, "reasoning_opaque")
+    let name = pi.tool.text_at(v, "field")
+    if opaque.is_empty() || (v.get_view("field").is_some() && !reasoning_field(name)) { return .None }
+    .Some(Signature.Opaque { name, opaque })
+}
+
+/// The encrypted `reasoning_details` entry that older sessions kept in a tool call's thought signature.
+pub fn legacy_detail(signature: str) -> Option<str> {
+    if !signature.starts_with("{") { return .None }
+    let v = std.json.Value.parse(signature) ?? return .None
+    if !detail(v.clone()) || pi.tool.text_at(v, "type") != "reasoning.encrypted" { return .None }
+    if pi.tool.text_at(v, "id").is_empty() || pi.tool.text_at(v, "data").is_empty() { return .None }
+    .Some(signature.clone())
+}
+
+pub fn encode_signature(s: Signature) -> str {
+    match s {
+        .Field { name } => name.clone(),
+        .Details { json } => json.clone(),
+        .Opaque { name, opaque } => "{${if name.is_empty() { "" } else { "\"field\":${pi.tool.quoted(name)}," }}\"reasoning_opaque\":${pi.tool.quoted(opaque)}}",
+    }
+}
+
+// ---- messages ----
+
+fn assistant(m: pi.model.Model, c: pi.compat.Compat, custom: Vec<(str, str)>, reply: pi.message.Reply) -> Option<Msg> {
+    let same = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
+    let out = Msg { role: "assistant", null: !(c.flag("requiresAssistantAfterToolResult") || c.flag("requiresNonNullAssistantContent")) }
+    let parts: Vec<str> = []
+    let text = ""
+    let thoughts: Vec<str> = []
+    let field_name = ""
+    let details = ""
+    let opaque = ""
+    let calls: Vec<str> = []
+    for b in reply.blocks {
+        match b {
+            .Text { text: t } => { if !blank(t) { parts.push(text_part(t)); text.push(t) } }
+            .Thinking { text: t, signature } => {
+                if !same || (signature.is_empty() && blank(t)) { continue }
+                let got = decode_signature(signature)
+                if got is .Some(.Details { json }) { if details.is_empty() { details = json.clone() } }
+                if got is .Some(.Opaque { name, opaque: o }) { opaque = o.clone(); field_name = name.clone() }
+                if !blank(t) {
+                    if got is .Some(.Field { name }) { if thoughts.len() == 0 && opaque.is_empty() { field_name = name.clone() } }
+                    thoughts.push(t.clone())
+                }
+            }
+            .Call { id, name, args } => {
+                let id = if same { id.clone() } else { normal_id(m, id) }
+                let property = pi.grammar.property_of(custom, name)
+                if !property.is_empty() {
+                    let raw = match pi.grammar.input(name, args, property) { .Ok(t) => t.clone(), .Err(_) => args.clone() }
+                    calls.push("{\"id\":${pi.tool.quoted(id)},\"type\":\"custom\",\"custom\":{\"name\":${pi.tool.quoted(name)},\"input\":${pi.tool.quoted(raw)}}}")
+                    continue
+                }
+                calls.push("{\"id\":${pi.tool.quoted(id)},\"type\":\"function\",\"function\":{\"name\":${pi.tool.quoted(name)},\"arguments\":${pi.tool.quoted(if args.is_empty() { "{}" } else { args })}}}")
+            }
+        }
+    }
+    if details.is_empty() && same {
+        let old: Vec<str> = []
+        for (at, signature) in reply.signatures {
+            if at >= reply.blocks.len() || !(reply.blocks[at] is .Call { .. }) { continue }
+            if legacy_detail(signature) is .Some(entry) { old.push(entry.clone()) }
+        }
+        if old.len() > 0 { details = "[${std.text.join(old, ",")}]" }
+    }
+    if !text.is_empty() { out.text = text.clone(); out.null = false }
+    let replayed = false
+    if thoughts.len() > 0 {
+        if c.flag("requiresThinkingAsText") {
+            out.parts.push(text_part(std.text.join(thoughts, "\n\n")))
+            for p in parts { out.parts.push(p.clone()) }
+        } else if details.is_empty() && !field_name.is_empty() {
+            let name = if m.provider == "opencode-go" && field_name == "reasoning" { "reasoning_content" } else { field_name.clone() }
+            out.extra.push(field(name, std.text.join(thoughts, "\n")))
+            replayed = name == "reasoning_content"
+        }
+    }
+    if calls.len() > 0 { out.extra.push(",\"tool_calls\":[${std.text.join(calls, ",")}]") }
+    if !details.is_empty() { out.extra.push(",\"reasoning_details\":$details") }
+    else if !opaque.is_empty() { out.extra.push(field("reasoning_opaque", opaque)) }
+    if !replayed && m.has("r") && c.flag("requiresReasoningContentOnAssistantMessages") { out.extra.push(field("reasoning_content", "")) }
+    if calls.len() == 0 && out.parts.len() == 0 && out.text.is_empty() { return .None }
+    .Some(move out)
+}
+
+/// The `messages` of a request: upstream's `transformMessages` followed by its `convertMessages`.
+fn messages(m: pi.model.Model, c: pi.compat.Compat, q: pi.provider.Ask, known: Vec<pi.tool.Def>) -> Vec<Msg> {
+    let history = pi.provider.repair(q.messages)
+    let out: Vec<Msg> = []
+    let role = if m.has("r") && c.flag("supportsDeveloperRole") { "developer" } else { "system" }
+    if !q.system.is_empty() { out.push(Msg { role: role.clone(), text: q.system.clone() }) }
+    let sees = m.has("i")
+    let renamed: Vec<(str, str)> = []
+    let custom = pi.grammar.properties(m, known)
+    let pictures: Vec<str> = []
+    let after_result = false
+    for i in 0..history.len() {
+        match history[i] {
+            .User { text, images, .. } => {
+                if after_result && c.flag("requiresAssistantAfterToolResult") { out.push(Msg { role: "assistant", text: "I have processed the tool results." }) }
+                after_result = false
+                let msg = Msg { role: "user" }
+                if !text.is_empty() { msg.parts.push(text_part(text)) }
+                if images.len() > 0 {
+                    if sees { for x in images { msg.parts.push(image_part(x)) } }
+                    else { msg.parts.push(text_part("(image omitted: model does not support images)")) }
+                }
+                out.push(move msg)
+            }
+            .Assistant { reply } => {
+                after_result = false
+                if !(reply.provider == m.provider && reply.api == m.api && reply.model == m.id) {
+                    for call in reply.calls() { renamed.push((call.id.clone(), normal_id(m, call.id))) }
+                }
+                if assistant(m, c, custom, reply) is .Some(msg) { out.push(msg.clone()) }
+            }
+            .Result { call, tool, text, images, .. } => {
+                let id = call.clone()
+                for (from, to) in renamed { if from == call { id = to.clone() } }
+                let said = text.clone()
+                if images.len() > 0 && !sees {
+                    let note = "(tool image omitted: model does not support images)"
+                    said = if said.is_empty() { note.clone() } else { "$said\n$note" }
+                }
+                if blank(said) { said = if images.len() > 0 && sees { "(see attached image)" } else { "(no tool output)" } }
+                let extra = field("tool_call_id", id)
+                if c.flag("requiresToolResultName") && !tool.is_empty() { extra.push(field("name", tool)) }
+                out.push(Msg { role: "tool", text: said, extra })
+                if sees { for x in images { pictures.push(image_part(x)) } }
+                after_result = true
+                if i + 1 < history.len() && history[i + 1] is .Result { .. } { continue }
+                if pictures.len() == 0 { continue }
+                if c.flag("requiresAssistantAfterToolResult") { out.push(Msg { role: "assistant", text: "I have processed the tool results." }) }
+                let msg = Msg { role: "user" }
+                msg.parts.push(text_part("Attached image(s) from tool result:"))
+                for p in pictures { msg.parts.push(p.clone()) }
+                pictures.clear()
+                after_result = false
+                out.push(move msg)
+            }
+            .System { change, .. } => {
+                if change.added.len() > 0 {
+                    let list: Vec<str> = []
+                    for d in change.added { list.push(tool_json(c, pi.grammar.supported(m), d)) }
+                    out.push(Msg { role: "system", null: true, extra: ",\"tools\":[${std.text.join(list, ",")}]" })
+                }
+                let text = change.update()
+                if !text.is_empty() { out.push(Msg { role: role.clone(), text }) }
+            }
+        }
+    }
+    out
+}
+
+/// Puts `mark` on the last text of `msg`; false when it has none.
+fn marked(mut msg: Msg, mark: str) -> bool {
+    if msg.parts.len() == 0 {
+        if msg.null || msg.text.is_empty() { return false }
+        let part = text_part(msg.text)
+        msg.parts.push("${part[0..part.len() - 1]},\"cache_control\":$mark}")
+        return true
+    }
+    let i = msg.parts.len()
+    while i > 0 {
+        i -= 1
+        let part = msg.parts[i].clone()
+        if !part.starts_with("{\"type\":\"text\"") { continue }
+        msg.parts[i] = "${part[0..part.len() - 1]},\"cache_control\":$mark}"
+        return true
+    }
+    false
+}
+
+fn put_messages(mut out: std.bytes.Bytes, list: Vec<Msg>) {
+    out.push_byte('[')
+    let first = true
+    for x in list {
+        if !first { out.push_byte(',') }
+        first = false
+        // A message that only declares tools has no content at all.
+        if x.role == "system" && x.null { out.push_str("{\"role\":\"system\"${x.extra}}"); continue }
+        out.push_str("{\"role\":\"${x.role}\",\"content\":")
+        if x.parts.len() > 0 { out.push_str("[${std.text.join(x.parts, ",")}]") }
+        else if x.null { out.push_str("null") }
+        else { pi.message.put_str(mut out, x.text) }
+        out.push_str(x.extra)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+// ---- strict tool schemas ----
+
+const UNSTRICT: str = "$$ref $$defs definitions allOf oneOf patternProperties dependentSchemas dependencies unevaluatedProperties propertyNames contains prefixItems not if then else";
+
+fn structured(s: std.json.Value) -> bool {
+    if s.get_view("properties").is_some() || s.get_view("items").is_some() { return true }
+    let types = pi.tool.raw_at(s, "type")
+    types.contains("\"object\"") || types.contains("\"array\"")
+}
+
+fn nullable(s: std.json.Value) -> bool {
+    if pi.tool.raw_at(s, "type").contains("\"null\"") { return true }
+    if s.get_view("const") is .Some(x) { if x.is_null() { return true } }
+    if s.get_view("enum") is .Some(e) { for i in 0..e.len() { if e.at_view(i) is .Some(x) { if x.is_null() { return true } } } }
+    if s.get_view("anyOf") is .Some(a) { for i in 0..a.len() { if a.at_view(i) is .Some(x) { if nullable(x.clone()) { return true } } } }
+    false
+}
+
+/// `schema` in the strict subset: every property required, the optional ones nullable. `.None` when it has no such form.
+pub fn strict_schema(schema: std.json.Value) -> Option<str> {
+    match strict_or_why(schema) { .Ok(s) => .Some(s.clone()), .Err(_) => .None }
+}
+
+/// [[strict_schema]], saying what keeps a schema out of the subset.
+pub fn strict_or_why(schema: std.json.Value) -> Result<str, str> {
+    let .Some(.Object { keys, values }) = Option.Some(schema.clone()) else { return .Err("boolean schemas are unsupported") }
+    for k in UNSTRICT.split(" ") { if schema.get_view(k).is_some() { return .Err("$k schemas are unsupported") } }
+    if schema.get_view("type").is_none() && schema.get_view("anyOf").is_none() && schema.get_view("enum").is_none() { return .Err("schemas without a type are unsupported") }
+    let object = pi.tool.text_at(schema, "type") == "object"
+    if schema.get_view("properties").is_some() && !object { return .Err("properties require type object") }
+    if object { if schema.get_view("additionalProperties") is .Some(x) { if x.as_bool() != .Some(false) { return .Err("schema-valued or true additionalProperties is unsupported") } } }
+    let names: Vec<str> = []
+    let required: Vec<str> = []
+    if schema.get_view("required") is .Some(r) {
+        if object && !r.is_array() { return .Err("object required must be a string array") }
+        required = pi.tool.strings_at(schema, "required")
+        if object && required.len() != r.len() { return .Err("object required must be a string array") }
+    }
+    let properties: Vec<str> = []
+    if object {
+        if schema.get_view("properties") is .Some(p) {
+            let .Some(.Object { keys: ks, values: vs }) = Option.Some(p.clone()) else { return .Err("object properties must be a schema map") }
+            for i in 0..vs.len() {
+                let inner = strict_or_why(vs[i])?
+                if !required.contains(ks[i]) && !nullable(vs[i]) { inner = "{\"anyOf\":[$inner,{\"type\":\"null\"}]}" }
+                names.push(ks[i].clone())
+                properties.push("${pi.tool.quoted(ks[i])}:$inner")
+            }
+        }
+        for r in required { if !names.contains(r) { return .Err("required contains an unknown property") } }
+    }
+    let quoted: Vec<str> = []
+    for n in names { quoted.push(pi.tool.quoted(n)) }
+    let fields: Vec<str> = []
+    for i in 0..values.len() {
+        let key = keys[i].clone()
+        let value = values[i].encode()
+        if key == "anyOf" {
+            let .Some(list) = schema.get_view("anyOf") else { return .Err("anyOf must contain at least one schema") }
+            if !list.is_array() || list.len() == 0 { return .Err("anyOf must contain at least one schema") }
+            let variants: Vec<str> = []
+            for j in 0..list.len() {
+                let .Some(x) = list.at_view(j) else { return .Err("anyOf must contain at least one schema") }
+                if structured(x.clone()) { return .Err("object and array unions are unsupported") }
+                variants.push(strict_or_why(x.clone())?)
+            }
+            value = "[${std.text.join(variants, ",")}]"
+        } else if key == "items" {
+            let .Some(x) = schema.get_view("items") else { return .Err("tuple schemas are unsupported") }
+            if x.is_array() { return .Err("tuple schemas are unsupported") }
+            value = strict_or_why(x.clone())?
+        } else if object && key == "properties" { value = "{${std.text.join(properties, ",")}}" }
+        else if object && key == "required" { value = "[${std.text.join(quoted, ",")}]" }
+        fields.push("${pi.tool.quoted(key)}:$value")
+    }
+    if object {
+        if schema.get_view("required").is_none() { fields.push("\"required\":[${std.text.join(quoted, ",")}]") }
+        if schema.get_view("additionalProperties").is_none() { fields.push("\"additionalProperties\":false") }
+    }
+    .Ok("{${std.text.join(fields, ",")}}")
+}
+
+fn tool_json(c: pi.compat.Compat, grammar: bool, d: pi.tool.Def) -> str {
+    if pi.grammar.resolve(d, grammar) is .Ok(.Some(custom)) { return pi.grammar.chat_tool_json(d, custom) }
+    let strict_ok = c.flag("supportsStrictMode")
+    let schema = d.schema.clone()
+    let strict = false
+    if strict_ok && !d.sampling.is_empty() {
+        if (try std.json.Value.parse(d.schema)) is .Ok(v) { if strict_schema(v.clone()) is .Some(s) { schema = s.clone(); strict = true } }
+    }
+    let flag = if !strict_ok { "" } else if strict { ",\"strict\":true" } else { ",\"strict\":false" }
+    "{\"type\":\"function\",\"function\":{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parameters\":$schema$flag}}"
+}
+
+// ---- parameters ----
+
+/// What the provider calls `level`; "" when the model has no value for it.
+fn named(m: pi.model.Model, level: str) -> str { m.mapped(level) ?? level.clone() }
+
+/// Upstream's level for the request: "" when thinking is off.
+fn effort_of(m: pi.model.Model, thinking: str) -> str {
+    if thinking == "off" { return "" }
+    let level = m.clamp(thinking)
+    if level == "off" { "" } else { level }
+}
+
+/// The token budget of `level`, leaving room for the answer under `ceiling`.
+pub fn budget(q: pi.provider.Ask, level: str, ceiling: u64) -> u64 {
+    let level = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+    let tokens: u64 = if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 16384 }
+    for (name, n) in q.budgets { if name == level { tokens = n } }
+    std.num.min<u64>(tokens, if ceiling > 1024 { ceiling - 1024 } else { 0 })
+}
+
+/// `chatTemplateKwargs` or `chatTemplateArgs`, with their `$$var` entries filled in; "" when nothing is left.
+fn template(m: pi.model.Model, raw: str, effort: str, tokens: u64) -> str {
+    let v = std.json.Value.parse(raw) ?? return ""
+    let .Some(.Object { keys, values }) = Option.Some(v) else { return "" }
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        let x = values[i].clone()
+        let value = x.encode()
+        if x.is_object() {
+            if effort.is_empty() && pi.tool.flag_at(x, "omitWhenOff", false) { continue }
+            let what = pi.tool.text_at(x, "$$var")
+            if what == "thinking.enabled" { value = "${!effort.is_empty()}" }
+            else if what == "thinking.budget" {
+                if tokens == 0 { continue }
+                value = "$tokens"
+            } else {
+                let name = if effort.is_empty() { m.mapped("off") ?? "" } else { named(m, effort) }
+                if name.is_empty() { continue }
+                value = pi.tool.quoted(name)
+            }
+        }
+        out.push("${pi.tool.quoted(keys[i])}:$value")
+    }
+    if out.len() == 0 { "" } else { "{${std.text.join(out, ",")}}" }
+}
+
+fn put_thinking(mut out: std.bytes.Bytes, m: pi.model.Model, c: pi.compat.Compat, effort: str, tokens: u64) {
+    if !m.has("r") { return }
+    let format = c.text("thinkingFormat")
+    let on = !effort.is_empty()
+    let can = c.flag("supportsReasoningEffort")
+    let flag = if on { "true" } else { "false" }
+    let off = m.mapped("off")
+    let no_off = off == .Some("")
+    let value = if on { named(m, effort) } else { "" }
+    if format == "zai" {
+        out.push_str(if on { ",\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false}" } else { ",\"thinking\":{\"type\":\"disabled\"}" })
+        if on && can && !value.is_empty() { out.push_str(field("reasoning_effort", value)) }
+    } else if format == "qwen" {
+        out.push_str(",\"enable_thinking\":$flag")
+        if on && can && !value.is_empty() { out.push_str(field("reasoning_effort", value)) }
+    } else if format == "qwen-chat-template" {
+        out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":$flag,\"preserve_thinking\":true}")
+    } else if format == "chat-template" {
+        let kwargs = template(m, c.raw("chatTemplateKwargs"), effort, tokens)
+        if !kwargs.is_empty() { out.push_str(",\"chat_template_kwargs\":$kwargs") }
+    } else if format == "baseten" {
+        let args = template(m, c.raw("chatTemplateArgs"), effort, tokens)
+        if !args.is_empty() { out.push_str(",\"chat_template_args\":$args") }
+        let name = if on { named(m, effort) } else { off ?? "" }
+        if can && !name.is_empty() { out.push_str(field("reasoning_effort", name)) }
+    } else if format == "deepseek" {
+        if on { out.push_str(",\"thinking\":{\"type\":\"enabled\"}") }
+        else if !no_off { out.push_str(",\"thinking\":{\"type\":\"disabled\"}") }
+        if on && can { out.push_str(field("reasoning_effort", if value.is_empty() { effort.clone() } else { value.clone() })) }
+    } else if format == "openrouter" {
+        if on { out.push_str(",\"reasoning\":{\"effort\":${pi.tool.quoted(if value.is_empty() { effort.clone() } else { value.clone() })}}") }
+        else if !no_off { out.push_str(",\"reasoning\":{\"effort\":${pi.tool.quoted(off ?? "none")}}") }
+    } else if format == "together" {
+        out.push_str(",\"reasoning\":{\"enabled\":$flag}")
+        if on && can { out.push_str(field("reasoning_effort", if value.is_empty() { effort.clone() } else { value.clone() })) }
+    } else if format == "string-thinking" {
+        if on { out.push_str(field("thinking", if value.is_empty() { effort.clone() } else { value.clone() })) }
+        else if !no_off { out.push_str(field("thinking", off ?? "none")) }
+    } else if on && can { out.push_str(field("reasoning_effort", if value.is_empty() { effort.clone() } else { value.clone() })) }
+    else if !on && can && off is .Some(name) && !name.is_empty() { out.push_str(field("reasoning_effort", name)) }
+}
+
+/// The output tokens to ask for: the caller's or the model's, within what the context leaves.
+pub fn fit_tokens(m: pi.model.Model, q: pi.provider.Ask) -> u64 {
+    let want = if q.max_tokens > 0 { q.max_tokens } else { m.max_output }
+    if m.context == 0 { return std.num.max<u64>(1, want) }
+    let used: u64 = 0
+    for x in q.messages {
+        match x {
+            .User { text, images, .. } => used += (text.len() * 2 + images.len() * 9600 + 6) / 7,
+            .Result { text, images, .. } => used += (text.len() * 2 + images.len() * 9600 + 6) / 7,
+            .System { change, .. } => used += (change.render().len() * 2 + 6) / 7,
+            .Assistant { reply } => {
+                let failed = reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted
+                if !failed && reply.usage.total() > 0 { used = reply.usage.total(); continue }
+                let chars: u64 = 0
+                for b in reply.blocks {
+                    match b {
+                        .Text { text } => chars += text.len(),
+                        .Thinking { text, .. } => chars += text.len(),
+                        .Call { name, args, .. } => chars += name.len() + args.len(),
+                    }
+                }
+                used += (chars * 2 + 6) / 7
+            }
+        }
+    }
+    let margin = std.num.max<u64>(4096, (used * 15 + 99) / 100)
+    let room: u64 = if m.context > used + margin { m.context - used - margin } else { 0 }
+    if room < 32768 {
+        let tight: u64 = if m.context > used + 4096 { m.context - used - 4096 } else { 0 }
+        room = std.num.min<u64>(32768, tight)
+    }
+    std.num.min<u64>(want, std.num.max<u64>(1, room))
+}
+
+/// The Chat Completions request.
+pub fn body(m: pi.model.Model, asked: pi.provider.Ask) -> str {
+    let c = pi.compat.of(m)
+    let native = c.flag("supportsMidConvoSystemMessages")
+    let support = if native && c.flag("supportsMidConvoToolAdditions") { pi.transcript.Support.Additions } else { pi.transcript.Support.None }
+    let laid = pi.provider.lay(asked, native, support)
+    let q = laid.q.clone()
+    let cache = if q.cache.is_empty() { "short" } else { q.cache.clone() }
+    let long = cache == "long" && c.flag("supportsLongCacheRetention")
+    let history = messages(m, c, q, laid.declared)
+    if !q.sweet_reminder.is_empty() { history.push(Msg { role: "system", text: q.sweet_reminder.clone() }) }
+    let tools: Vec<str> = []
+    for d in q.tools { if d.reach == pi.tool.Reach.Direct { tools.push(tool_json(c, pi.grammar.supported(m), d)) } }
+    if c.text("cacheControlFormat") == "anthropic" && cache != "none" {
+        let mark = if long { "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" } else { "{\"type\":\"ephemeral\"}" }
+        for i in 0..history.len() {
+            if history[i].role == "system" || history[i].role == "developer" { let _ = marked(mut history[i], mark); break }
+        }
+        if tools.len() > 0 {
+            let last = tools.pop() ?? ""
+            tools.push("${last[0..last.len() - 1]},\"cache_control\":$mark}")
+        }
+        let i = history.len()
+        while i > 0 {
+            i -= 1
+            if history[i].role != "system" && history[i].role != "developer" && marked(mut history[i], mark) { break }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    pi.message.put_str(mut out, m.id)
+    out.push_str(",\"messages\":")
+    put_messages(mut out, history)
+    out.push_str(",\"stream\":true")
+    let mode = c.text("promptCacheKeyMode")
+    let keyed = mode == "enabled" || (mode != "disabled" && (m.base.contains("api.openai.com") || long))
+    if cache != "none" && keyed && !q.session.is_empty() { out.push_str(field("prompt_cache_key", clamp_cache_key(q.session))) }
+    if long { out.push_str(",\"prompt_cache_retention\":\"24h\"") }
+    if c.flag("supportsUsageInStreaming") { out.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    if c.flag("supportsStore") { out.push_str(",\"store\":false") }
+    let ceiling = fit_tokens(m, q)
+    out.push_str(",\"${c.text("maxTokensField")}\":$ceiling")
+    if !q.temperature.is_empty() { out.push_str(",\"temperature\":${q.temperature}") }
+    if tools.len() > 0 {
+        out.push_str(",\"tools\":[${std.text.join(tools, ",")}]")
+        if c.flag("zaiToolStream") { out.push_str(",\"tool_stream\":true") }
+    } else if c.flag("requiresToolsWithToolHistory") && tool_history(q.messages) { out.push_str(",\"tools\":[]") }
+    if !q.tool_choice.is_empty() { out.push_str(",\"tool_choice\":${q.tool_choice}") }
+    let priority = c.raw("vllmPriority")
+    if !priority.is_empty() { out.push_str(",\"priority\":$priority") }
+    let effort = effort_of(m, q.thinking)
+    let tokens: u64 = if effort.is_empty() || !m.has("r") { 0 } else { budget(q, effort, ceiling) }
+    put_thinking(mut out, m, c, effort, tokens)
+    let slot = c.text("thinkingTokenBudgetField")
+    if !slot.is_empty() && tokens > 0 { out.push_str(",\"$slot\":$tokens") }
+    let routing = c.raw("openRouterRouting")
+    if !routing.is_empty() { out.push_str(",\"provider\":$routing") }
+    if (try std.json.Value.parse(c.raw("vercelGatewayRouting"))) is .Ok(v) {
+        let picks: Vec<str> = []
+        for k in ["only", "order"] {
+            let raw = pi.tool.raw_at(v, k)
+            if !raw.is_empty() { picks.push("\"$k\":$raw") }
+        }
+        if picks.len() > 0 { out.push_str(",\"providerOptions\":{\"gateway\":{${std.text.join(picks, ",")}}}") }
+    }
+    out.push_byte('}')
+    sampled(out.to_str() ?? "", m, q)
+}
+
+/// The request with the sampling parameters of the model, of its thinking level and of the call, later ones winning.
+pub fn sampled(body: str, m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let c = std.json.Value.parse(m.compat) ?? std.json.Value.Null
+    let level = m.clamp(q.thinking)
+    let out = body.clone()
+    if c.get_view("samplingParams") is .Some(x) { out = over(out, x.to_owned()) }
+    if (try std.json.Value.parse(m.sampling)) is .Ok(x) { out = over(out, x.clone()) }
+    if c.get_view("samplingParamsByThinkingLevel") is .Some(levels) { if levels.get_view(level) is .Some(x) { out = over(out, x.to_owned()) } }
+    if (try std.json.Value.parse(m.sampling_levels)) is .Ok(levels) { if levels.get_view(level) is .Some(x) { out = over(out, x.to_owned()) } }
+    if (try std.json.Value.parse(q.sampling)) is .Ok(x) { out = over(out, x.clone()) }
+    out
+}
+
+/// The members of `top` over those of the object `under`.
+fn over(under: str, top: std.json.Value) -> str { pi.models_config.merge(under, top, 0, []) }
+
+/// Headers that keep one session on one backend.
+pub fn affinity(m: pi.model.Model, q: pi.provider.Ask) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let c = pi.compat.of(m)
+    if q.session.is_empty() || q.cache == "none" || !c.flag("sendSessionAffinityHeaders") { return out }
+    let format = c.text("sessionAffinityFormat")
+    if format == "openrouter" { out.push(("x-session-id", q.session.clone())); return out }
+    if m.api == "anthropic-messages" { out.push(("x-session-affinity", q.session.clone())); return out }
+    if format == "openai" { out.push(("session_id", q.session.clone())) }
+    out.push(("x-client-request-id", q.session.clone()))
+    out.push(("x-session-affinity", q.session.clone()))
+    out
+}
+
+fn tool_history(list: Vec<pi.message.Message>) -> bool {
+    for x in list {
+        if x is .Result { .. } { return true }
+        if x is .Assistant { reply } { if reply.calls().len() > 0 { return true } }
+    }
+    false
+}
+
+// ---- the stream ----
+
+/// What one Chat Completions stream keeps between chunks. Text, thinking and every tool call grow side by side.
+pub struct Chat {
+    on: bool = false,
+    openrouter: bool = false,
+    text_at: Option<u64> = .None,
+    think_at: Option<u64> = .None,
+    by_index: Vec<(u64, u64)> = [],
+    by_id: Vec<(str, u64)> = [],
+    /// `reasoning_details` entries as ordered key and raw JSON pairs.
+    details: Vec<Vec<(str, str)>> = [],
+    field: str = "",
+    /// Blocks of custom tool calls, whose arguments are still open.
+    custom: Vec<u64> = [],
+    opaque: str = "",
+    finished: bool = false,
+    native: str = "",
+}
+
+fn pair_of(d: Vec<(str, str)>, key: str) -> str {
+    for (k, v) in d { if k == key { return v.clone() } }
+    ""
+}
+
+fn set_pair(mut d: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..d.len() { if d[i].0 == key { d[i] = (key.clone(), value.clone()); return } }
+    d.push((key.clone(), value.clone()))
+}
+
+/// The string inside a raw JSON string, "" for anything else.
+fn unquoted(raw: str) -> str {
+    let v = std.json.Value.parse(raw) ?? return ""
+    v.as_str() ?? ""
+}
+
+fn add_detail(mut list: Vec<Vec<(str, str)>>, v: std.json.Value) {
+    let .Some(.Object { keys, values }) = Option.Some(v.clone()) else { return }
+    let next: Vec<(str, str)> = []
+    for i in 0..values.len() { next.push((keys[i].clone(), values[i].encode())) }
+    if !detail(v) {
+        let bare = pi.tool.text_at(v, "type") == "reasoning.text" && pi.tool.text_at(v, "text").is_empty() && !pi.tool.text_at(v, "signature").is_empty()
+        if !bare { return }
+        set_pair(mut next, "text", "\"\"")
+    }
+    let kind = pair_of(next, "type")
+    let grows = if kind == "\"reasoning.text\"" { "text" } else if kind == "\"reasoning.summary\"" { "summary" } else { "" }
+    if !grows.is_empty() && list.len() > 0 {
+        let last = list.pop() ?? return
+        let index = pair_of(next, "index")
+        let had = pair_of(last, "index")
+        if pair_of(last, "type") == kind && (index.is_empty() || had.is_empty() || index == had) {
+            set_pair(mut last, grows, pi.tool.quoted("${unquoted(pair_of(last, grows))}${unquoted(pair_of(next, grows))}"))
+            let signature = pair_of(next, "signature")
+            if grows == "text" && !unquoted(signature).is_empty() && unquoted(pair_of(last, "signature")).is_empty() { set_pair(mut last, "signature", signature) }
+            let id = pair_of(next, "id")
+            let held = pair_of(last, "id")
+            if !id.is_empty() && (held.is_empty() || held == "null") { set_pair(mut last, "id", id) }
+            let format = pair_of(next, "format")
+            if !format.is_empty() && unquoted(pair_of(last, "format")).is_empty() { set_pair(mut last, "format", format) }
+            if had.is_empty() && !index.is_empty() { set_pair(mut last, "index", index) }
+            list.push(move last)
+            return
+        }
+        list.push(move last)
+    }
+    list.push(move next)
+}
+
+/// What the thinking block's signature becomes at the end; "" keeps the field name it started with.
+pub fn Chat.replay(c: Chat) -> str {
+    if c.details.len() > 0 {
+        let out: Vec<str> = []
+        for d in c.details {
+            let fields: Vec<str> = []
+            for (k, v) in d { fields.push("${pi.tool.quoted(k)}:$v") }
+            out.push("{${std.text.join(fields, ",")}}")
+        }
+        return "[${std.text.join(out, ",")}]"
+    }
+    if c.opaque.is_empty() { "" } else { encode_signature(Signature.Opaque { name: c.field.clone(), opaque: c.opaque.clone() }) }
+}
+
+fn thinking_slot(mut f: pi.stream.Fold, signature: str) -> u64 {
+    if f.chat.think_at is .Some(at) { return at }
+    let at = f.add_thinking(signature)
+    f.chat.think_at = .Some(at)
+    at
+}
+
+fn take_usage(mut f: pi.stream.Fold, v: std.json.Value) {
+    let u = pi.message.Usage {}
+    let prompt = pi.tool.count_at(v, "prompt_tokens", 0)
+    let cached: u64 = pi.tool.count_at(v, "prompt_cache_hit_tokens", pi.tool.count_at(v, "cached_tokens", 0))
+    let wrote: u64 = 0
+    if v.get_view("prompt_tokens_details") is .Some(d) {
+        cached = pi.tool.count_at(d, "cached_tokens", cached)
+        wrote = pi.tool.count_at(d, "cache_write_tokens", 0)
+    }
+    u.cache_read = cached
+    u.cache_write = wrote
+    u.input = if prompt > cached + wrote { prompt - cached - wrote } else { 0 }
+    u.output = pi.tool.count_at(v, "completion_tokens", 0)
+    if v.get_view("completion_tokens_details") is .Some(d) { u.reasoning = pi.tool.count_at(d, "reasoning_tokens", 0) }
+    if u.reasoning == 0 { u.reasoning = pi.tool.count_at(v, "reasoning_tokens", 0) }
+    if f.chat.openrouter { u.billed = reported_cost(v) }
+    f.r.usage = u
+}
+
+fn cost_at(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let d = x.as_f64() ?? return .None
+    if !(d >= 0.0) { return .None }
+    .Some((d * 1000000000.0 + 0.5).to_u64())
+}
+
+/// OpenRouter's billed total, when its accounting is complete.
+pub fn reported_cost(v: std.json.Value) -> Option<u64> {
+    let cost = cost_at(v, "cost") ?? return .None
+    let .Some(x) = v.get_view("is_byok") else { return .None }
+    let byok = x.as_bool() ?? return .None
+    if !byok { return .Some(cost) }
+    let .Some(d) = v.get_view("cost_details") else { return .None }
+    if cost_at(d, "upstream_inference_cost") is .Some(n) { return .Some(cost + n) }
+    let .Some(total) = d.get_view("upstream_inference_cost") else { return .None }
+    if !total.is_null() { return .None }
+    let prompt = cost_at(d, "upstream_inference_prompt_cost") ?? return .None
+    let completions = cost_at(d, "upstream_inference_completions_cost") ?? return .None
+    .Some(cost + prompt + completions)
+}
+
+fn take_call(mut f: pi.stream.Fold, t: std.json.Value) {
+    let name = ""
+    let args = ""
+    let input: Option<str> = .None
+    if t.get_view("function") is .Some(fun) { name = pi.tool.text_at(fun, "name"); args = pi.tool.text_at(fun, "arguments") }
+    else if t.get_view("custom") is .Some(own) { name = pi.tool.text_at(own, "name"); input = .Some(pi.tool.text_at(own, "input")) }
+    let id = pi.tool.text_at(t, "id")
+    let index: Option<u64> = .None
+    if t.get_view("index") is .Some(x) { index = x.as_u64() }
+    let found: Option<u64> = .None
+    if index is .Some(i) { for (s, at) in f.chat.by_index { if s == i { found = .Some(at) } } }
+    if found.is_none() && !id.is_empty() { for (s, at) in f.chat.by_id { if s == id { found = .Some(at) } } }
+    let at: u64 = 0
+    if found is .Some(have) { at = have } else { at = f.add_call(id, name) }
+    if index is .Some(i) { if f.chat.by_index.find_index({ p => p.0 == i }).is_none() { f.chat.by_index.push((i, at)) } }
+    if !id.is_empty() && f.chat.by_id.find_index({ p => p.0 == id }).is_none() { f.chat.by_id.push((id.clone(), at)) }
+    f.extend_call(at, id, name, args)
+    let raw = input ?? return
+    if !f.chat.custom.contains(at) {
+        let property = pi.grammar.property_of(f.inputs, if f.r.blocks[at] is .Call { name, .. } { name.clone() } else { "" })
+        f.extend_call(at, "", "", "{${pi.tool.quoted(if property.is_empty() { "input" } else { property })}:\"")
+        f.chat.custom.push(at)
+    }
+    pi.responses.custom_delta(mut f, at, raw)
+}
+
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    if data == "[DONE]" { return }
+    let v = std.json.Value.parse(data)?
+    if !v.is_object() { return }
+    f.chat.on = true
+    if v.get_view("error") is .Some(e) { f.refuse(if e.as_str() is .Some(s) { s } else { pi.tool.text_at(e, "message") }); return }
+    if f.r.response_id.is_empty() { f.r.response_id = pi.tool.text_at(v, "id") }
+    let answered = pi.tool.text_at(v, "model")
+    if f.r.response_model.is_empty() && answered != f.r.model { f.r.response_model = answered }
+    let counted = false
+    if v.get_view("usage") is .Some(u) { if u.is_object() { take_usage(mut f, u.clone()); counted = true } }
+    let .Some(list) = v.get_view("choices") else { return }
+    let .Some(c) = list.at_view(0) else { return }
+    if !counted { if c.get_view("usage") is .Some(u) { if u.is_object() { take_usage(mut f, u.clone()) } } }
+    let native = if f.chat.openrouter { pi.tool.text_at(c, "native_finish_reason") } else { "" }
+    if !native.is_empty() { f.chat.native = native }
+    let why = pi.tool.text_at(c, "finish_reason")
+    if !why.is_empty() { finish_reason(mut f, why) }
+    let .Some(d) = c.get_view("delta") else { return }
+    for name in REASONING_FIELDS.split(" ") {
+        let piece = pi.tool.text_at(d, name)
+        if piece.is_empty() { continue }
+        let signature = if f.r.provider == "opencode-go" && name == "reasoning" { "reasoning_content" } else { name.clone() }
+        f.chat.field = signature.clone()
+        let at = thinking_slot(mut f, signature)
+        f.extend(at, piece)
+        break
+    }
+    let opaque = pi.tool.text_at(d, "reasoning_opaque")
+    if !opaque.is_empty() { let _ = thinking_slot(mut f, ""); f.chat.opaque = opaque }
+    if d.get_view("reasoning_details") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(x) = all.at_view(i) else { break }
+            let before = f.chat.details.len()
+            add_detail(mut f.chat.details, x.clone())
+            if f.chat.details.len() > before || before > 0 { let _ = thinking_slot(mut f, "") }
+        }
+    }
+    let text = pi.tool.text_at(d, "content")
+    if !text.is_empty() {
+        let at: u64 = 0
+        if f.chat.text_at is .Some(have) { at = have } else { at = f.add_text(); f.chat.text_at = .Some(at) }
+        f.extend(at, text)
+    }
+    if d.get_view("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            let .Some(t) = calls.at_view(i) else { break }
+            take_call(mut f, t.clone())
+        }
+    }
+}
+
+fn finish_reason(mut f: pi.stream.Fold, why: str) {
+    f.chat.finished = true
+    f.r.raw_stop = why.clone()
+    if why == "stop" || why == "end" { f.r.stop = pi.message.Stop.Stop }
+    else if why == "length" { f.r.stop = pi.message.Stop.Length }
+    else if why == "function_call" || why == "tool_calls" { f.r.stop = pi.message.Stop.ToolUse }
+    else { f.refuse("Provider finish_reason: $why") }
+    let native = f.chat.native.clone()
+    if native.is_empty() || native == why { return }
+    f.r.raw_stop = "$why.$native"
+    if f.r.stop == pi.message.Stop.Error { f.r.error = "${f.r.error} (native_finish_reason: $native)" }
+}
+
+/// Ends the stream of `m`: closes the blocks and settles how the reply stopped.
+pub fn finish(mut f: pi.stream.Fold, m: pi.model.Model) {
+    // A custom tool's input is raw text; only the end of the stream says it is complete.
+    for at in f.chat.custom.clone() { f.extend_call(at, "", "", "\"}") }
+    f.settle()
+    let c = pi.compat.of(m)
+    if f.r.stop == pi.message.Stop.Error { return }
+    if !f.chat.finished {
+        if c.flag("supportsFinishReason") { f.refuse("Stream ended without finish_reason"); return }
+        f.r.stop = if f.r.calls().len() > 0 { pi.message.Stop.ToolUse } else { pi.message.Stop.Stop }
+    }
+    let native = f.chat.native.clone()
+    if f.r.stop != pi.message.Stop.Stop || std.text.lower(native) != "malformed_response" { return }
+    for b in f.r.blocks {
+        if b is .Call { .. } { return }
+        if b is .Text { text } { if !blank(text) { return } }
+    }
+    f.refuse("OpenRouter returned an empty response (native_finish_reason: $native)")
+}

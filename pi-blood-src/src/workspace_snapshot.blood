@@ -1,0 +1,174 @@
+namespace pi.workspace_snapshot
+
+fn base(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() > 0 { parts[parts.len() - 1].clone() } else { path.clone() }
+}
+
+fn cmd(program: str, args: Vec<str>, cwd: str, stop: std.tasks.CancelSource) -> str needs { pi.Crew } {
+    let r = pi.tools.exec(program, args, cwd, stop, 4000, 2097152)
+    if r.code != 0 { return "" }
+    r.stdout.trim()
+}
+
+fn mtime(path: str, cwd: str, stop: std.tasks.CancelSource) -> u64 needs { pi.Crew } {
+    let r = pi.tools.exec("stat", ["-f", "%m", path.clone()], cwd, stop, 1000, 64)
+    if r.code == 0 { return std.num.parse_u64(r.stdout.trim()) ?? 0 }
+    let l = pi.tools.exec("stat", ["-c", "%Y", path.clone()], cwd, stop, 1000, 64)
+    if l.code == 0 { return std.num.parse_u64(l.stdout.trim()) ?? 0 }
+    0
+}
+
+struct Found { path: str, mtime: u64, size: u64 }
+
+fn walk(dir: str, depth: u64, cwd: str, stop: std.tasks.CancelSource, mut out: Vec<Found>) needs { pi.Crew } {
+    if dir.is_empty() || depth > 4 { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        let path = std.path.join(dir, e.name.clone())
+        let st = std.sys.Fs.stat(path) ?? continue
+        if st.kind is .Dir {
+            if depth < 4 { walk(path, depth + 1, cwd, stop, mut out) }
+        } else if st.kind is .File && st.len > 0 {
+            let lower = std.text.lower(e.name.clone())
+            if lower.ends_with(".jsonl") || lower.ends_with(".log") || lower.ends_with(".txt") {
+                out.push(Found { path: path.clone(), mtime: mtime(path, cwd, stop), size: st.len })
+            }
+        }
+    }
+}
+
+fn char_slice(text: str, max_chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= max_chars { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+fn type_of(v: std.json.Value) -> str {
+    if v.get_view("type") is .Some(t) { return t.as_str() ?? "?" }
+    if v.get_view("event") is .Some(ev) { if ev.get_view("type") is .Some(t) { return t.as_str() ?? "?" } }
+    "?"
+}
+
+fn ts_of(v: std.json.Value) -> str {
+    if v.get_view("timestamp") is .Some(t) { return t.as_str() ?? "" }
+    if v.get_view("time") is .Some(t) { return t.as_str() ?? "" }
+    ""
+}
+
+fn first_text(v: std.json.Value) -> str {
+    let .Some(msg) = v.get_view("message") else { return "" }
+    let .Some(content) = msg.get_view("content") else { return "" }
+    for i in 0..content.len() {
+        let .Some(c) = content.at_view(i) else { continue }
+        let kind = ""
+        if c.get_view("type") is .Some(x) { kind = x.as_str() ?? "" }
+        if kind != "text" { continue }
+        if c.get_view("text") is .Some(t) {
+            let raw = t.as_str() ?? ""
+            let flat = ""
+            let prev = false
+            for ch in raw.chars() {
+                if ch == 32 || ch == 9 || ch == 10 || ch == 13 { if !prev { std.text.push_char(mut flat, std.text.Char(32)) }; prev = true }
+                else { std.text.push_char(mut flat, ch); prev = false }
+            }
+            return char_slice(flat.trim(), 80)
+        }
+    }
+    ""
+}
+
+fn summarize(path: str, size: u64) -> str needs { std.sys.Fs } {
+    let name = base(path)
+    if size > 33554432 { return "${name} (too large to summarize)" }
+    let text = std.sys.Fs.read_text(path) ?? return "${name} (unreadable)"
+    let lines: Vec<str> = []
+    for l in text.split("\n") { if !l.trim().is_empty() { lines.push(l.clone()) } }
+    let types: Vec<str> = []
+    let counts: Vec<u64> = []
+    let first_ts = ""
+    let last_ts = ""
+    let compactions: Vec<str> = []
+    let tail: Vec<str> = []
+    let total = lines.len()
+    for i in 0..total {
+        let line = lines[i].clone()
+        let o = std.json.Value.parse(line) ?? continue
+        let t = type_of(o)
+        let hit = types.find_index({ x => x == t })
+        if hit is .Some(j) { counts[j] += 1 } else { types.push(t.clone()); counts.push(1) }
+        let ts = ts_of(o)
+        if !ts.is_empty() { if first_ts.is_empty() { first_ts = ts.clone() }; last_ts = ts.clone() }
+        if t == "compaction" {
+            let before: u64 = 0
+            if o.get_view("tokensBefore") is .Some(x) { before = x.as_u64() ?? 0 }
+            compactions.push("${ts} tokensBefore=${before}")
+        }
+        if total >= 4 && i >= total - 4 {
+            let role = ""
+            if o.get_view("message") is .Some(m) { if m.get_view("role") is .Some(r) { role = r.as_str() ?? "" } }
+            let txt = first_text(o)
+            let head = if role.is_empty() { t.clone() } else { "${t}:${role}" }
+            let entry = if txt.is_empty() { head } else { "${head} ${txt}" }
+            tail.push(entry)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..types.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> Ordering => counts[b].cmp(counts[a]) })
+    let top: Vec<str> = []
+    for k in 0..std.num.min<u64>(order.len(), 7) {
+        let j = order[k]
+        top.push("${types[j]}=${counts[j]}")
+    }
+    let out = "${name}  ${(size + 512) / 1024}KB  entries=${total}"
+    if !first_ts.is_empty() { out.push("\n  time=${first_ts} .. ${last_ts}") }
+    if top.len() > 0 { out.push("\n  types: ${std.text.join(top, ", ")}") }
+    if compactions.len() > 0 { out.push("\n  compactions: ${std.text.join(compactions, " | ")}") }
+    if tail.len() > 0 { out.push("\n  tail: ${std.text.join(tail, " || ")}") }
+    out
+}
+
+pub fn run(cwd: str, home: str, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
+    let parts: Vec<str> = []
+    parts.push("cwd: ${cwd}")
+    let branch = cmd("git", ["branch", "--show-current"], cwd, stop)
+    let status = cmd("git", ["status", "--short"], cwd, stop)
+    let log = cmd("git", ["log", "--oneline", "-5"], cwd, stop)
+    let b = if branch.is_empty() { "(detached)" } else { branch.clone() }
+    let s = if status.is_empty() { "(clean)" } else { status.clone() }
+    let g = if log.is_empty() { "(none)" } else { log.clone() }
+    parts.push("git branch: ${b}")
+    parts.push("git status:\n${s}")
+    parts.push("recent commits:\n${g}")
+    let top_names: Vec<str> = []
+    let entries = std.sys.Fs.list(cwd) ?? []
+    for e in entries {
+        if e.name.starts_with(".") && e.name != ".gitignore" { continue }
+        if top_names.len() >= 40 { break }
+        top_names.push(e.name.clone())
+    }
+    parts.push("top-level: ${std.text.join(top_names, ", ")}")
+    let found: Vec<Found> = []
+    let log_dir = cmd("printenv", ["SWEET_LOG_DIR"], cwd, stop)
+    if !log_dir.is_empty() { walk(log_dir, 0, cwd, stop, mut found) }
+    walk(std.path.join(home, ".local/share/sweet/logs"), 0, cwd, stop, mut found)
+    walk(std.path.join(home, ".pi/agent/sessions"), 0, cwd, stop, mut found)
+    found.sort_by({ (a: Found, b: Found) -> Ordering => b.mtime.cmp(a.mtime) })
+    parts.push("\nrecent log/session files (HOME data):")
+    if found.len() == 0 { parts.push("(none found)") }
+    for i in 0..std.num.min<u64>(found.len(), 5) {
+        let f = found[i].clone()
+        parts.push("- ${f.path}")
+        let summary = summarize(f.path, f.size)
+        for line in summary.split("\n") { parts.push("    ${line}") }
+    }
+    let out = std.text.join(parts, "\n")
+    if out.len() > 7000 { return pi.tool.ok("${out[0..7000]}\n[snapshot truncated; query specific files if needed]") }
+    pi.tool.ok(out)
+}

@@ -1,0 +1,273 @@
+/// Google's Interactions API on the AI Ultra plan (upstream's `api/google-interactions.ts` and its errors). The
+/// request is signed by an `Authorization` header; pi-blood has no sign-in that makes one.
+namespace pi.interactions
+
+pub const API: str = "google-interactions";
+
+fn q(s: str) -> str { pi.tool.quoted(s) }
+
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${q(text)}}" }
+
+fn image_block(i: pi.tool.Image) -> str { "{\"type\":\"image\",\"mime_type\":${q(i.mime)},\"data\":${q(i.data)}}" }
+
+/// The conversation as typed steps. A thought is sent only to the model that signed it.
+fn steps(m: pi.model.Model, asked: pi.provider.Ask) -> Vec<str> {
+    let out: Vec<str> = []
+    // The content of the model_output step at the end of `out`.
+    let said: Vec<str> = []
+    for x in pi.provider.repair(asked.messages.clone()) {
+        match x {
+            .System { .. } => {}
+            .User { text, images, .. } => {
+                said.clear()
+                let content: Vec<str> = []
+                if images.len() == 0 || !text.is_empty() { content.push(text_block(text)) }
+                for i in images { content.push(image_block(i)) }
+                out.push("{\"type\":\"user_input\",\"content\":[${std.text.join(content, ",")}]}")
+            }
+            .Assistant { reply } => {
+                said.clear()
+                let same = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
+                let signed = false
+                for block in reply.blocks {
+                    match block {
+                        .Thinking { text, signature } => {
+                            if !same || (signature.is_empty() && text.trim().is_empty()) { continue }
+                            signed = signed || !signature.is_empty()
+                            let sign = if signature.is_empty() { "" } else { ",\"signature\":${q(signature)}" }
+                            let summary = if text.trim().is_empty() { "" } else { ",\"summary\":[${text_block(text)}]" }
+                            said.clear()
+                            out.push("{\"type\":\"thought\"$sign$summary}")
+                        }
+                        .Text { text } => {
+                            if text.is_empty() { continue }
+                            if said.len() > 0 { let _ = out.pop() ?? "" }
+                            said.push(text_block(text))
+                            out.push("{\"type\":\"model_output\",\"content\":[${std.text.join(said, ",")}]}")
+                        }
+                        .Call { id, name, args } => {
+                            // Gemini rejects a call without a signed thought before it, such as another model's.
+                            if !signed {
+                                out.push("{\"type\":\"thought\",\"signature\":\"skip_thought_signature_validator\"}")
+                                signed = true
+                            }
+                            said.clear()
+                            out.push("{\"type\":\"function_call\",\"id\":${q(id)},\"name\":${q(name)},\"arguments\":${if args.is_empty() { "{}" } else { args }}}")
+                        }
+                    }
+                }
+            }
+            .Result { call, tool, text, images, failed, .. } => {
+                said.clear()
+                let result = q(text)
+                if images.len() > 0 && m.has("i") {
+                    let content: Vec<str> = []
+                    if !text.is_empty() { content.push(text_block(text)) }
+                    for i in images { content.push(image_block(i)) }
+                    result = "[${std.text.join(content, ",")}]"
+                }
+                let error = if failed { ",\"is_error\":true" } else { "" }
+                out.push("{\"type\":\"function_result\",\"call_id\":${q(call)},\"name\":${q(tool)},\"result\":$result$error}")
+            }
+        }
+    }
+    out
+}
+
+pub fn body(m: pi.model.Model, asked: pi.provider.Ask) -> str {
+    let a = pi.provider.lay(asked, false, pi.transcript.Support.None).q
+    let out: Vec<str> = ["\"model\":${q(m.id)}", "\"store\":false", "\"stream\":true"]
+    if !a.system.is_empty() { out.push("\"system_instruction\":${q(a.system)}") }
+    let tools: Vec<str> = []
+    for d in a.tools {
+        if d.reach != pi.tool.Reach.Direct { continue }
+        tools.push("{\"type\":\"function\",\"name\":${q(d.name)},\"description\":${q(d.about)},\"parameters\":${d.schema}}")
+    }
+    if tools.len() > 0 { out.push("\"tools\":[${std.text.join(tools, ",")}]") }
+    let config: Vec<str> = []
+    // These models cannot turn thinking off, so "off" is the nearest level they have.
+    let level = if m.has("r") { m.clamp(a.thinking) } else { "off" }
+    if level != "off" {
+        config.push("\"thinking_level\":\"${match pi.google.level_of(m, level) { .Ok(l) => l, .Err(_) => "high" }}\"")
+        config.push("\"thinking_summaries\":\"auto\"")
+    }
+    if a.max_tokens > 0 { config.push("\"max_output_tokens\":${a.max_tokens}") }
+    let choice = std.text.replace(a.tool_choice, "\"", "")
+    if tools.len() > 0 && !choice.is_empty() { config.push("\"tool_choice\":${q(choice)}") }
+    if config.len() > 0 { out.push("\"generation_config\":{${std.text.join(config, ",")}}") }
+    out.push("\"input\":[${std.text.join(steps(m, a), ",")}]")
+    "{${std.text.join(out, ",")}}"
+}
+
+// ---- the stream ----
+
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    if data.is_empty() || data == "[DONE]" || f.terminal { return }
+    let v = std.json.Value.parse(data)?
+    let kind = pi.tool.text_at(v, "event_type")
+    let index = pi.tool.count_at(v, "index", 0)
+    if kind == "step.start" {
+        let .Some(step) = v.get_view("step") else { return }
+        let at = f.r.blocks.len()
+        match pi.tool.text_at(step, "type") {
+            "thought" => { f.shut(); let _ = f.add_thinking(pi.tool.text_at(step, "signature")) }
+            "model_output" => { f.shut(); let _ = f.add_text() }
+            "function_call" => { f.call(index, pi.tool.text_at(step, "id"), pi.tool.text_at(step, "name")); return }
+            // Server-side tool steps are not sent and not shown.
+            _ => return
+        }
+        f.slots.push((index, at))
+    } else if kind == "step.delta" {
+        let at = f.at(index) ?? return
+        let .Some(d) = v.get_view("delta") else { return }
+        let delta = pi.tool.text_at(d, "type")
+        match f.r.blocks[at].clone() {
+            .Text { .. } => if delta == "text" { f.extend(at, pi.tool.text_at(d, "text")) }
+            .Thinking { text, signature } => {
+                if delta == "thought_signature" {
+                    f.r.blocks[at] = pi.message.Block.Thinking { text: text.clone(), signature: "$signature${pi.tool.text_at(d, "signature")}" }
+                } else if delta == "thought_summary" {
+                    if d.get_view("content") is .Some(c) { if pi.tool.text_at(c, "type") == "text" { f.extend(at, pi.tool.text_at(c, "text")) } }
+                }
+            }
+            .Call { .. } => if delta == "arguments_delta" { f.args(index, pi.tool.text_at(d, "arguments")) }
+        }
+    } else if kind == "step.stop" {
+        f.called(index)
+    } else if kind == "interaction.completed" {
+        f.terminal = true
+        let .Some(done) = v.get_view("interaction") else { return }
+        if f.r.response_id.is_empty() { f.r.response_id = pi.tool.text_at(done, "id") }
+        if done.get_view("usage") is .Some(u) {
+            let cached = pi.tool.count_at(u, "total_cached_tokens", 0)
+            let thought = pi.tool.count_at(u, "total_thought_tokens", 0)
+            let input = pi.tool.count_at(u, "total_input_tokens", 0)
+            f.r.usage.input = if input > cached { input - cached } else { 0 }
+            f.r.usage.cache_read = cached
+            f.r.usage.output = pi.tool.count_at(u, "total_output_tokens", 0) + thought
+            f.r.usage.reasoning = thought
+        }
+        f.r.raw_stop = pi.tool.text_at(done, "status")
+    } else if kind == "error" {
+        let why = if v.get_view("error") is .Some(e) { pi.tool.text_at(e, "message") } else { "" }
+        f.refuse(if why.is_empty() { "Google stream error" } else { why })
+        f.terminal = true
+    }
+}
+
+/// Call when the stream has ended.
+pub fn finish(mut f: pi.stream.Fold) {
+    f.settle()
+    if f.r.stop != pi.message.Stop.Pending { return }
+    match f.r.raw_stop {
+        "completed" => f.r.stop = pi.message.Stop.Stop
+        "requires_action" => f.r.stop = pi.message.Stop.ToolUse
+        "incomplete" => f.r.stop = pi.message.Stop.Length
+        "" => f.refuse("Google stream ended before interaction.completed")
+        other => f.refuse("Interaction ended with status $other")
+    }
+}
+
+// ---- errors ----
+
+const ALLOWANCE: str = r#"(?i)reached (?:your monthly|today's) .*?(?:allowance|limit)"#;
+
+const SANITIZED: str = r#"(?i)rate limit exceeded(?: for model \S+)? \((?:limit: \d+ )?(?:tokens|requests|usage|allowance) per (?:month|day)\)"#;
+
+const ZERO: str = r#"(?i)rate limit exceeded(?: for model \S+)? \(limit: 0+ (?:tokens|requests|usage|allowance) per (?:month|day)\)"#;
+
+fn found(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? return false
+    m.is_match_bytes_at(text, 0)
+}
+
+/// What the user sees for a refused request, and whether it fails at once instead of going through the retry
+/// rules. `retry_after` is the header, "" when absent.
+pub struct Refusal { message: str, last: bool }
+
+struct Detail { message: str, reason: str = "", allowance: bool = false, limit: Option<u64> = .None }
+
+fn detail(body: str) -> Detail {
+    let text = body.trim()
+    let json = text.clone()
+    if !text.starts_with("{") && !text.starts_with("[") {
+        json = ""
+        for line in text.split("\n") { if line.starts_with("data:") { json = line[5..].trim().clone(); break } }
+    }
+    let plain = Detail { message: text.clone() }
+    let v = std.json.Value.parse(json) ?? return plain
+    let first = if v.is_array() { if v.at_view(0) is .Some(x) { x.to_owned() } else { std.json.Value.Null } } else { v }
+    let error = if first.get_view("error") is .Some(e) { e.to_owned() } else { return plain }
+    let message = if error.get_view("message") is .Some(m) { if m.as_str() is .Some(s) { s.clone() } else { return plain } } else { return plain }
+    let out = Detail { message }
+    let .Some(details) = error.get_view("details") else { return out }
+    for i in 0..details.len() {
+        let .Some(d) = details.at_view(i) else { break }
+        let kind = pi.tool.text_at(d, "@type")
+        if kind.ends_with("google.rpc.ErrorInfo") { out.reason = pi.tool.text_at(d, "reason") }
+        if !kind.ends_with("google.rpc.QuotaFailure") { continue }
+        let .Some(list) = d.get_view("violations") else { continue }
+        for k in 0..list.len() {
+            let .Some(violation) = list.at_view(k) else { break }
+            let allowance = found("Month|Per30Days|Week|PerDay", pi.tool.text_at(violation, "quotaId"))
+            if k > 0 && !allowance { continue }
+            out.allowance = allowance
+            let value = pi.tool.text_at(violation, "quotaValue")
+            out.limit = if value.is_empty() { violation.get_view("quotaValue").and_then({ move x => x.as_u64() }) } else { number(value) }
+            if allowance { break }
+        }
+    }
+    out
+}
+
+/// "12d 4h", "5h 18m" or "7m", rounded up to whole minutes.
+fn duration(seconds: u64) -> str {
+    let total = (seconds + 59) / 60
+    let days = total / 1440
+    let hours = total % 1440 / 60
+    let minutes = total % 60
+    if days > 0 { return "${days}d ${hours}h" }
+    if hours > 0 { "${hours}h ${minutes}m" } else { "${minutes}m" }
+}
+
+fn not_on_plan(model: str) -> str { "$model is not available on the Google AI Ultra plan. Choose another model." }
+
+fn hint(status: u16, error: Detail, model: str) -> str {
+    let said = std.text.lower(error.message)
+    if status == 400 && found("not supported for per-user quota|(?:isn't|aren't) supported for this request", said) { return not_on_plan(model) }
+    if status == 401 { return "Please sign in again." }
+    if status == 403 && (error.reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || said.contains("insufficient authentication scopes")) { return "Please sign in again." }
+    if status == 403 && (error.reason == "SERVICE_DISABLED" || said.contains("oauth client is not authorized")) { return "The Google AI Ultra plan is currently unavailable in Pi." }
+    if status == 402 || status == 403 { return "Your Google account does not have an eligible Google AI Ultra plan. Upgrade at https://ai.dev/ultra, or use a Gemini API key." }
+    ""
+}
+
+/// Google's text, with a hint where that text does not say what to do.
+fn said(status: u16, message: str, add: str) -> str { if add.is_empty() { "$status $message" } else { "$status $message $add" } }
+
+pub fn refused(status: u16, retry_after: str, body: str, model: str) -> Refusal {
+    let error = detail(body)
+    if status != 429 { return Refusal { message: said(status, error.message, hint(status, error, model)), last: false } }
+    let wait = number(retry_after)
+    let explained = found(ALLOWANCE, error.message)
+    let sanitized = found(SANITIZED, error.message)
+    // A tier-upgrade text with no retry time is Google's answer for a model outside the plan.
+    let upgrade = error.message.contains("Please upgrade your tier") && !error.message.contains("Please retry in") && wait.is_none()
+    let none = error.limit is .Some(n) && n == 0
+    if found(ZERO, error.message) || (!explained && (none || upgrade)) { return Refusal { message: said(status, error.message, not_on_plan(model)), last: true } }
+    // Google sends a short default Retry-After when it has no reset time.
+    let reset = if wait is .Some(n) { if n >= 300 { duration(n) } else { "" } } else { "" }
+    if !explained && !sanitized && !error.allowance && reset.is_empty() { return Refusal { message: said(status, error.message, ""), last: false } }
+    let learn = "Learn more: https://ai.dev/connect"
+    let add = if explained {
+        if reset.is_empty() { learn.clone() } else { "Resets in $reset. $learn" }
+    } else {
+        "Monthly Google AI Ultra allowance reached${if reset.is_empty() { "" } else { " (resets in $reset)" }}. Use a Gemini API key until then. $learn"
+    }
+    Refusal { message: said(status, error.message, add), last: true }
+}
+
+fn number(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .Some(v) { .Some(v) } else { .None }
+}

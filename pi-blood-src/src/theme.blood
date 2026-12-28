@@ -1,0 +1,356 @@
+namespace pi.theme
+
+/// Theme tokens in the order of upstream's theme files. Those that end in `Bg` are backgrounds.
+pub const TOKENS: str = "accent border borderAccent borderMuted success error warning muted dim text thinkingText scrollbarTrack scrollbarThumb selectedBg searchMatchBg searchMatchText userMessageBg userMessageText customMessageBg customMessageText customMessageLabel toolPendingBg toolSuccessBg toolErrorBg toolTitle toolOutput mdHeading mdLink mdLinkUrl mdCode mdCodeBlock mdCodeBlockBorder mdQuote mdQuoteBorder mdHr mdListBullet toolDiffAdded toolDiffRemoved toolDiffContext syntaxComment syntaxKeyword syntaxFunction syntaxVariable syntaxString syntaxNumber syntaxType syntaxOperator syntaxPunctuation thinkingOff thinkingMinimal thinkingLow thinkingMedium thinkingHigh thinkingXhigh thinkingMax bashMode";
+
+pub const SYSTEM: str = "system";
+/// `blood-dark` or `blood-light`, whichever suits the terminal.
+pub const BLOOD: str = "blood";
+/// The theme of a user who chose none.
+pub const DEFAULT: str = BLOOD;
+
+/// Tokens a theme may leave out, with the token that stands in.
+fn fallback(token: str) -> str {
+    if token == "scrollbarTrack" { "muted" }
+    else if token == "scrollbarThumb" || token == "searchMatchText" { "text" }
+    else if token == "searchMatchBg" { "selectedBg" }
+    else if token == "thinkingMax" { "thinkingXhigh" }
+    else { "" }
+}
+
+pub struct Theme {
+    name: str,
+    path: str = "",
+    truecolor: bool = true,
+    /// Token to color: a color text, a 256-color index in decimal, or "" for the terminal's default.
+    values: Map<str, str>,
+    /// Foreground tokens rendered faint.
+    dim: Vec<str> = [],
+    /// "dark", "light", or "" when the theme follows the terminal.
+    declared: str = "",
+}
+
+/// The colors the terminal reports for itself.
+@derive(Eq)
+pub struct Terminal {
+    foreground: Option<pi.color.Rgb> = Option.None,
+    background: Option<pi.color.Rgb> = Option.None,
+    /// ANSI colors 0-15; empty unless all were reported.
+    palette: Vec<pi.color.Rgb> = [],
+}
+
+pub fn Theme.value(t: Theme, token: str) -> str {
+    match t.values.get_view(token) { .Some(v) => "$v", .None => "" }
+}
+
+fn parsed(value: str) -> Result<pi.color.Color, str> {
+    if !value.is_empty() && value.byte(0) >= '0' && value.byte(0) <= '9' {
+        let n = std.num.parse_u64(value) ?? return .Err("Invalid color value: $value")
+        if n > 255 { return .Err("ANSI color index must be an integer from 0 to 255: $value") }
+        return .Ok(pi.color.Color.Indexed { index: n })
+    }
+    pi.color.parse(value)
+}
+
+fn known(token: str, background: bool) -> bool { TOKENS.split(" ").contains(token) && token.ends_with("Bg") == background }
+
+/// The escape that selects a token's color. Unknown tokens, or ones of the other slot, are an error.
+pub fn Theme.code(t: Theme, token: str, background: bool) -> Result<str, str> {
+    if !known(token, background) { return .Err("Unknown theme color: $token") }
+    let value = t.value(token)
+    if value.is_empty() { return .Ok(if background { "\x1b[49m" } else { "\x1b[39m" }) }
+    match parsed(value) {
+        .Ok(c) => .Ok(pi.color.ansi(c, t.truecolor, background)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn Theme.esc(t: Theme, token: str, background: bool) -> Option<str> {
+    match t.code(token, background) { .Ok(c) => .Some(c), .Err(_) => .None }
+}
+
+fn color_of(value: str) -> Option<pi.color.Color> {
+    match parsed(value) { .Ok(c) => .Some(c), .Err(_) => .None }
+}
+
+/// The foreground escape, with faint added where the token asks for it.
+pub fn Theme.fg_code(t: Theme, token: str) -> str {
+    let code = t.esc(token, false) ?? return ""
+    if t.dim.contains(token) { "$code\x1b[2m" } else { code }
+}
+
+pub fn Theme.bg_code(t: Theme, token: str) -> str { t.esc(token, true) ?? "" }
+
+pub fn Theme.fg(t: Theme, token: str, text: str) -> str {
+    let code = t.esc(token, false) ?? return text.clone()
+    if t.dim.contains(token) { return "$code\x1b[2m$text\x1b[22;39m" }
+    "$code$text\x1b[39m"
+}
+
+pub fn Theme.bg(t: Theme, token: str, text: str) -> str {
+    let code = t.esc(token, true) ?? return text.clone()
+    "$code$text\x1b[49m"
+}
+
+/// Text in a foreground token, a background token ("" for none) and bold, closed in reverse order.
+pub fn Theme.style(t: Theme, text: str, fg: str, bg: str, bold: bool) -> Result<str, str> {
+    let prefix = ""
+    let suffix = ""
+    let faint = false
+    if !fg.is_empty() {
+        match t.code(fg, false) { .Ok(c) => prefix = c, .Err(e) => return .Err(e) }
+        suffix = "\x1b[39m"
+        faint = t.dim.contains(fg)
+    }
+    if !bg.is_empty() {
+        match t.code(bg, true) { .Ok(c) => prefix.push(c), .Err(e) => return .Err(e) }
+        suffix = "\x1b[49m$suffix"
+    }
+    if bold { prefix.push("\x1b[1m") }
+    if faint { prefix.push("\x1b[2m") }
+    if bold || faint { suffix = "\x1b[22m$suffix" }
+    .Ok("$prefix$text$suffix")
+}
+
+/// Dark or light, from the theme's own declaration or colors, else from the terminal.
+pub fn Theme.appearance(t: Theme, term: Terminal, scheme: str) -> str needs { std.sys.Env } {
+    if t.declared.is_empty() { detect(term, scheme, std.sys.Env.var("COLORFGBG") ?? "") } else { t.declared.clone() }
+}
+
+/// The token's concrete color, guessing the terminal's defaults where it did not report them.
+pub fn Theme.color(t: Theme, token: str, term: Terminal) -> pi.color.Color needs { std.sys.Env } {
+    let value = t.value(token)
+    let light = t.appearance(term, "") == "light"
+    let background = token.ends_with("Bg")
+    let black = pi.color.Rgb { r: 0.0, g: 0.0, b: 0.0 }
+    let white = pi.color.Rgb { r: 255.0, g: 255.0, b: 255.0 }
+    let back = term.background ?? if light { white } else { black }
+    let c = color_of(value) ?? pi.color.Color.Direct { rgb: if background { back } else { term.foreground ?? if light { black } else { pi.color.Rgb { r: 229.0, g: 229.0, b: 231.0 } } } }
+    if t.dim.contains(token) { pi.color.mix(c, pi.color.Color.Direct { rgb: back }, 0.4) } else { c }
+}
+
+fn mean_lightness(t: Theme, background: bool) -> Option<f64> {
+    let sum = 0.0
+    let n: u64 = 0
+    for token in TOKENS.split(" ") {
+        if token.ends_with("Bg") != background { continue }
+        let c = color_of(t.value(token)) ?? continue
+        // Colors 0-15 follow the terminal's palette, so they say nothing.
+        if c is .Indexed { index } { if index < 16 { continue } }
+        sum += pi.color.to_oklch(c).l
+        n += 1
+    }
+    if n == 0 { .None } else { .Some(sum / n.to_f64()) }
+}
+
+fn own_appearance(t: Theme) -> str {
+    let fg = mean_lightness(t, false)
+    let bg = mean_lightness(t, true)
+    if fg is .Some(f) { if bg is .Some(b) { return if b < f { "dark" } else { "light" } } }
+    if bg is .Some(b) { return if b < 0.5 { "dark" } else { "light" } }
+    if fg is .Some(f) { return if f > 0.5 { "dark" } else { "light" } }
+    ""
+}
+
+fn plain(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    let n = v.as_f64() ?? return .None
+    if n < 0.0 || n > 255.0 || std.f64.floor(n) != n { return .None }
+    .Some("${n.to_u64()}")
+}
+
+/// Follows variable names to a color value.
+fn deref(value: str, vars: Map<str, str>) -> Result<str, str> {
+    let v = value.clone()
+    let seen: Vec<str> = []
+    loop {
+        let low = std.text.lower(v)
+        if v.is_empty() || v.starts_with("#") || low.starts_with("oklch(") || low.starts_with("okhsl(") || (v.byte(0) >= '0' && v.byte(0) <= '9') { return .Ok(v) }
+        if seen.contains(v) { return .Err("Circular variable reference detected: $v") }
+        let next = vars.get(v) ?? return .Err("Variable reference not found: $v")
+        seen.push(v.clone())
+        v = next
+    }
+}
+
+/// The path of the first member of `v` that `known` (space separated) does not name.
+fn unknown(v: std.json.Value, at: str, known: str) -> str {
+    let .Object { keys, .. } = v else { return "" }
+    for i in 0..keys.len() { if !known.split(" ").contains(keys[i]) { return "$at/${keys[i]}" } }
+    ""
+}
+
+/// Reads a theme file. `label` names it in errors.
+pub fn parse(label: str, content: str, path: str, truecolor: bool) -> Result<Theme, str> {
+    let text = if content.starts_with("\u{feff}") { content["\u{feff}".len()..].clone() } else { content.clone() }
+    let v = std.json.Value.parse(text) ?? return .Err("Failed to parse theme $label: not JSON")
+    let .Some(colors) = v.get_view("colors") else { return .Err("Invalid theme \"$label\": expected an object with a \"colors\" map.") }
+    let extra = unknown(v, "", "$$schema name appearance vars colors export")
+    if extra.is_empty() { extra = unknown(colors, "/colors", TOKENS) }
+    if extra.is_empty() { if v.get_view("export") is .Some(e) { extra = unknown(e, "/export", "pageBg cardBg infoBg") } }
+    if !extra.is_empty() { return .Err("Invalid theme \"$label\": must NOT have additional properties: $extra") }
+    let vars = Map.new<str, str>()
+    if v.get_view("vars") is .Some(.Object { keys, values }) {
+        for i in 0..values.len() { if plain(values[i]) is .Some(s) { vars.insert(keys[i].clone(), s.clone()) } }
+    }
+    let t = Theme { name: pi.tool.text_at(v, "name"), path: path.clone(), truecolor, values: Map.new<str, str>(), declared: pi.tool.text_at(v, "appearance") }
+    if t.name.is_empty() { return .Err("Invalid theme \"$label\": it has no name") }
+    if t.name.contains("/") { return .Err("Invalid theme name \"${t.name}\": theme names cannot contain \"/\" because it is reserved for automatic light/dark theme settings.") }
+    let missing: Vec<str> = []
+    for token in TOKENS.split(" ") {
+        let found = colors.get_view(token)
+        if found.is_none() { if fallback(token).is_empty() { missing.push(token.clone()) }; continue }
+        let .Some(entry) = found else { continue }
+        let .Some(raw) = plain(entry) else { return .Err("Invalid theme \"$label\": bad color for $token") }
+        match deref(raw, vars) {
+            .Ok(value) => {
+                if !value.is_empty() { if parsed(value) is .Err(e) { return .Err(e) } }
+                t.values.insert(token.clone(), value.clone())
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    if missing.len() > 0 { return .Err("Invalid theme \"$label\": missing colors: ${std.text.join(missing, ", ")}") }
+    for token in TOKENS.split(" ") {
+        if !fallback(token).is_empty() && !t.values.contains(token) { let value = t.value(fallback(token)); t.values.insert(token.clone(), value) }
+    }
+    if t.declared != "dark" && t.declared != "light" { t.declared = own_appearance(t) }
+    .Ok(t)
+}
+
+pub fn builtin(name: str, truecolor: bool) -> Option<Theme> {
+    let data = file_text(name)
+    if data.is_empty() { return .None }
+    match parse(name, data, "", truecolor) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+/// The themes in `dir`, by the name inside each file. Broken files are left out.
+pub fn custom(dir: str, truecolor: bool) -> Vec<Theme> needs { pi.World, std.tasks.Tasks } { read_themes(files_in(dir), truecolor) }
+
+fn files_in(dir: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? return out
+    for e in entries { if e.name.ends_with(".json") { out.push("$dir/${e.name}") } }
+    out
+}
+
+fn read_themes(files: Vec<str>, truecolor: bool) -> Vec<Theme> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<Theme> = []
+    for path in files {
+        let content = std.sys.Fs.read_text(path) ?? continue
+        if parse(pi.context.leaf(path), content, path, truecolor) is .Ok(t) { out.push(t) }
+    }
+    out
+}
+
+/// Why each broken theme file is left out, as `(path, reason)`.
+pub fn problems(files: Vec<str>) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(str, str)> = []
+    for path in files {
+        let content = std.sys.Fs.read_text(path) ?? continue
+        if parse(path, content, path, true) is .Err(why) { out.push((path.clone(), why.clone())) }
+    }
+    out
+}
+
+/// Every theme name: `system` first, then the built-in and the custom ones in order.
+pub fn available(dir: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } { available_from(files_in("$dir/themes")) }
+
+/// As `available`, with these theme files: what packages, settings and flags bring.
+pub fn available_from(files: Vec<str>) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let names: Vec<str> = [BLOOD, "blood-dark", "blood-light", "dark", "light"]
+    for t in read_themes(files, true) { if !names.contains(t.name) && t.name != SYSTEM { names.push(t.name.clone()) } }
+    names.sort_by({ (a: str, b: str) -> Ordering => a.cmp(b) })
+    let out: Vec<str> = [SYSTEM]
+    for n in names { out.push(n.clone()) }
+    out
+}
+
+pub fn load(dir: str, name: str, term: Terminal, scheme: str) -> Result<Theme, str> needs { pi.World, std.tasks.Tasks } {
+    load_from(files_in("$dir/themes"), name, term, scheme)
+}
+
+/// The first of the files that names itself `name` wins.
+pub fn load_from(files: Vec<str>, name: str, term: Terminal, scheme: str, forced: Option<bool> = .None) -> Result<Theme, str> needs { pi.World, std.tasks.Tasks } {
+    // The `terminal.trueColor` setting wins over what the terminal says.
+    let truecolor = forced ?? truecolor_terminal()
+    if name == SYSTEM { return .Ok(pi.theme.system(term, 1.0, scheme, truecolor)) }
+    let name = if name == BLOOD { blood(detect(term, scheme, std.sys.Env.var("COLORFGBG") ?? "")) } else { name.clone() }
+    if builtin(name, truecolor) is .Some(t) { return .Ok(t) }
+    for t in read_themes(files, truecolor) { if t.name == name { return .Ok(t.clone()) } }
+    .Err("Theme not found: $name")
+}
+
+pub fn truecolor_terminal() -> bool needs { std.sys.Env } {
+    let forced = std.sys.Env.var("PI_TRUE_COLOR") ?? ""
+    if forced == "1" || forced == "true" { return true }
+    if forced == "0" || forced == "false" { return false }
+    let hint = std.sys.Env.var("COLORTERM") ?? ""
+    if hint == "truecolor" || hint == "24bit" { return true }
+    let term = std.text.lower(std.sys.Env.var("TERM") ?? "")
+    if !(std.sys.Env.var("TMUX") ?? "").is_empty() || term.starts_with("tmux") || term.starts_with("screen") { return false }
+    if term.ends_with("-direct") || term.contains("kitty") || term.contains("ghostty") || term.contains("wezterm") || term.contains("alacritty") { return true }
+    if !(std.sys.Env.var("KITTY_WINDOW_ID") ?? "").is_empty() || !(std.sys.Env.var("GHOSTTY_RESOURCES_DIR") ?? "").is_empty() || !(std.sys.Env.var("WEZTERM_PANE") ?? "").is_empty() || !(std.sys.Env.var("ITERM_SESSION_ID") ?? "").is_empty() || !(std.sys.Env.var("WT_SESSION") ?? "").is_empty() { return true }
+    let program = std.text.lower(std.sys.Env.var("TERM_PROGRAM") ?? "")
+    program == "iterm.app" || program == "vscode" || program == "alacritty" || program == "warpterminal"
+}
+
+/// `light/dark`: the theme names for a light and for a dark terminal.
+pub fn auto_pair(setting: str) -> Option<(str, str)> {
+    let parts = setting.split("/")
+    if parts.len() != 2 || parts[0].trim().is_empty() || parts[1].trim().is_empty() { return .None }
+    .Some((parts[0].trim(), parts[1].trim()))
+}
+
+fn blood(terminal: str) -> str { if terminal == "light" { "blood-light" } else { "blood-dark" } }
+
+/// The theme a setting means on a `dark` or `light` terminal; `.None` for a malformed one.
+pub fn resolve(setting: str, terminal: str) -> Option<str> {
+    let name = if auto_pair(setting) is .Some((light, dark)) { if terminal == "light" { light.clone() } else { dark.clone() } } else { setting.clone() }
+    if name.contains("/") || name.is_empty() { .None } else if name == BLOOD { .Some(blood(terminal)) } else { .Some(name) }
+}
+
+/// Whether the theme changes when the terminal switches between light and dark.
+pub fn follows(setting: str) -> bool { setting.contains("/") || setting == SYSTEM || setting == BLOOD }
+
+/// Dark or light from `COLORFGBG`'s background index; "" without a usable one.
+pub fn colorfgbg(value: str) -> str {
+    let parts = value.split(";")
+    let bg = parts[parts.len() - 1].trim()
+    if bg.is_empty() || bg.len() > 2 { return "" }
+    let index = std.num.parse_u64(bg) ?? return ""
+    if index > 15 { "" } else if index <= 6 || index == 8 { "dark" } else { "light" }
+}
+
+/// What the terminal shows decides; then its own report, then `COLORFGBG`, then dark.
+pub fn detect(term: Terminal, scheme: str, fgbg: str) -> str {
+    if term.background is .Some(background) { return pi.theme.appearance_of(background, term.foreground) }
+    if !scheme.is_empty() { return scheme.clone() }
+    let guess = colorfgbg(fgbg)
+    if guess.is_empty() { "dark" } else { guess }
+}
+
+/// A built-in theme's file text; "" for any other name.
+pub fn file_text(name: str) -> str { if name == "dark" { DARK.clone() } else if name == "light" { LIGHT.clone() } else if name == "blood-dark" { "$BLOOD_DARK$BLOOD_ROLES" } else if name == "blood-light" { "$BLOOD_LIGHT$BLOOD_ROLES" } else { "" } }
+
+/// The page, card and info colors a theme names for exports, as CSS; "" where it names none.
+pub fn export_colors(dir: str, name: str) -> (str, str, str) needs { pi.World, std.tasks.Tasks } {
+    let data = file_text(name)
+    if data.is_empty() && name != SYSTEM { for t in custom("$dir/themes", true) { if t.name == name { data = std.sys.Fs.read_text(t.path) ?? "" } } }
+    let v = std.json.Value.parse(data) ?? return ("", "", "")
+    let vars = Map.new<str, str>()
+    if v.get_view("vars") is .Some(.Object { keys, values }) {
+        for i in 0..values.len() { if plain(values[i]) is .Some(s) { vars.insert(keys[i].clone(), s.clone()) } }
+    }
+    (export_one(v, vars, "pageBg"), export_one(v, vars, "cardBg"), export_one(v, vars, "infoBg"))
+}
+
+fn export_one(v: std.json.Value, vars: Map<str, str>, key: str) -> str {
+    let .Some(section) = v.get_view("export") else { return "" }
+    let .Some(entry) = section.get_view(key) else { return "" }
+    let .Some(raw) = plain(entry) else { return "" }
+    let value = match deref(raw, vars) { .Ok(x) => x, .Err(_) => return "" }
+    // CSS knows hex and oklch(), not okhsl() or palette indices.
+    if value.starts_with("#") || std.text.lower(value).starts_with("oklch(") { return value }
+    match color_of(value) { .Some(c) => pi.color.hex(c), .None => "" }
+}
